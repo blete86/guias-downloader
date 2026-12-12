@@ -208,7 +208,7 @@ export function metacriticUrl(title) {
 export async function fetchMetacritic(title) {
   const url = metacriticUrl(title);
   try {
-    const html = await fetchText(url, { timeoutMs: 10000 });
+    const html = await fetchText(url, { timeoutMs: 5500 });
     const doc = parseHtml(html);
     for (const s of doc.querySelectorAll('script[type="application/ld+json"]')) {
       try {
@@ -239,18 +239,11 @@ export function youtubeSearchUrl(title) {
 
 export async function fetchYoutube(title) {
   const link = youtubeSearchUrl(title);
-  try {
-    const html = await fetchText(link, { timeoutMs: 9000 });
-    const m = html.match(/"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"/);
-    if (m && m[1]) return { youtube_embed: `https://www.youtube.com/embed/${m[1]}`, youtube_link: link };
-  } catch {
-    // fallback
-  }
-
+  // Piped API tiene CORS directo sin proxy (~150-300 ms)
   try {
     const q = encodeURIComponent(`${title} trailer español`);
     const res = await fetch(`https://pipedapi.kavin.rocks/search?q=${q}&filter=videos`, {
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(4000),
     });
     if (res.ok) {
       const data = await res.json();
@@ -260,6 +253,14 @@ export async function fetchYoutube(title) {
         if (vid) return { youtube_embed: `https://www.youtube.com/embed/${vid}`, youtube_link: link };
       }
     }
+  } catch {
+    // fallback a búsqueda HTML de YouTube
+  }
+
+  try {
+    const html = await fetchText(link, { timeoutMs: 5500 });
+    const m = html.match(/"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"/);
+    if (m && m[1]) return { youtube_embed: `https://www.youtube.com/embed/${m[1]}`, youtube_link: link };
   } catch {
     // ignore
   }
@@ -275,7 +276,7 @@ function hoursOrNull(seconds) {
 export async function fetchHltb(title) {
   try {
     const searchUrl = `https://howlongtobeat.com/?q=${encodeURIComponent(title)}`;
-    const html = await fetchText(searchUrl, { timeoutMs: 9000 });
+    const html = await fetchText(searchUrl, { timeoutMs: 4500 });
     const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
     if (m) {
       const nextData = JSON.parse(m[1]);

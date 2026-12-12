@@ -1,5 +1,5 @@
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 1;
+const DB_VERSION = 2; // v2 limpia automáticamente los PDFs con fuente corrupta de v1
 
 let dbPromise = null;
 
@@ -7,7 +7,7 @@ export function openDb() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
+    req.onupgradeneeded = (event) => {
       const db = req.result;
       if (!db.objectStoreNames.contains("guides_index")) {
         const idxStore = db.createObjectStore("guides_index", { keyPath: "url" });
@@ -19,6 +19,9 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("pdfs")) {
         db.createObjectStore("pdfs", { keyPath: "url" });
+      } else if (event.oldVersion < 2) {
+        // Purgar PDFs en caché de la versión anterior para regenerarlos con fuentes completas
+        req.transaction.objectStore("pdfs").clear();
       }
       if (!db.objectStoreNames.contains("meta")) {
         db.createObjectStore("meta", { keyPath: "id" });

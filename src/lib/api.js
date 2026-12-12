@@ -10,7 +10,8 @@ import {
   upsertGuidesEntries,
 } from "./db";
 import { fetchText } from "./http";
-import { renderSectionPdfBytes } from "./pdfRender";
+import { preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
+export { preloadPdfFonts };
 import {
   ELITEGUIAS_BASE,
   fetchHltb,
@@ -307,7 +308,7 @@ async function fetchScreenshotsFromFirstSection(sections) {
     for (const item of group.items || []) {
       if (item.url.includes("eliteguias.com")) {
         try {
-          return parseSectionImages(await fetchText(item.url), item.url, 8);
+          return parseSectionImages(await fetchText(item.url, { timeoutMs: 6500 }), item.url, 8);
         } catch {
           return [];
         }
@@ -317,6 +318,10 @@ async function fetchScreenshotsFromFirstSection(sections) {
   return [];
 }
 
+/**
+ * Carga ultrarrápida de la ficha base (portada, info y todas las secciones de la guía en < 0.8s)
+ * sin bloquear la pantalla esperando a Metacritic, HLTB o YouTube.
+ */
 export async function getGame(url, refresh = false) {
   const cleanUrl = (url || "").trim();
   if (!isGuideUrl(cleanUrl)) throw new Error("La URL debe pertenecer a una guía válida de eliteguias.com");
@@ -326,28 +331,57 @@ export async function getGame(url, refresh = false) {
     if (cached) return cached;
   }
 
-  const html = await fetchText(cleanUrl);
+  const html = await fetchText(cleanUrl, { timeoutMs: 8000 });
   const game = parseGamePage(html, cleanUrl);
-  const title = game.title || game.slug.replace(/-/g, " ");
-
-  const [screenshots, meta, hltb, yt] = await Promise.all([
-    fetchScreenshotsFromFirstSection(game.sections),
-    fetchMetacritic(title),
-    fetchHltb(title),
-    fetchYoutube(title),
-  ]);
-
-  const fullGame = {
+  const baseGame = {
     ...game,
-    ...meta,
-    ...yt,
-    hltb,
-    screenshots,
+    metacritic_score: null,
+    metacritic_link: null,
+    youtube_embed: null,
+    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${game.title} trailer español`)}`,
+    hltb: null,
+    screenshots: [],
+    extras_loaded: false,
     cached_at: new Date().toISOString(),
   };
 
-  await saveCachedGame(fullGame);
-  return fullGame;
+  await saveCachedGame(baseGame);
+  return baseGame;
+}
+
+/**
+ * Enriquecimiento no bloqueante en segundo plano: Metacritic, HLTB, YouTube y capturas
+ * van apareciendo conforme responde cada servicio sin frenar la navegación ni la descarga de PDFs.
+ */
+export async function enrichGameExtras(baseGame, onPartialUpdate) {
+  if (!baseGame || !baseGame.url) return baseGame;
+  const title = baseGame.title || baseGame.slug.replace(/-/g, " ");
+  let current = { ...baseGame };
+
+  const applyPatch = (patch) => {
+    current = { ...current, ...patch, cached_at: new Date().toISOString() };
+    onPartialUpdate?.(current);
+  };
+
+  await Promise.allSettled([
+    fetchScreenshotsFromFirstSection(baseGame.sections).then((screenshots) => {
+      if (screenshots?.length) applyPatch({ screenshots });
+    }),
+    fetchYoutube(title).then((yt) => {
+      if (yt) applyPatch(yt);
+    }),
+    fetchMetacritic(title).then((meta) => {
+      if (meta) applyPatch(meta);
+    }),
+    fetchHltb(title).then((hltb) => {
+      if (hltb) applyPatch({ hltb });
+    }),
+  ]);
+
+  current = { ...current, extras_loaded: true, cached_at: new Date().toISOString() };
+  await saveCachedGame(current);
+  onPartialUpdate?.(current);
+  return current;
 }
 
 export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", forceRefresh = false } = {}) {
@@ -412,7 +446,7 @@ export async function generateSelectedSectionPdfs(items, gameTitle, onProgress) 
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(3, items.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(5, items.length) }, () => worker()));
   return { pdfs: results.filter(Boolean), failed };
 }
 

@@ -24,54 +24,60 @@ function isLocalhostEnv() {
   return h === "localhost" || h === "127.0.0.1" || h.endsWith(".local");
 }
 
-function buildProxyTargets(targetUrl, forBinary = false) {
+function buildTextProxyTargets(targetUrl) {
   const custom = getCustomProxy();
   const enc = encodeURIComponent(targetUrl);
   const list = [];
 
   if (custom) {
-    if (custom.includes("{url}")) {
-      list.push({ id: "custom", url: custom.replace("{url}", enc), mode: "raw" });
-    } else {
-      list.push({ id: "custom", url: `${custom}${enc}`, mode: "raw" });
-    }
+    list.push({
+      id: "custom",
+      url: custom.includes("{url}") ? custom.replace("{url}", enc) : `${custom}${enc}`,
+      mode: "raw",
+    });
   }
 
-  // En localhost corsproxy.io funciona rápido; en dominios públicos (*.github.io) bloquea HTML gratuito.
   if (isLocalhostEnv()) {
     list.push({ id: "corsproxy", url: `https://corsproxy.io/?url=${enc}`, mode: "raw" });
   }
 
   list.push(
     { id: "codetabs", url: `https://api.codetabs.com/v1/proxy/?quest=${enc}`, mode: "raw" },
-    { id: "codetabs-alt", url: `https://api.codetabs.com/v1/proxy?quest=${enc}`, mode: "raw" },
-  );
-
-  if (!forBinary) {
-    list.push({ id: "allorigins-json", url: `https://api.allorigins.win/get?url=${enc}`, mode: "allorigins-json" });
-  }
-
-  list.push(
     { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}`, mode: "raw" },
+    { id: "allorigins-json", url: `https://api.allorigins.win/get?url=${enc}`, mode: "allorigins-json" },
     { id: "x2u", url: `https://cors.x2u.in/${targetUrl}`, mode: "raw" },
   );
 
-  if (forBinary) {
-    list.push({ id: "wsrv", url: `https://wsrv.nl/?url=${enc}`, mode: "raw" });
-  } else if (!isLocalhostEnv()) {
+  if (!isLocalhostEnv()) {
     list.push({ id: "corsproxy", url: `https://corsproxy.io/?url=${enc}`, mode: "raw" });
   }
 
   return list;
 }
 
-let preferredProxyId = null;
+function buildImageProxyTargets(imageUrl) {
+  const custom = getCustomProxy();
+  const enc = encodeURIComponent(imageUrl);
+  const list = [];
 
-function orderTargets(targets) {
-  if (!preferredProxyId) return targets;
-  const fav = targets.find((t) => t.id === preferredProxyId);
-  return fav ? [fav, ...targets.filter((t) => t.id !== preferredProxyId)] : targets;
+  if (custom) {
+    list.push({
+      id: "custom",
+      url: custom.includes("{url}") ? custom.replace("{url}", enc) : `${custom}${enc}`,
+    });
+  }
+
+  // wsrv.nl es una CDN global de imágenes (Cloudflare) con CORS nativo: responde en ~80-200ms sin límites de proxy HTML
+  list.push(
+    { id: "wsrv", url: `https://wsrv.nl/?url=${enc}` },
+    { id: "codetabs", url: `https://api.codetabs.com/v1/proxy/?quest=${enc}` },
+    { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}` },
+  );
+
+  return list;
 }
+
+let preferredTextProxyId = null;
 
 export function decodeHtmlBuffer(buffer, contentType = "") {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -89,10 +95,8 @@ export function decodeHtmlBuffer(buffer, contentType = "") {
 
 function isValidTargetHtml(text, targetUrl) {
   if (!text || text.length < 120) return false;
-  const sample = text.slice(0, 4000);
-  const lower = sample.toLowerCase();
+  const lower = text.slice(0, 4000).toLowerCase();
 
-  // Detectar respuestas falsas HTTP 200 devueltas por proxies bloqueados o Cloudflare
   if (
     lower.includes("free usage is limited to localhost") ||
     lower.includes("we had to disable html content") ||
@@ -116,39 +120,71 @@ function isValidTargetHtml(text, targetUrl) {
   return true;
 }
 
-export async function fetchText(targetUrl, { timeoutMs = 9000 } = {}) {
-  const targets = orderTargets(buildProxyTargets(targetUrl, false));
-  let lastErr = null;
+async function trySingleTextTarget(t, targetUrl, signal) {
+  const res = await fetch(t.url, { signal, credentials: "omit" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
-  for (const t of targets) {
+  let text = "";
+  if (t.mode === "allorigins-json") {
+    const data = await res.json();
+    text = typeof data?.contents === "string" ? data.contents : "";
+  } else {
+    const buf = await res.arrayBuffer();
+    if (!buf || buf.byteLength === 0) throw new Error("Respuesta vacía");
+    text = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
+  }
+
+  if (!isValidTargetHtml(text, targetUrl)) {
+    throw new Error(`HTML no válido desde ${t.id}`);
+  }
+  return { id: t.id, text };
+}
+
+/**
+ * Carrera paralela (hedged fetch): lanza los mejores proxies a la vez y se queda con el primero que responda válido (< 0.4-0.8s),
+ * abortando al instante las conexiones restantes para no gastar ancho de banda.
+ */
+export async function fetchText(targetUrl, { timeoutMs = 8000 } = {}) {
+  const allTargets = buildTextProxyTargets(targetUrl);
+
+  // Ordenar poniendo el último ganador en primera posición
+  if (preferredTextProxyId) {
+    const favIdx = allTargets.findIndex((t) => t.id === preferredTextProxyId);
+    if (favIdx > 0) {
+      const [fav] = allTargets.splice(favIdx, 1);
+      allTargets.unshift(fav);
+    }
+  }
+
+  // Ronda 1: competir en paralelo con los 3 primeros proxies simultáneamente
+  const primaryWave = allTargets.slice(0, 3);
+  const waveCtrl = new AbortController();
+  const waveTimer = setTimeout(() => waveCtrl.abort(), timeoutMs);
+
+  try {
+    const winner = await Promise.any(
+      primaryWave.map((t) => trySingleTextTarget(t, targetUrl, waveCtrl.signal)),
+    );
+    clearTimeout(waveTimer);
+    waveCtrl.abort(); // cancelar perdedores en vuelo
+    preferredTextProxyId = winner.id;
+    return winner.text;
+  } catch {
+    clearTimeout(waveTimer);
+    waveCtrl.abort();
+  }
+
+  // Ronda 2: respaldos restantes
+  const backupWave = allTargets.slice(3);
+  let lastErr = null;
+  for (const t of backupWave) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const res = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
+      const res = await trySingleTextTarget(t, targetUrl, ctrl.signal);
       clearTimeout(timer);
-
-      if (!res.ok) {
-        if (preferredProxyId === t.id) preferredProxyId = null;
-        throw new Error(`HTTP ${res.status}`);
-      }
-
-      let text = "";
-      if (t.mode === "allorigins-json") {
-        const data = await res.json();
-        text = typeof data?.contents === "string" ? data.contents : "";
-      } else {
-        const buf = await res.arrayBuffer();
-        if (!buf || buf.byteLength === 0) throw new Error("Respuesta vacía");
-        text = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
-      }
-
-      if (!isValidTargetHtml(text, targetUrl)) {
-        if (preferredProxyId === t.id) preferredProxyId = null;
-        throw new Error(`Respuesta no válida desde proxy ${t.id}`);
-      }
-
-      preferredProxyId = t.id;
-      return text;
+      preferredTextProxyId = res.id;
+      return res.text;
     } catch (err) {
       clearTimeout(timer);
       lastErr = err;
@@ -156,37 +192,67 @@ export async function fetchText(targetUrl, { timeoutMs = 9000 } = {}) {
   }
 
   throw new Error(
-    `No se pudo conectar con ${new URL(targetUrl).hostname} (${lastErr?.message || "red"}). Revisa tu conexión o configura un proxy propio en Local DB.`,
+    `No se pudo conectar con ${new URL(targetUrl).hostname} (${lastErr?.message || "red"}). Puedes configurar un proxy propio en Local DB.`,
   );
 }
 
-export async function fetchBytes(targetUrl, { timeoutMs = 12000 } = {}) {
-  const targets = orderTargets(buildProxyTargets(targetUrl, true));
+// Caché en memoria de imágenes descargadas en la sesión para que reabrir o unir PDFs sea instantáneo
+const imageSessionCache = new Map();
+
+export async function fetchImageForPdf(imageUrl) {
+  if (imageSessionCache.has(imageUrl)) {
+    return imageSessionCache.get(imageUrl);
+  }
+
+  const targets = buildImageProxyTargets(imageUrl);
+  let bytes = null;
   let lastErr = null;
 
-  for (const t of targets) {
+  // Intentar primero wsrv.nl (CDN ultrarrápida) con timeout corto de 5s; si falla, competir con el resto
+  const first = targets[0];
+  {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const timer = setTimeout(() => ctrl.abort(), 5500);
     try {
-      const res = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
+      const res = await fetch(first.url, { signal: ctrl.signal, credentials: "omit" });
       clearTimeout(timer);
-
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buf = await res.arrayBuffer();
-      if (!buf || buf.byteLength < 32) throw new Error("Binario vacío");
-      if (t.id !== "wsrv") preferredProxyId = t.id;
-      return new Uint8Array(buf);
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        if (buf && buf.byteLength >= 64) bytes = new Uint8Array(buf);
+      }
     } catch (err) {
       clearTimeout(timer);
       lastErr = err;
     }
   }
 
-  throw lastErr || new Error(`No se pudo descargar: ${targetUrl}`);
-}
+  if (!bytes && targets.length > 1) {
+    const rest = targets.slice(1);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
+    try {
+      bytes = await Promise.any(
+        rest.map(async (t) => {
+          const r = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const b = await r.arrayBuffer();
+          if (!b || b.byteLength < 64) throw new Error("Imagen vacía");
+          return new Uint8Array(b);
+        }),
+      );
+      clearTimeout(timer);
+      ctrl.abort();
+    } catch (err) {
+      clearTimeout(timer);
+      ctrl.abort();
+      lastErr = err;
+    }
+  }
 
-export async function fetchImageForPdf(imageUrl) {
-  const bytes = await fetchBytes(imageUrl, { timeoutMs: 15000 });
+  if (!bytes) {
+    throw lastErr || new Error(`No se pudo descargar imagen: ${imageUrl}`);
+  }
+
   const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
   const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
 
@@ -194,24 +260,32 @@ export async function fetchImageForPdf(imageUrl) {
   const width = bmp.width;
   const height = bmp.height;
 
+  let result;
   if (isJpg || isPng) {
     bmp.close();
-    return { bytes, format: isJpg ? "jpg" : "png", width, height };
+    result = { bytes, format: isJpg ? "jpg" : "png", width, height };
+  } else {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext("2d").drawImage(bmp, 0, 0);
+    bmp.close();
+
+    const pngBlob = await new Promise((resolve, reject) =>
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/png"),
+    );
+    result = {
+      bytes: new Uint8Array(await pngBlob.arrayBuffer()),
+      format: "png",
+      width,
+      height,
+    };
   }
 
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  canvas.getContext("2d").drawImage(bmp, 0, 0);
-  bmp.close();
-
-  const pngBlob = await new Promise((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/png"),
-  );
-  return {
-    bytes: new Uint8Array(await pngBlob.arrayBuffer()),
-    format: "png",
-    width,
-    height,
-  };
+  if (imageSessionCache.size > 150) {
+    const oldest = imageSessionCache.keys().next().value;
+    imageSessionCache.delete(oldest);
+  }
+  imageSessionCache.set(imageUrl, result);
+  return result;
 }

@@ -25,7 +25,7 @@ const AD_HINTS = ["adsbygoogle", "publi", "banner-ad", "advert", "cookie"];
 
 let fontCachePromise = null;
 
-async function loadDejaVuBytes() {
+export function preloadPdfFonts() {
   if (fontCachePromise) return fontCachePromise;
   const base = import.meta.env.BASE_URL || "./";
   fontCachePromise = Promise.all([
@@ -37,13 +37,18 @@ async function loadDejaVuBytes() {
 }
 
 async function embedFonts(pdfDoc) {
-  const [regBuf, boldBuf, italicBuf] = await loadDejaVuBytes();
+  const [regBuf, boldBuf, italicBuf] = await preloadPdfFonts();
   if (regBuf && boldBuf) {
-    pdfDoc.registerFontkit(fontkit);
-    const regular = await pdfDoc.embedFont(regBuf, { subset: true });
-    const bold = await pdfDoc.embedFont(boldBuf, { subset: true });
-    const italic = italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: true }) : regular;
-    return { regular, bold, italic };
+    try {
+      pdfDoc.registerFontkit(fontkit);
+      // IMPORTANTE: subset: false evita el bug de reindexado CFF/CID de @pdf-lib/fontkit donde desaparecen letras en pdf.js y visores
+      const regular = await pdfDoc.embedFont(regBuf, { subset: false });
+      const bold = await pdfDoc.embedFont(boldBuf, { subset: false });
+      const italic = italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: false }) : regular;
+      return { regular, bold, italic };
+    } catch {
+      // Fallback seguro a fuentes estándar WinAnsi de PDF
+    }
   }
   const regular = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -51,11 +56,19 @@ async function embedFonts(pdfDoc) {
   return { regular, bold, italic };
 }
 
-function sanitizeForFont(text, font) {
-  const cleaned = (text || "")
+function normalizeTypography(text) {
+  return (text || "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\uFEFF]/g, "")
     .replace(/\u00a0/g, " ")
-    .replace(/[\u200b-\u200d]/g, "");
+    .replace(/[\u200b-\u200d]/g, "")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\u2026/g, "...");
+}
+
+function sanitizeForFont(text, font) {
+  const cleaned = normalizeTypography(text);
+  if (!cleaned) return "";
   try {
     font.encodeText(cleaned);
     return cleaned;
@@ -258,12 +271,13 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
     const font = pickFont(r);
     const clean = sanitizeForFont(r.text, font);
     if (!clean) continue;
+    const color = r.link ? COLOR_BLUE : COLOR_TEXT;
 
     for (const tok of clean.match(/\S+|\s+/g) || []) {
       if (/^\s+$/.test(tok)) {
         if (!currentLine.length) continue;
         const sw = font.widthOfTextAtSize(" ", fontSize);
-        currentLine.push({ text: " ", width: sw, font, color: r.link ? COLOR_BLUE : COLOR_TEXT, isSpace: true });
+        currentLine.push({ text: " ", width: sw, font, color, isSpace: true });
         currentW += sw;
         continue;
       }
@@ -276,7 +290,7 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
         for (const ch of tok) {
           const cw = font.widthOfTextAtSize(ch, fontSize);
           if (chunk && chunkW + cw > maxWidth) {
-            lines.push([{ text: chunk, width: chunkW, font, color: r.link ? COLOR_BLUE : COLOR_TEXT, isSpace: false }]);
+            lines.push([{ text: chunk, width: chunkW, font, color, isSpace: false }]);
             chunk = ch;
             chunkW = cw;
           } else {
@@ -285,11 +299,11 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
           }
         }
         if (chunk) {
-          currentLine.push({ text: chunk, width: chunkW, font, color: r.link ? COLOR_BLUE : COLOR_TEXT, isSpace: false });
+          currentLine.push({ text: chunk, width: chunkW, font, color, isSpace: false });
           currentW = chunkW;
         }
       } else {
-        currentLine.push({ text: tok, width: w, font, color: r.link ? COLOR_BLUE : COLOR_TEXT, isSpace: false });
+        currentLine.push({ text: tok, width: w, font, color, isSpace: false });
         currentW += w;
       }
     }
@@ -299,7 +313,8 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
 }
 
 export async function renderSectionPdfBytes(url, sectionFilename = "seccion", gameTitle = "") {
-  const html = await fetchText(url);
+  // Lanzar la descarga de la sección HTML y la precarga de fuentes en paralelo
+  const [html] = await Promise.all([fetchText(url), preloadPdfFonts()]);
   const { root } = cleanAndExtractRoot(html, url);
   const blocks = parseDomBlocks(root);
 
@@ -316,11 +331,13 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
   pdfDoc.setTitle(sectionFilename);
   const fonts = await embedFonts(pdfDoc);
 
+  // Descargar hasta 10 imágenes simultáneamente desde CDN wsrv.nl (~3-4x más rápido)
   const uniqueImgUrls = Array.from(new Set(blocks.filter((b) => b.type === "img").map((b) => b.src)));
   const embeddedImages = new Map();
-  for (let i = 0; i < uniqueImgUrls.length; i += 4) {
+  const IMG_CONCURRENCY = 10;
+  for (let i = 0; i < uniqueImgUrls.length; i += IMG_CONCURRENCY) {
     await Promise.all(
-      uniqueImgUrls.slice(i, i + 4).map(async (src) => {
+      uniqueImgUrls.slice(i, i + IMG_CONCURRENCY).map(async (src) => {
         try {
           const imgData = await fetchImageForPdf(src);
           const emb = imgData.format === "jpg" ? await pdfDoc.embedJpg(imgData.bytes) : await pdfDoc.embedPng(imgData.bytes);
@@ -345,15 +362,49 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
     if (yTop + neededH > maxY && yTop > MARGIN_TOP + 1) newPage();
   };
 
+  // Unir tokens consecutivos que comparten la misma fuente y color para generar streams PDF mucho más ligeros y con kerning natural
   const drawWrappedLine = (tokens, xStart, topY, fontSize) => {
-    let cx = xStart;
     const baselineY = PH - topY - fontSize * 0.82;
+    let cx = xStart;
+    let segText = "";
+    let segX = xStart;
+    let segFont = null;
+    let segColor = null;
+
+    const flushSeg = () => {
+      if (segText && segText.trim().length > 0 && segFont) {
+        page.drawText(segText, {
+          x: segX,
+          y: baselineY,
+          size: fontSize,
+          font: segFont,
+          color: segColor,
+        });
+      }
+      segText = "";
+      segFont = null;
+      segColor = null;
+    };
+
     for (const tok of tokens) {
-      if (!tok.isSpace) {
-        page.drawText(tok.text, { x: cx, y: baselineY, size: fontSize, font: tok.font, color: tok.color });
+      if (segFont && (tok.font !== segFont || tok.color !== segColor)) {
+        flushSeg();
+      }
+      if (!segFont) {
+        if (tok.isSpace) {
+          cx += tok.width;
+          continue;
+        }
+        segFont = tok.font;
+        segColor = tok.color;
+        segX = cx;
+        segText = tok.text;
+      } else {
+        segText += tok.text;
       }
       cx += tok.width;
     }
+    flushSeg();
   };
 
   for (const blk of blocks) {

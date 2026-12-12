@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, Loader2, RefreshCw, SquarePlay } from "lucide-react";
-import { apiErrorMessage, getGame } from "../lib/api";
+import { apiErrorMessage, enrichGameExtras, getGame, preloadPdfFonts } from "../lib/api";
 import { HltbDeck, InfoPanel, MetacriticBadge } from "./Stats";
 import Gallery from "./Gallery";
 import DownloadAll from "./DownloadAll";
@@ -15,11 +15,28 @@ export default function GameDetail({ game: picked, onBack }) {
   const [refreshError, setRefreshError] = useState(null);
   const [viewing, setViewing] = useState(null);
   const [selected, setSelected] = useState(new Set());
+  const enrichingUrlRef = useRef(null);
+
+  // Precargar fuentes PDF en segundo plano nada más entrar en una ficha
+  useEffect(() => {
+    preloadPdfFonts();
+  }, []);
 
   const { data: game, isLoading, error } = useQuery({
     queryKey: ["game", picked.url],
     queryFn: () => getGame(picked.url, false),
   });
+
+  // Cargar Metacritic, HLTB, tráiler y capturas en segundo plano sin bloquear la ficha ni las secciones
+  useEffect(() => {
+    if (!game || game.extras_loaded || enrichingUrlRef.current === game.url) return;
+    enrichingUrlRef.current = game.url;
+    enrichGameExtras(game, (updated) => {
+      qc.setQueryData(["game", picked.url], updated);
+    }).finally(() => {
+      if (enrichingUrlRef.current === game.url) enrichingUrlRef.current = null;
+    });
+  }, [game, picked.url, qc]);
 
   const sections = useMemo(() => game?.sections || [], [game]);
   const allItems = useMemo(() => sections.flatMap((g) => g.items), [sections]);
@@ -31,12 +48,17 @@ export default function GameDetail({ game: picked, onBack }) {
   const refresh = async () => {
     setRefreshing(true);
     setRefreshError(null);
+    enrichingUrlRef.current = picked.url;
     try {
-      const fresh = await getGame(picked.url, true);
-      qc.setQueryData(["game", picked.url], fresh);
+      const freshBase = await getGame(picked.url, true);
+      qc.setQueryData(["game", picked.url], freshBase);
+      await enrichGameExtras(freshBase, (updated) => {
+        qc.setQueryData(["game", picked.url], updated);
+      });
     } catch (err) {
       setRefreshError(apiErrorMessage(err));
     } finally {
+      enrichingUrlRef.current = null;
       setRefreshing(false);
     }
   };

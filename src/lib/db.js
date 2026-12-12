@@ -166,3 +166,10 @@ export async function clearCacheStores({ clearIndex = false } = {}) {
   }
   await txDone(tx);
 }
+
+export async function deleteCachedPdf(url) {
+  const db = await openDb();
+  const tx = db.transaction("pdfs", "readwrite");
+  tx.objectStore("pdfs").delete(url);
+  await txDone(tx);
+}

@@ -25,11 +25,15 @@ const AD_HINTS = ["adsbygoogle", "publi", "banner-ad", "advert", "cookie"];
 
 const sectionHtmlMemoryCache = new Map();
 
-export async function fetchSectionHtmlCached(url) {
-  if (sectionHtmlMemoryCache.has(url)) {
+export function evictSectionHtmlCache(url) {
+  if (url) sectionHtmlMemoryCache.delete(url);
+}
+
+export async function fetchSectionHtmlCached(url, forceRefresh = false) {
+  if (!forceRefresh && sectionHtmlMemoryCache.has(url)) {
     return sectionHtmlMemoryCache.get(url);
   }
-  const html = await fetchText(url, { timeoutMs: 14000 });
+  const html = await fetchText(url, { timeoutMs: 18000 });
   if (sectionHtmlMemoryCache.size > 60) {
     const oldest = sectionHtmlMemoryCache.keys().next().value;
     sectionHtmlMemoryCache.delete(oldest);
@@ -327,9 +331,9 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
   return lines;
 }
 
-export async function renderSectionPdfBytes(url, sectionFilename = "seccion", gameTitle = "") {
-  // Lanzar la descarga de la sección HTML y la precarga de fuentes en paralelo
-  const [html] = await Promise.all([fetchSectionHtmlCached(url), preloadPdfFonts()]);
+export async function renderSectionPdfBytes(url, sectionFilename = "seccion", gameTitle = "", forceRefresh = false) {
+  if (forceRefresh) evictSectionHtmlCache(url);
+  const [html] = await Promise.all([fetchSectionHtmlCached(url, forceRefresh), preloadPdfFonts()]);
   const { root } = cleanAndExtractRoot(html, url);
   const blocks = parseDomBlocks(root);
 
@@ -349,7 +353,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
   // Descargar hasta 10 imágenes simultáneamente desde CDN wsrv.nl (~3-4x más rápido)
   const uniqueImgUrls = Array.from(new Set(blocks.filter((b) => b.type === "img").map((b) => b.src)));
   const embeddedImages = new Map();
-  const IMG_CONCURRENCY = 10;
+  const IMG_CONCURRENCY = 5;
   for (let i = 0; i < uniqueImgUrls.length; i += IMG_CONCURRENCY) {
     await Promise.all(
       uniqueImgUrls.slice(i, i + IMG_CONCURRENCY).map(async (src) => {

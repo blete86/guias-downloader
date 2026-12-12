@@ -5,11 +5,12 @@ import {
   getCachedPdf,
   getMeta,
   saveCachedGame,
+  deleteCachedPdf,
   saveCachedPdf,
   saveGuidesIndex,
   upsertGuidesEntries,
 } from "./db";
-import { fetchText } from "./http";
+import { fetchText, resetProxyCooldowns } from "./http";
 import { fetchSectionHtmlCached, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
 import {
@@ -409,7 +410,8 @@ export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", for
   }
 
   const cleanName = safeFilename(filename || "seccion");
-  const rendered = await renderSectionPdfBytes(url, cleanName, gameTitle);
+  if (forceRefresh) await deleteCachedPdf(url).catch(() => {});
+  const rendered = await renderSectionPdfBytes(url, cleanName, gameTitle, forceRefresh);
   await saveCachedPdf(url, {
     filename: cleanName,
     pdfBytes: rendered.pdfBytes,
@@ -432,23 +434,30 @@ export async function fetchPdfBlob(url, name, _inline = false, gameTitle = "") {
   return new Blob([bytes], { type: "application/pdf" });
 }
 
-export async function generateSelectedSectionPdfs(items, gameTitle, onProgress) {
+export async function generateSelectedSectionPdfs(items, gameTitle, onProgress, { forceRefreshUrls = null } = {}) {
   const results = new Array(items.length);
-  const failed = [];
+  const failedMap = new Map();
   let done = 0;
   let cursor = 0;
 
+  // Paso 1: Generación controlada (concurrencia 2 para máxima estabilidad en guías de 25-60 apartados)
   async function worker() {
     while (cursor < items.length) {
       const idx = cursor++;
       const item = items[idx];
       const name = safeFilename(item.filename || item.name || `${idx + 1} - Seccion`);
+      const mustForce = forceRefreshUrls ? forceRefreshUrls.has(item.url) : false;
       onProgress?.({ phase: "generating", current: name, done, total: items.length });
       try {
-        const res = await getOrCreateSectionPdf(item.url, name, { gameTitle });
-        results[idx] = { index: item.index, url: item.url, filename: `${name}.pdf`, bytes: res.bytes };
+        let res = await getOrCreateSectionPdf(item.url, name, { gameTitle, forceRefresh: mustForce });
+        // Si el PDF venía de caché o salió con incidencia (< 60 palabras / "Contenido no disponible" / 0 págs), regenerarlo automáticamente desde cero
+        if (!mustForce && (res.pageCount === 0 || res.hasUnavailableText || (res.wordCount > 0 && res.wordCount < 60))) {
+          onProgress?.({ phase: "healing", current: `Regenerando ${name}…`, done, total: items.length });
+          res = await getOrCreateSectionPdf(item.url, name, { gameTitle, forceRefresh: true });
+        }
+        results[idx] = { index: item.index, url: item.url, filename: `${name}.pdf`, bytes: res.bytes, item };
       } catch (err) {
-        failed.push({ filename: name, reason: err?.message || "Error de descarga" });
+        failedMap.set(idx, { idx, item, name, reason: err?.message || "Error de descarga" });
       } finally {
         done += 1;
         onProgress?.({ phase: "generating", current: name, done, total: items.length });
@@ -456,7 +465,42 @@ export async function generateSelectedSectionPdfs(items, gameTitle, onProgress) 
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(3, items.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(2, items.length) }, () => worker()));
+
+  // Paso 2: Si algún apartado falló en la primera pasada, volver a crear automáticamente los PDFs con problemas (hasta 2 rondas secuenciales con pausa)
+  for (let attempt = 1; attempt <= 2 && failedMap.size > 0; attempt += 1) {
+    resetProxyCooldowns();
+    await new Promise((r) => setTimeout(r, 700 * attempt));
+    const pendingEntries = Array.from(failedMap.values());
+    let fixedInPass = 0;
+
+    for (let k = 0; k < pendingEntries.length; k += 1) {
+      const { idx, item, name } = pendingEntries[k];
+      onProgress?.({
+        phase: "healing",
+        current: `Reintentando (${attempt}/2): ${name}…`,
+        done: items.length - failedMap.size + fixedInPass,
+        total: items.length,
+      });
+      try {
+        const res = await getOrCreateSectionPdf(item.url, name, { gameTitle, forceRefresh: true });
+        results[idx] = { index: item.index, url: item.url, filename: `${name}.pdf`, bytes: res.bytes, item };
+        failedMap.delete(idx);
+        fixedInPass += 1;
+      } catch (err) {
+        failedMap.set(idx, { idx, item, name, reason: err?.message || "Error al regenerar PDF" });
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+
+  const failed = Array.from(failedMap.values()).map((f) => ({
+    filename: `${f.name}.pdf`,
+    url: f.item.url,
+    index: f.item.index,
+    reason: f.reason,
+  }));
+
   return { pdfs: results.filter(Boolean), failed };
 }
 

@@ -31,7 +31,6 @@ function buildTextProxyTargets(targetUrl) {
     });
   }
 
-  // Pasarelas activas de alta velocidad en Cloudflare Edge (sin API key, verificadas en 2026)
   list.push(
     { id: "corsdev", url: `https://proxy.cors.dev/${targetUrl}`, mode: "raw" },
     { id: "corsfix", url: `https://proxy.corsfix.com/?${targetUrl}`, mode: "raw" },
@@ -63,7 +62,6 @@ function buildImageProxyTargets(imageUrl) {
     });
   }
 
-  // CDNs globales de imágenes + proxy.cors.dev (600 req/min, binario directo hasta 6 MB)
   list.push(
     { id: "wsrv", url: `https://wsrv.nl/?url=${enc}` },
     { id: "wp-photon", url: `https://i0.wp.com/${stripped}` },
@@ -77,13 +75,18 @@ function buildImageProxyTargets(imageUrl) {
 let preferredTextProxyId = null;
 const proxyCooldownUntil = new Map();
 
+export function resetProxyCooldowns() {
+  proxyCooldownUntil.clear();
+}
+
 function isCoolingDown(id) {
   return (proxyCooldownUntil.get(id) || 0) > Date.now();
 }
 
 function markProxyFailure(id, status = 0) {
   if (id === "custom") return;
-  const ms = status === 401 || status === 403 ? 10 * 60 * 1000 : 25 * 1000;
+  // Solo enfriar fuerte ante bloqueos explícitos (401/403); ante 429/5xx enfriar 12s
+  const ms = status === 401 || status === 403 ? 5 * 60 * 1000 : 12 * 1000;
   proxyCooldownUntil.set(id, Date.now() + ms);
   if (preferredTextProxyId === id) preferredTextProxyId = null;
 }
@@ -91,6 +94,28 @@ function markProxyFailure(id, status = 0) {
 function markProxySuccess(id) {
   proxyCooldownUntil.delete(id);
   preferredTextProxyId = id;
+}
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 15000, parentSignal = null) {
+  const ctrl = new AbortController();
+  const onParentAbort = () => {
+    ctrl.abort(new DOMException("Cancelado por respuesta previa", "AbortError"));
+  };
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    ctrl.abort(new DOMException(`Tiempo de espera agotado (${Math.round(timeoutMs / 1000)}s)`, "TimeoutError"));
+  }, timeoutMs);
+
+  return fetch(url, { ...options, signal: ctrl.signal, credentials: "omit" }).finally(() => {
+    clearTimeout(timer);
+    if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort);
+  });
 }
 
 export function decodeHtmlBuffer(buffer, contentType = "") {
@@ -140,15 +165,18 @@ function isValidTargetHtml(text, targetUrl) {
   return true;
 }
 
-async function trySingleTextTarget(t, targetUrl, signal) {
+async function trySingleTextTarget(t, targetUrl, timeoutMs, raceSignal = null) {
   let res;
   try {
-    const opts = { signal, credentials: "omit" };
-    if (t.headers) opts.headers = t.headers;
-    res = await fetch(t.url, opts);
+    const opts = t.headers ? { headers: t.headers } : {};
+    res = await fetchWithTimeout(t.url, opts, timeoutMs, raceSignal);
   } catch (err) {
-    if (!signal?.aborted) markProxyFailure(t.id, 0);
-    throw new Error(`${t.id}: ${err?.message || "red"}`);
+    // No penalizar al proxy si fue cancelado porque otro ganó la carrera
+    if (!raceSignal?.aborted && err?.name !== "AbortError") {
+      markProxyFailure(t.id, 0);
+    }
+    const msg = err?.name === "TimeoutError" ? "tiempo agotado" : err?.message || "red";
+    throw new Error(`${t.id}: ${msg}`);
   }
 
   if (!res.ok) {
@@ -157,21 +185,26 @@ async function trySingleTextTarget(t, targetUrl, signal) {
   }
 
   let text = "";
-  if (t.mode === "allorigins-json") {
-    const data = await res.json();
-    const httpCode = data?.status?.http_code;
-    if (httpCode && httpCode >= 400) {
-      markProxyFailure(t.id, httpCode);
-      throw new Error(`${t.id}: upstream HTTP ${httpCode}`);
+  try {
+    if (t.mode === "allorigins-json") {
+      const data = await res.json();
+      const httpCode = data?.status?.http_code;
+      if (httpCode && httpCode >= 400) {
+        markProxyFailure(t.id, httpCode);
+        throw new Error(`${t.id}: upstream HTTP ${httpCode}`);
+      }
+      text = typeof data?.contents === "string" ? data.contents : "";
+    } else {
+      const buf = await res.arrayBuffer();
+      if (!buf || buf.byteLength === 0) {
+        markProxyFailure(t.id, 502);
+        throw new Error(`${t.id}: respuesta vacía`);
+      }
+      text = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
     }
-    text = typeof data?.contents === "string" ? data.contents : "";
-  } else {
-    const buf = await res.arrayBuffer();
-    if (!buf || buf.byteLength === 0) {
-      markProxyFailure(t.id, 502);
-      throw new Error(`${t.id}: respuesta vacía`);
-    }
-    text = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
+  } catch (err) {
+    if (!raceSignal?.aborted) markProxyFailure(t.id, 502);
+    throw new Error(`${t.id}: lectura interrumpida`);
   }
 
   if (!isValidTargetHtml(text, targetUrl)) {
@@ -183,108 +216,156 @@ async function trySingleTextTarget(t, targetUrl, signal) {
   return { id: t.id, text };
 }
 
+// Cola global con límite de concurrencia (máx. 2 descargas HTML simultáneas) para no saturar nunca proxies ni conexiones TCP en lotes de 25+ secciones
+const MAX_CONCURRENT_TEXT = 2;
+let activeTextCount = 0;
+const textQueue = [];
+
+function acquireTextSlot() {
+  if (activeTextCount < MAX_CONCURRENT_TEXT) {
+    activeTextCount += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => textQueue.push(resolve));
+}
+
+function releaseTextSlot() {
+  if (textQueue.length > 0) {
+    const next = textQueue.shift();
+    // Pausa suave de 80 ms entre descargas masivas consecutivas para evitar ráfagas HTTP 429
+    setTimeout(next, 80);
+  } else {
+    activeTextCount = Math.max(0, activeTextCount - 1);
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const inFlightTextRequests = new Map();
 
-export async function fetchText(targetUrl, { timeoutMs = 14000 } = {}) {
+export async function fetchText(targetUrl, { timeoutMs = 16000 } = {}) {
   if (inFlightTextRequests.has(targetUrl)) {
     return inFlightTextRequests.get(targetUrl);
   }
 
   const job = (async () => {
-    const rawTargets = buildTextProxyTargets(targetUrl);
-    const healthy = rawTargets.filter((t) => !isCoolingDown(t.id));
-    const cooled = rawTargets.filter((t) => isCoolingDown(t.id));
-    const ordered = [...healthy, ...cooled];
+    await acquireTextSlot();
+    try {
+      const rawTargets = buildTextProxyTargets(targetUrl);
+      const healthy = rawTargets.filter((t) => !isCoolingDown(t.id));
+      const cooled = rawTargets.filter((t) => isCoolingDown(t.id));
+      const ordered = [...healthy, ...cooled];
 
-    // Si ya descubrimos el proxy más rápido que funciona en la red del usuario, ponerlo primero
-    if (preferredTextProxyId) {
-      const idx = ordered.findIndex((t) => t.id === preferredTextProxyId);
-      if (idx > 0) {
-        const [fav] = ordered.splice(idx, 1);
-        ordered.unshift(fav);
+      if (preferredTextProxyId) {
+        const idx = ordered.findIndex((t) => t.id === preferredTextProxyId);
+        if (idx > 0) {
+          const [fav] = ordered.splice(idx, 1);
+          ordered.unshift(fav);
+        }
       }
-    }
 
-    const errors = [];
+      const errors = [];
 
-    // 0) Si el usuario configuró un Worker propio, va directo (~30 ms, 100.000 req/día sin límites)
-    if (ordered[0]?.id === "custom") {
-      const customTarget = ordered.shift();
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-      try {
-        const r = await trySingleTextTarget(customTarget, targetUrl, ctrl.signal);
-        clearTimeout(timer);
-        return r.text;
-      } catch (err) {
-        clearTimeout(timer);
-        errors.push(err?.message || "custom falló");
+      // 0) Si hay Worker personalizado, petición directa limpia con holgura completa
+      if (ordered[0]?.id === "custom") {
+        const customTarget = ordered.shift();
+        try {
+          const r = await trySingleTextTarget(customTarget, targetUrl, timeoutMs);
+          return r.text;
+        } catch (err) {
+          errors.push(err?.message || "custom falló");
+        }
       }
-    }
 
-    // 1) Si ya hay un proxy ganador verificado en esta sesión, probarlo rápido en solitario (1800 ms) para no abrir conexiones extra
-    if (preferredTextProxyId && ordered[0]?.id === preferredTextProxyId) {
-      const fastTarget = ordered[0];
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 2200);
-      try {
-        const r = await trySingleTextTarget(fastTarget, targetUrl, ctrl.signal);
-        clearTimeout(timer);
-        return r.text;
-      } catch {
-        clearTimeout(timer);
-        // Si tarda >2.2s o falla, pasamos inmediatamente a carrera paralela
+      // 1) Si ya tenemos una pasarela ganadora comprobada, usarla en solitario con timeout amplio (12s, NUNCA 2.2s para que no aborte bajo carga)
+      if (preferredTextProxyId && ordered[0]?.id === preferredTextProxyId) {
+        const fastTarget = ordered.shift();
+        try {
+          const r = await trySingleTextTarget(fastTarget, targetUrl, Math.min(timeoutMs, 12000));
+          return r.text;
+        } catch (err) {
+          errors.push(err?.message || `${fastTarget.id} falló`);
+        }
       }
-    }
 
-    // 2) Ronda 1: Carrera en paralelo entre las 3 pasarelas principales (cors.dev, corsfix, cors.lol)
-    const wave1 = ordered.slice(0, 3);
-    if (wave1.length > 0) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 9500));
-      try {
-        const winner = await Promise.any(
-          wave1.map((t) => trySingleTextTarget(t, targetUrl, ctrl.signal)),
-        );
-        clearTimeout(timer);
-        ctrl.abort();
-        return winner.text;
-      } catch (aggErr) {
-        clearTimeout(timer);
-        ctrl.abort();
-        if (aggErr?.errors) errors.push(...aggErr.errors.map((e) => e?.message || String(e)));
+      // 2) Ronda escalonada (Happy Eyeballs: lanza el 1º, a los 400ms el 2º, a los 800ms el 3º; el primero que llegue cancela al resto sin ruido)
+      const wave1 = ordered.slice(0, 3);
+      if (wave1.length > 0) {
+        const raceCtrl = new AbortController();
+        try {
+          const winner = await Promise.any(
+            wave1.map(async (t, idx) => {
+              if (idx > 0) {
+                await sleep(idx * 400);
+                if (raceCtrl.signal.aborted) throw new Error("Cancelado");
+              }
+              return trySingleTextTarget(t, targetUrl, Math.min(timeoutMs, 13000), raceCtrl.signal);
+            }),
+          );
+          raceCtrl.abort(new DOMException("Ganador encontrado", "AbortError"));
+          return winner.text;
+        } catch (aggErr) {
+          raceCtrl.abort(new DOMException("Ronda finalizada", "AbortError"));
+          if (aggErr?.errors) errors.push(...aggErr.errors.map((e) => e?.message || String(e)));
+        }
       }
-    }
 
-    // 3) Ronda 2: Carrera en paralelo con todos los respaldos restantes (jina-html, allorigins-json, thingproxy, allorigins-raw)
-    const wave2 = ordered.slice(3);
-    if (wave2.length > 0) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-      try {
-        const winner = await Promise.any(
-          wave2.map((t) => trySingleTextTarget(t, targetUrl, ctrl.signal)),
-        );
-        clearTimeout(timer);
-        ctrl.abort();
-        return winner.text;
-      } catch (aggErr) {
-        clearTimeout(timer);
-        ctrl.abort();
-        if (aggErr?.errors) errors.push(...aggErr.errors.map((e) => e?.message || String(e)));
+      // 3) Ronda de respaldo secuencial con pausa breve entre pasarelas alternativas
+      const wave2 = ordered.slice(3);
+      for (const backup of wave2) {
+        try {
+          const r = await trySingleTextTarget(backup, targetUrl, Math.min(timeoutMs, 14000));
+          return r.text;
+        } catch (err) {
+          errors.push(err?.message || String(err));
+          await sleep(200);
+        }
       }
-    }
 
-    const summary = errors.slice(0, 3).join(" · ") || "bloqueo de red";
-    throw new Error(
-      `No se pudo conectar con ${new URL(targetUrl).hostname} (${summary}). Si tu navegador o bloqueador de anuncios filtra proxies públicos, activa un Worker propio en "Local DB".`,
-    );
+      // 4) Última oportunidad tras enfriamiento de 900 ms limpiando penalizaciones temporales
+      await sleep(900);
+      resetProxyCooldowns();
+      for (const retryTarget of rawTargets.slice(0, 2)) {
+        try {
+          const r = await trySingleTextTarget(retryTarget, targetUrl, timeoutMs);
+          return r.text;
+        } catch (err) {
+          errors.push(err?.message || String(err));
+        }
+      }
+
+      const cleanErrors = errors.filter((e) => !e.includes("Cancelado")).slice(0, 2).join(" · ") || "red saturada";
+      throw new Error(`No se pudo descargar tras varios reintentos (${cleanErrors}).`);
+    } finally {
+      releaseTextSlot();
+    }
   })().finally(() => {
     inFlightTextRequests.delete(targetUrl);
   });
 
   inFlightTextRequests.set(targetUrl, job);
   return job;
+}
+
+// Concurrencia controlada también para imágenes en lotes grandes (máx. 6 imágenes simultáneas en todo el navegador)
+const MAX_CONCURRENT_IMAGES = 6;
+let activeImgCount = 0;
+const imgQueue = [];
+
+function acquireImgSlot() {
+  if (activeImgCount < MAX_CONCURRENT_IMAGES) {
+    activeImgCount += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => imgQueue.push(resolve));
+}
+
+function releaseImgSlot() {
+  if (imgQueue.length > 0) {
+    const next = imgQueue.shift();
+    next();
+  } else {
+    activeImgCount = Math.max(0, activeImgCount - 1);
+  }
 }
 
 const imageSessionCache = new Map();
@@ -294,94 +375,71 @@ export async function fetchImageForPdf(imageUrl) {
     return imageSessionCache.get(imageUrl);
   }
 
-  const targets = buildImageProxyTargets(imageUrl);
-  let bytes = null;
-  let lastErr = null;
-
-  // Carrera rápida entre CDNs de imágenes + proxy.cors.dev
-  const primaryWave = targets.slice(0, 3);
-  {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7500);
-    try {
-      bytes = await Promise.any(
-        primaryWave.map(async (t) => {
-          const r = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const b = await r.arrayBuffer();
-          if (!b || b.byteLength < 64) throw new Error("Imagen vacía");
-          return new Uint8Array(b);
-        }),
-      );
-      clearTimeout(timer);
-      ctrl.abort();
-    } catch (err) {
-      clearTimeout(timer);
-      ctrl.abort();
-      lastErr = err;
+  await acquireImgSlot();
+  try {
+    if (imageSessionCache.has(imageUrl)) {
+      return imageSessionCache.get(imageUrl);
     }
-  }
 
-  if (!bytes && targets.length > 3) {
-    const rest = targets.slice(3);
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 9000);
-    try {
-      bytes = await Promise.any(
-        rest.map(async (t) => {
-          const r = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const b = await r.arrayBuffer();
-          if (!b || b.byteLength < 64) throw new Error("Imagen vacía");
-          return new Uint8Array(b);
-        }),
-      );
-      clearTimeout(timer);
-      ctrl.abort();
-    } catch (err) {
-      clearTimeout(timer);
-      ctrl.abort();
-      lastErr = err;
+    const targets = buildImageProxyTargets(imageUrl);
+    let bytes = null;
+    let lastErr = null;
+
+    // Intentar primero wsrv.nl (CDN de imágenes dedicada, no compite con los proxies HTML)
+    for (let i = 0; i < targets.length; i += 1) {
+      const t = targets[i];
+      try {
+        const r = await fetchWithTimeout(t.url, {}, i < 2 ? 8000 : 11000);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const b = await r.arrayBuffer();
+        if (!b || b.byteLength < 64) throw new Error("Imagen vacía");
+        bytes = new Uint8Array(b);
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
     }
+
+    if (!bytes) {
+      throw lastErr || new Error(`No se pudo descargar imagen: ${imageUrl}`);
+    }
+
+    const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
+    const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+
+    const bmp = await createImageBitmap(new Blob([bytes]));
+    const width = bmp.width;
+    const height = bmp.height;
+
+    let result;
+    if (isJpg || isPng) {
+      bmp.close();
+      result = { bytes, format: isJpg ? "jpg" : "png", width, height };
+    } else {
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext("2d").drawImage(bmp, 0, 0);
+      bmp.close();
+
+      const pngBlob = await new Promise((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/png"),
+      );
+      result = {
+        bytes: new Uint8Array(await pngBlob.arrayBuffer()),
+        format: "png",
+        width,
+        height,
+      };
+    }
+
+    if (imageSessionCache.size > 200) {
+      const oldest = imageSessionCache.keys().next().value;
+      imageSessionCache.delete(oldest);
+    }
+    imageSessionCache.set(imageUrl, result);
+    return result;
+  } finally {
+    releaseImgSlot();
   }
-
-  if (!bytes) {
-    throw lastErr || new Error(`No se pudo descargar imagen: ${imageUrl}`);
-  }
-
-  const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
-  const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
-
-  const bmp = await createImageBitmap(new Blob([bytes]));
-  const width = bmp.width;
-  const height = bmp.height;
-
-  let result;
-  if (isJpg || isPng) {
-    bmp.close();
-    result = { bytes, format: isJpg ? "jpg" : "png", width, height };
-  } else {
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    canvas.getContext("2d").drawImage(bmp, 0, 0);
-    bmp.close();
-
-    const pngBlob = await new Promise((resolve, reject) =>
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/png"),
-    );
-    result = {
-      bytes: new Uint8Array(await pngBlob.arrayBuffer()),
-      format: "png",
-      width,
-      height,
-    };
-  }
-
-  if (imageSessionCache.size > 150) {
-    const oldest = imageSessionCache.keys().next().value;
-    imageSessionCache.delete(oldest);
-  }
-  imageSessionCache.set(imageUrl, result);
-  return result;
 }

@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Eye, FileStack, FolderArchive, Loader2, Package } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Eye, FileStack, FolderArchive, Loader2, Package, RefreshCw } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import {
   apiErrorMessage,
   buildIndividualZipBlob,
   generateSelectedSectionPdfs,
+  getOrCreateSectionPdf,
   triggerBlobDownload,
 } from "../lib/api";
 import { executeGuideMerge, validateSectionPdfs } from "../lib/pdfMerger";
@@ -22,14 +23,78 @@ export default function DownloadAll({ items, title }) {
     setState((s) => (s.phase === "running" ? s : { phase: "idle" }));
   }, [key]);
 
+  /**
+   * Regenera desde cero (borrando caché IndexedDB y HTML) únicamente los apartados que hayan dado error o incidencia en validación.
+   */
+  const healProblematicPdfs = async (currentPdfs, failedList, contentProblems) => {
+    const problemUrls = new Set();
+    for (const f of failedList) {
+      if (f.url) problemUrls.add(f.url);
+    }
+    for (const p of contentProblems) {
+      const match = currentPdfs.find((x) => x.filename === p.filename);
+      if (match?.url) problemUrls.add(match.url);
+    }
+
+    const targetsToRecreate = items.filter((it) => problemUrls.has(it.url));
+    if (!targetsToRecreate.length) {
+      return { pdfs: currentPdfs, stillFailed: failedList };
+    }
+
+    const byUrl = new Map(currentPdfs.map((p) => [p.url, p]));
+    const stillFailed = [];
+
+    for (let i = 0; i < targetsToRecreate.length; i += 1) {
+      const it = targetsToRecreate[i];
+      const name = safeFilename(it.filename || it.name || `${it.index} - Seccion`);
+      setState({
+        phase: "running",
+        current: `Volviendo a crear PDF (${i + 1}/${targetsToRecreate.length}): ${name}…`,
+        done: i,
+        total: targetsToRecreate.length,
+      });
+      try {
+        const fresh = await getOrCreateSectionPdf(it.url, name, {
+          gameTitle: title,
+          forceRefresh: true,
+        });
+        byUrl.set(it.url, {
+          index: it.index,
+          url: it.url,
+          filename: `${name}.pdf`,
+          bytes: fresh.bytes,
+          item: it,
+        });
+      } catch (err) {
+        byUrl.delete(it.url);
+        stillFailed.push({
+          filename: `${name}.pdf`,
+          url: it.url,
+          index: it.index,
+          reason: err?.message || "No se pudo recrear el PDF",
+        });
+      }
+    }
+
+    const mergedList = items.map((it) => byUrl.get(it.url)).filter(Boolean);
+    return { pdfs: mergedList, stillFailed };
+  };
+
   const runIndividualZip = async () => {
     setChoiceOpen(false);
     setMergeReport(null);
     setState({ phase: "running", current: "Generando apartados en PDF…", done: 0, total: count });
     try {
-      const { pdfs } = await generateSelectedSectionPdfs(items, title, (p) =>
+      let { pdfs, failed } = await generateSelectedSectionPdfs(items, title, (p) =>
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       );
+
+      // Si algún PDF individual tuvo problema al crearse, volver a crearlo automáticamente antes de empaquetar
+      if (failed.length > 0) {
+        const healed = await healProblematicPdfs(pdfs, failed, []);
+        pdfs = healed.pdfs;
+      }
+
       if (!pdfs.length) throw new Error("No se pudo generar ningún PDF.");
       const zipBlob = await buildIndividualZipBlob(pdfs, (p) =>
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
@@ -46,7 +111,12 @@ export default function DownloadAll({ items, title }) {
 
   const finishMerge = async (validatedFiles, skipProblems = false, problemSet = new Set()) => {
     setValidationAlert(null);
-    setState({ phase: "running", current: "Analizando bandas y maquetando PDF continuo…", done: 0, total: validatedFiles.length });
+    setState({
+      phase: "running",
+      current: "Analizando bandas y maquetando PDF continuo…",
+      done: 0,
+      total: validatedFiles.length,
+    });
     try {
       const res = await executeGuideMerge(validatedFiles, title, {
         skipProblems,
@@ -79,20 +149,35 @@ export default function DownloadAll({ items, title }) {
     setMergeReport(null);
     setState({ phase: "running", current: "Generando apartados seleccionados…", done: 0, total: count });
     try {
-      const { pdfs, failed } = await generateSelectedSectionPdfs(items, title, (p) =>
+      let { pdfs, failed } = await generateSelectedSectionPdfs(items, title, (p) =>
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       );
-      if (!pdfs.length) throw new Error("No se pudo generar ningún apartado.");
 
-      const check = await validateSectionPdfs(pdfs, (p) =>
+      let check = await validateSectionPdfs(pdfs, (p) =>
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       );
+
+      // AUTO-RECREACIÓN: si la revisión detecta cualquier PDF fallido, vacío, corrupto o con poco texto, vuelve a crearlo automáticamente y revalida
+      if (failed.length > 0 || check.problems.length > 0) {
+        const healed = await healProblematicPdfs(check.files, failed, check.problems);
+        pdfs = healed.pdfs;
+        failed = healed.stillFailed;
+        check = await validateSectionPdfs(pdfs, (p) =>
+          setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+        );
+      }
+
+      if (!check.files.length && !failed.length) {
+        throw new Error("No se pudo generar ningún apartado.");
+      }
 
       const allProblems = [...failed, ...check.problems];
       if (allProblems.length > 0 || check.gaps.length > 0 || check.dups.length > 0) {
         setState({ phase: "idle" });
         setValidationAlert({
           files: check.files,
+          failed,
+          contentProblems: check.problems,
           problems: allProblems,
           gaps: check.gaps,
           dups: check.dups,
@@ -100,6 +185,34 @@ export default function DownloadAll({ items, title }) {
         return;
       }
 
+      await finishMerge(check.files, false, new Set());
+    } catch (err) {
+      setState({ phase: "error", message: apiErrorMessage(err) });
+    }
+  };
+
+  const retryOnlyProblemSectionsFromModal = async () => {
+    if (!validationAlert) return;
+    const snap = validationAlert;
+    setValidationAlert(null);
+    try {
+      const healed = await healProblematicPdfs(snap.files, snap.failed || [], snap.contentProblems || []);
+      const check = await validateSectionPdfs(healed.pdfs, (p) =>
+        setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+      );
+      const allProblems = [...healed.stillFailed, ...check.problems];
+      if (allProblems.length > 0 || check.gaps.length > 0 || check.dups.length > 0) {
+        setState({ phase: "idle" });
+        setValidationAlert({
+          files: check.files,
+          failed: healed.stillFailed,
+          contentProblems: check.problems,
+          problems: allProblems,
+          gaps: check.gaps,
+          dups: check.dups,
+        });
+        return;
+      }
       await finishMerge(check.files, false, new Set());
     } catch (err) {
       setState({ phase: "error", message: apiErrorMessage(err) });
@@ -250,7 +363,7 @@ export default function DownloadAll({ items, title }) {
         </DialogContent>
       </Dialog>
 
-      {/* Parada obligatoria de seguridad ante apartados vacíos o saltos de numeración */}
+      {/* Parada de seguridad tras intentar regenerar automáticamente los PDFs con problemas */}
       <Dialog open={!!validationAlert} onOpenChange={(o) => !o && setValidationAlert(null)}>
         <DialogContent className="max-w-lg p-6" data-testid="merge-validation-modal">
           <div className="flex items-center gap-2.5 text-amber-400">
@@ -260,7 +373,7 @@ export default function DownloadAll({ items, title }) {
             </DialogTitle>
           </div>
           <DialogDescription className="mt-2 text-xs text-slate-300">
-            Se ha detenido la unión antes de continuar porque se han detectado las siguientes incidencias:
+            Tras intentar recrear automáticamente los apartados problemáticos, persisten las siguientes incidencias:
           </DialogDescription>
 
           <div className="mt-3 max-h-56 overflow-auto rounded-xl border border-amber-500/30 bg-[#070a10] p-3 text-xs space-y-1.5">
@@ -281,32 +394,44 @@ export default function DownloadAll({ items, title }) {
             )}
           </div>
 
-          <div className="mt-5 flex flex-wrap justify-end gap-2.5">
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
             <button
               type="button"
               onClick={() => setValidationAlert(null)}
-              className="rounded-xl border border-cyan-500/40 px-4 py-2 text-xs font-bold text-cyan-300 hover:bg-cyan-500/15"
+              className="rounded-xl border border-cyan-500/40 px-3.5 py-2 text-xs font-bold text-cyan-300 hover:bg-cyan-500/15"
             >
-              Detener y revisar selección
+              Detener y revisar
             </button>
-            <button
-              type="button"
-              onClick={() =>
-                finishMerge(
-                  validationAlert.files,
-                  true,
-                  new Set(validationAlert.problems.map((p) => p.filename)),
-                )
-              }
-              className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
-            >
-              Continuar omitiendo incidencias
-            </button>
+            {validationAlert?.problems?.length > 0 && (
+              <button
+                type="button"
+                data-testid="recreate-failed-pdfs-button"
+                onClick={retryOnlyProblemSectionsFromModal}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Volver a crear fallidos ({validationAlert.problems.length})
+              </button>
+            )}
+            {validationAlert?.files?.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  finishMerge(
+                    validationAlert.files,
+                    true,
+                    new Set(validationAlert.problems.map((p) => p.filename)),
+                  )
+                }
+                className="rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
+              >
+                Unir omitiendo incidencias
+              </button>
+            )}
           </div>
         </DialogContent>
       </Dialog>
 
-      {/* Modal de verificación visual post-unión (primera, cambio de apartado, recuadros y última) */}
+      {/* Modal de verificación visual post-unión */}
       <Dialog
         open={!!mergeReport?.modalOpen}
         onOpenChange={(o) => !o && setMergeReport((r) => (r ? { ...r, modalOpen: false } : null))}

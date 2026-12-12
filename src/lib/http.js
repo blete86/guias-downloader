@@ -31,15 +31,20 @@ function buildTextProxyTargets(targetUrl) {
     });
   }
 
-  // Proxies públicos activos sin API key compatible con GitHub Pages (*.github.io)
+  // Pasarelas activas de alta velocidad en Cloudflare Edge (sin API key, verificadas en 2026)
   list.push(
-    { id: "codetabs", url: `https://api.codetabs.com/v1/proxy?quest=${enc}`, mode: "raw" },
-    { id: "killcors", url: `https://proxy.killcors.com/?url=${enc}`, mode: "raw" },
-    { id: "allorigins-json", url: `https://api.allorigins.win/get?url=${enc}`, mode: "allorigins-json" },
+    { id: "corsdev", url: `https://proxy.cors.dev/${targetUrl}`, mode: "raw" },
+    { id: "corsfix", url: `https://proxy.corsfix.com/?${targetUrl}`, mode: "raw" },
     { id: "corslol", url: `https://api.cors.lol/?url=${enc}`, mode: "raw" },
-    { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}`, mode: "raw" },
+    {
+      id: "jina-html",
+      url: `https://r.jina.ai/${targetUrl}`,
+      mode: "raw",
+      headers: { "X-Return-Format": "html" },
+    },
+    { id: "allorigins-json", url: `https://api.allorigins.win/get?url=${enc}`, mode: "allorigins-json" },
     { id: "thingproxy", url: `https://thingproxy.freeboard.io/fetch/${targetUrl}`, mode: "raw" },
-    { id: "corseu", url: `https://cors.eu.org/${targetUrl}`, mode: "raw" },
+    { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}`, mode: "raw" },
   );
 
   return list;
@@ -58,13 +63,12 @@ function buildImageProxyTargets(imageUrl) {
     });
   }
 
-  // CDNs de imágenes globales con CORS nativo (ultrarrápidas y sin consumir cuota de los proxies HTML)
+  // CDNs globales de imágenes + proxy.cors.dev (600 req/min, binario directo hasta 6 MB)
   list.push(
     { id: "wsrv", url: `https://wsrv.nl/?url=${enc}` },
     { id: "wp-photon", url: `https://i0.wp.com/${stripped}` },
-    { id: "killcors", url: `https://proxy.killcors.com/?url=${enc}` },
-    { id: "codetabs", url: `https://api.codetabs.com/v1/proxy?quest=${enc}` },
-    { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}` },
+    { id: "corsdev-img", url: `https://proxy.cors.dev/${imageUrl}` },
+    { id: "corsfix-img", url: `https://proxy.corsfix.com/?${imageUrl}` },
   );
 
   return list;
@@ -74,14 +78,12 @@ let preferredTextProxyId = null;
 const proxyCooldownUntil = new Map();
 
 function isCoolingDown(id) {
-  const until = proxyCooldownUntil.get(id) || 0;
-  return until > Date.now();
+  return (proxyCooldownUntil.get(id) || 0) > Date.now();
 }
 
 function markProxyFailure(id, status = 0) {
   if (id === "custom") return;
-  // Si devuelve 401/403 (requiere pago/clave) enfriar 10 min; si 429/5xx o timeout, enfriar 20s
-  const ms = status === 401 || status === 403 ? 10 * 60 * 1000 : 20 * 1000;
+  const ms = status === 401 || status === 403 ? 10 * 60 * 1000 : 25 * 1000;
   proxyCooldownUntil.set(id, Date.now() + ms);
   if (preferredTextProxyId === id) preferredTextProxyId = null;
 }
@@ -107,13 +109,15 @@ export function decodeHtmlBuffer(buffer, contentType = "") {
 
 function isValidTargetHtml(text, targetUrl) {
   if (!text || text.length < 120) return false;
-  const lower = text.slice(0, 4500).toLowerCase();
+  const lower = text.slice(0, 5000).toLowerCase();
 
   if (
     lower.includes("free usage is limited to localhost") ||
     lower.includes("api key is required") ||
-    lower.includes("we had to disable html content") ||
-    lower.includes("country blocked! your country is blocked") ||
+    lower.includes("domain is not whitelisted") ||
+    lower.includes("origin is not allowed") ||
+    lower.includes("target_not_allowed") ||
+    lower.includes("owner_opted_out") ||
     lower.includes("attention required! | cloudflare") ||
     (lower.includes("<title>just a moment...</title>") && lower.includes("cloudflare")) ||
     lower.includes("rate limit exceeded") ||
@@ -128,7 +132,8 @@ function isValidTargetHtml(text, targetUrl) {
       lower.includes('id="guias"') ||
       lower.includes("id='guias'") ||
       lower.includes("gtext") ||
-      lower.includes("gmenu")
+      lower.includes("gmenu") ||
+      lower.includes("gtit")
     );
   }
 
@@ -138,10 +143,12 @@ function isValidTargetHtml(text, targetUrl) {
 async function trySingleTextTarget(t, targetUrl, signal) {
   let res;
   try {
-    res = await fetch(t.url, { signal, credentials: "omit" });
+    const opts = { signal, credentials: "omit" };
+    if (t.headers) opts.headers = t.headers;
+    res = await fetch(t.url, opts);
   } catch (err) {
     if (!signal?.aborted) markProxyFailure(t.id, 0);
-    throw err;
+    throw new Error(`${t.id}: ${err?.message || "red"}`);
   }
 
   if (!res.ok) {
@@ -169,7 +176,7 @@ async function trySingleTextTarget(t, targetUrl, signal) {
 
   if (!isValidTargetHtml(text, targetUrl)) {
     markProxyFailure(t.id, 502);
-    throw new Error(`${t.id}: HTML bloqueado o no válido`);
+    throw new Error(`${t.id}: contenido bloqueado`);
   }
 
   markProxySuccess(t.id);
@@ -179,19 +186,17 @@ async function trySingleTextTarget(t, targetUrl, signal) {
 const inFlightTextRequests = new Map();
 
 export async function fetchText(targetUrl, { timeoutMs = 14000 } = {}) {
-  // Deduplicar peticiones idénticas simultáneas (p. ej. screenshots + vista previa de la sección 1)
   if (inFlightTextRequests.has(targetUrl)) {
     return inFlightTextRequests.get(targetUrl);
   }
 
   const job = (async () => {
     const rawTargets = buildTextProxyTargets(targetUrl);
-
-    // Separar proxies activos de los que están en enfriamiento temporal, poniendo el preferido primero
     const healthy = rawTargets.filter((t) => !isCoolingDown(t.id));
     const cooled = rawTargets.filter((t) => isCoolingDown(t.id));
     const ordered = [...healthy, ...cooled];
 
+    // Si ya descubrimos el proxy más rápido que funciona en la red del usuario, ponerlo primero
     if (preferredTextProxyId) {
       const idx = ordered.findIndex((t) => t.id === preferredTextProxyId);
       if (idx > 0) {
@@ -202,7 +207,7 @@ export async function fetchText(targetUrl, { timeoutMs = 14000 } = {}) {
 
     const errors = [];
 
-    // Si hay un proxy personalizado (Cloudflare Worker propio), probarlo primero en solitario (0 ruido)
+    // 0) Si el usuario configuró un Worker propio, va directo (~30 ms, 100.000 req/día sin límites)
     if (ordered[0]?.id === "custom") {
       const customTarget = ordered.shift();
       const ctrl = new AbortController();
@@ -217,11 +222,26 @@ export async function fetchText(targetUrl, { timeoutMs = 14000 } = {}) {
       }
     }
 
-    // Ronda 1: carrera paralela entre los 3 mejores proxies activos
+    // 1) Si ya hay un proxy ganador verificado en esta sesión, probarlo rápido en solitario (1800 ms) para no abrir conexiones extra
+    if (preferredTextProxyId && ordered[0]?.id === preferredTextProxyId) {
+      const fastTarget = ordered[0];
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2200);
+      try {
+        const r = await trySingleTextTarget(fastTarget, targetUrl, ctrl.signal);
+        clearTimeout(timer);
+        return r.text;
+      } catch {
+        clearTimeout(timer);
+        // Si tarda >2.2s o falla, pasamos inmediatamente a carrera paralela
+      }
+    }
+
+    // 2) Ronda 1: Carrera en paralelo entre las 3 pasarelas principales (cors.dev, corsfix, cors.lol)
     const wave1 = ordered.slice(0, 3);
     if (wave1.length > 0) {
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 10000));
+      const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 9500));
       try {
         const winner = await Promise.any(
           wave1.map((t) => trySingleTextTarget(t, targetUrl, ctrl.signal)),
@@ -232,13 +252,11 @@ export async function fetchText(targetUrl, { timeoutMs = 14000 } = {}) {
       } catch (aggErr) {
         clearTimeout(timer);
         ctrl.abort();
-        if (aggErr?.errors) {
-          errors.push(...aggErr.errors.map((e) => e?.message || String(e)));
-        }
+        if (aggErr?.errors) errors.push(...aggErr.errors.map((e) => e?.message || String(e)));
       }
     }
 
-    // Ronda 2: carrera paralela con los proxies restantes de respaldo
+    // 3) Ronda 2: Carrera en paralelo con todos los respaldos restantes (jina-html, allorigins-json, thingproxy, allorigins-raw)
     const wave2 = ordered.slice(3);
     if (wave2.length > 0) {
       const ctrl = new AbortController();
@@ -253,30 +271,13 @@ export async function fetchText(targetUrl, { timeoutMs = 14000 } = {}) {
       } catch (aggErr) {
         clearTimeout(timer);
         ctrl.abort();
-        if (aggErr?.errors) {
-          errors.push(...aggErr.errors.map((e) => e?.message || String(e)));
-        }
+        if (aggErr?.errors) errors.push(...aggErr.errors.map((e) => e?.message || String(e)));
       }
     }
 
-    // Ronda 3: pausa breve de 600 ms y último intento secuencial con allorigins-json y codetabs por si hubo pico puntual
-    await new Promise((r) => setTimeout(r, 600));
-    for (const fallback of rawTargets.slice(0, 3)) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-      try {
-        const res = await trySingleTextTarget(fallback, targetUrl, ctrl.signal);
-        clearTimeout(timer);
-        return res.text;
-      } catch (err) {
-        clearTimeout(timer);
-        errors.push(err?.message || String(err));
-      }
-    }
-
-    const detail = errors.length ? errors[0] : "tiempo agotado";
+    const summary = errors.slice(0, 3).join(" · ") || "bloqueo de red";
     throw new Error(
-      `No se pudo conectar con ${new URL(targetUrl).hostname} (${detail}). Pulsa "Local DB" arriba a la derecha para activar un Worker propio gratuito si tu red bloquea proxies públicos.`,
+      `No se pudo conectar con ${new URL(targetUrl).hostname} (${summary}). Si tu navegador o bloqueador de anuncios filtra proxies públicos, activa un Worker propio en "Local DB".`,
     );
   })().finally(() => {
     inFlightTextRequests.delete(targetUrl);
@@ -297,14 +298,14 @@ export async function fetchImageForPdf(imageUrl) {
   let bytes = null;
   let lastErr = null;
 
-  // Carrera rápida entre las 2 CDNs de imágenes (wsrv.nl e i0.wp.com)
-  const cdnWave = targets.slice(0, 2);
+  // Carrera rápida entre CDNs de imágenes + proxy.cors.dev
+  const primaryWave = targets.slice(0, 3);
   {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const timer = setTimeout(() => ctrl.abort(), 7500);
     try {
       bytes = await Promise.any(
-        cdnWave.map(async (t) => {
+        primaryWave.map(async (t) => {
           const r = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const b = await r.arrayBuffer();
@@ -321,11 +322,10 @@ export async function fetchImageForPdf(imageUrl) {
     }
   }
 
-  // Respaldo con el resto de proxies si la imagen no estaba accesible vía CDN
-  if (!bytes && targets.length > 2) {
-    const rest = targets.slice(2);
+  if (!bytes && targets.length > 3) {
+    const rest = targets.slice(3);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);
+    const timer = setTimeout(() => ctrl.abort(), 9000);
     try {
       bytes = await Promise.any(
         rest.map(async (t) => {

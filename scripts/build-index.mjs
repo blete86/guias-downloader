@@ -138,7 +138,7 @@ async function fetchHtmlWithFallbacks(pageUrl) {
   // 3) Fallback vía proxies públicos si la IP del runner de GitHub Actions está filtrada
   const enc = encodeURIComponent(pageUrl);
   const proxies = [
-    `https://api.codetabs.com/v1/proxy/?quest=${enc}`,
+    `https://proxy.cors.dev/${pageUrl}`, `https://proxy.corsfix.com/?${pageUrl}`,
     `https://api.allorigins.win/raw?url=${enc}`,
   ];
   for (const pUrl of proxies) {

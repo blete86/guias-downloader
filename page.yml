@@ -1,0 +1,151 @@
+# ==============================================================================
+#  page.yml — ARCHIVO RECONSTRUIDO (NO ES EL ORIGINAL)
+# ==============================================================================
+#  El page.yml original del proyecto de Emergent NO se ha podido recuperar:
+#   - La URL pública no lo sirve: /page.yml devuelve el HTML de la propia SPA y
+#     /api/page.yml responde 404.
+#   - No hubo acceso al repositorio ni a los archivos del contenedor de Emergent.
+#  Este archivo se ha escrito a partir de la auditoría funcional del 12/12/2026
+#  y describe las páginas, componentes, API y estilos verificados. Su formato es
+#  propio de esta reconstrucción: si recuperas el original (p. ej. con
+#  "Save to GitHub" en Emergent), sustitúyelo y compara con este.
+#  Ningún proceso de build lee este archivo; es documentación declarativa.
+# ==============================================================================
+version: 1
+reconstructed: true
+source_audit: docs/AUDITORIA.md
+audited_url: https://guias-gaming.preview.emergentagent.com/
+audit_date: "2026-12-12"
+
+app:
+  name: EliteGuías Downloader
+  title: EliteGuías Downloader
+  language: es
+  description: >
+    Buscador de guías de eliteguias.com con ficha del juego (Metacritic,
+    HowLongToBeat, tráiler de YouTube, capturas) y descarga de cada sección de
+    la guía en PDF o de varias secciones en un ZIP.
+  credit: Creado por Blete
+  auth: none            # verificado: no hay registro, login, roles ni panel de administración
+  routing: single-view  # verificado: la URL siempre es "/"; la ficha se muestra por estado
+
+theme:
+  background: "#070a10"
+  background_gradients:
+    - "radial-gradient(900px at 15% -10%, rgba(0,240,255,.10), transparent 45%)"
+    - "radial-gradient(900px at 85% 10%, rgba(255,0,122,.10), transparent 45%)"
+  grid_overlay: { color: "rgba(0,240,255,.05)", size: 44px }
+  colors:
+    primary: "cyan-400 (oklch(0.789 0.154 211.53))"
+    primary_button: "cyan-500"
+    accent_gradient: "from-cyan-500 via-fuchsia-600 to-pink-500"
+    text: "#f8fafc"
+    muted: slate-400
+    panel_bg: "rgba(16,20,30,.78)"
+    panel_border: "rgba(0,240,255,.15)"
+  fonts:
+    heading: Outfit (900, mayúsculas, tracking-tight)
+    body: DM Sans
+    mono: JetBrains Mono (etiquetas en mayúsculas con tracking amplio)
+  effects:
+    text-glow-cyan: "0 0 14px rgba(0,240,255,.55)"
+    glow-cyan: "0 0 18px rgba(0,240,255,.35)"
+    panel_radius: 16px
+
+layout:
+  header:
+    sticky: true
+    left: { component: Logo, testid: logo-home, action: volver a inicio, text: "ELITEGUÍAS DOWNLOADER" }
+    right: { text: "PDF ENGINE", icon: zap }
+  footer:
+    testid: creator-credit
+    text: "Datos y guías: eliteguias.com · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete"
+
+views:
+  - id: home
+    path: /
+    components:
+      - eyebrow: "GUÍAS DE VIDEOJUEGOS · ELITEGUÍAS"
+      - heading: ["ENCUENTRA TU GUÍA.", "DESCÁRGALA EN PDF."]
+      - text: "Busca cualquier juego, consulta su puntuación de Metacritic, duración, trailer e imágenes, y descarga cada sección de la guía como PDF."
+      - component: SearchBar
+        testids: [search-input, autocomplete-dropdown, autocomplete-item]
+        placeholder: "Busca un videojuego..."
+        api: GET /api/search?q=
+        behaviour:
+          - sugerencias mientras se escribe
+          - flechas arriba/abajo para resaltar; Enter abre la sugerencia resaltada
+          - Enter sin sugerencia resaltada no hace nada
+      - hint: "+ 1300 GUÍAS · ESCRIBE PARA VER SUGERENCIAS EN TIEMPO REAL"
+
+  - id: game-detail
+    path: /           # misma URL; se muestra al elegir un juego
+    testid: game-detail
+    api: GET /api/game?url=&refresh=false
+    components:
+      - { component: BackButton, testid: back-button, text: "Volver al buscador" }
+      - { component: Cover, testid: game-cover }
+      - { eyebrow: "GUÍA · ELITEGUÍAS" }
+      - { component: Title, testid: game-title }
+      - component: RefreshButton
+        testid: refresh-button
+        text: "Actualizar datos"
+        aria_label: "Actualizar Metacritic, duración, trailer e imágenes"
+        api: GET /api/game?url=&refresh=true
+      - { component: InfoPanel, fields: [Plataforma, Desarrollador, Distribuidor, Lanzamiento] }
+      - { component: MetacriticBadge, testids: [metacritic-badge, metacritic-link], link_text: "Ver en Metacritic →" }
+      - component: HltbDeck
+        testid: hltb-deck
+        title: "DURACIÓN · HOWLONGTOBEAT"
+        cards: [Historia, "Historia + Extra", "100%"]
+        empty_text: "Duraciones no disponibles para este juego."
+      - { component: YoutubeEmbed, testid: youtube-embed, title: "TRAILER / GAMEPLAY EN ESPAÑOL" }
+      - { component: Gallery, testid: screenshot-gallery, title: "IMÁGENES DEL JUEGO", thumbnails: 6 }
+      - component: DownloadAll
+        testids: [download-all-panel, zip-selected-count, download-all-zip-button]
+        api: ["POST /api/pdf/zip/start", "GET /api/pdf/zip/status/{job_id}", "GET /api/pdf/zip/download/{job_id}"]
+        states:
+          idle: "DESCARGAR ZIP (N)"
+          empty: "Marca al menos una sección para generar el ZIP."
+          running: "GENERANDO… + barra de progreso (sección actual, hechas/total)"
+          ready: "¡LISTO! — ZIP generado con N secciones. La descarga debería iniciarse automáticamente."
+      - component: PdfSections
+        testids: [pdf-sections, selection-count, select-all-toggle, group-select-toggle, section-row,
+                  section-checkbox, view-pdf-button, download-pdf-button]
+        title: "SECCIONES DE LA GUÍA"
+        default_selection: all
+        toggles: ["Quitar todo / Seleccionar todo", "Quitar grupo / Marcar grupo"]
+      - component: PdfViewer
+        testids: [pdf-viewer-modal, viewer-newtab-button, viewer-download-button, pdf-canvas-container]
+        loading_text: "GENERANDO VISTA PREVIA…"
+        api: GET /api/pdf?url=&name=&inline=true
+        renderer: pdf.js (canvas)
+
+api:
+  base: /api
+  endpoints:
+    - { method: GET,  path: /api/search, params: [q], returns: "{results: [{name, url, slug}]}" }
+    - method: GET
+      path: /api/game
+      params: [url, refresh]
+      returns: >
+        {url, slug, title, platform, developer, publisher, release, banner, cover,
+         metacritic_score, metacritic_link, hltb: {main, main_extra, completionist, name} | null,
+         youtube_embed, youtube_link, screenshots: [url], sections: [{group, items: [{index, name, url, filename}]}],
+         cached_at}
+    - { method: GET,  path: /api/pdf, params: [url, name, inline], returns: application/pdf }
+    - { method: POST, path: /api/pdf/zip/start, body: "{items: [{url, name}], title}", returns: "{job_id}" }
+    - { method: GET,  path: "/api/pdf/zip/status/{job_id}", returns: "{status, total, done, current_name, error}" }
+    - { method: GET,  path: "/api/pdf/zip/download/{job_id}", returns: application/zip }
+
+data_sources:
+  guides: https://www.eliteguias.com/guias/{letra}/guias_{letra}.php   # índice A-Z + "0"
+  game_page: https://www.eliteguias.com/guias/{l}/{abrev}/{slug}.php
+  metacritic: https://www.metacritic.com/game/{slug}/
+  hltb: howlongtobeatpy
+  youtube: búsqueda "<título> trailer español"
+  pdf_engine: WeasyPrint
+
+storage:
+  database: MongoDB
+  collections: [guides_index, games, meta]

@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+/* Tokens observados en la app original (estilos calculados en el navegador). */
+@theme {
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-heading: "Outfit", "Chivo", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root {
+  --foreground: 210 40% 98%;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  color: hsl(var(--foreground));
+  background-color: #070a10;
+  background-image:
+    radial-gradient(900px circle at 15% -10%, rgba(0, 240, 255, 0.1), transparent 45%),
+    radial-gradient(900px circle at 85% 10%, rgba(255, 0, 122, 0.1), transparent 45%);
+  background-attachment: fixed;
+}
+
+@utility font-heading {
+  font-family: var(--font-heading);
+}
+@utility font-mono2 {
+  font-family: var(--font-mono);
+}
+@utility text-glow-cyan {
+  text-shadow: 0 0 14px rgba(0, 240, 255, 0.55);
+}
+@utility glow-cyan {
+  box-shadow: 0 0 18px rgba(0, 240, 255, 0.35);
+}
+@utility glow-magenta {
+  box-shadow: 0 0 18px rgba(255, 0, 122, 0.35);
+}
+@utility grid-overlay {
+  background-image:
+    linear-gradient(rgba(0, 240, 255, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 240, 255, 0.05) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+@utility panel {
+  background-color: rgba(16, 20, 30, 0.78);
+  border: 1px solid rgba(0, 240, 255, 0.15);
+  border-radius: 16px;
+  backdrop-filter: blur(8px);
+}
+/* Aproximación: la regla exacta de .scanlines no se pudo leer del original. */
+@utility scanlines {
+  &::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: repeating-linear-gradient(
+      to bottom,
+      rgba(255, 255, 255, 0.025) 0,
+      rgba(255, 255, 255, 0.025) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+  }
+}
+
+::selection {
+  background: rgba(0, 240, 255, 0.35);
+  color: #fff;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0f17;
+}
+::-webkit-scrollbar-thumb {
+  background: #164a52;
+  border-radius: 6px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #1d6b77;
+}

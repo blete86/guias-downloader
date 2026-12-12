@@ -1,0 +1,170 @@
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChevronLeft, Loader2, RefreshCw, SquarePlay } from "lucide-react";
+import { apiErrorMessage, getGame } from "../lib/api";
+import { HltbDeck, InfoPanel, MetacriticBadge } from "./Stats";
+import Gallery from "./Gallery";
+import DownloadAll from "./DownloadAll";
+import PdfSections from "./PdfSections";
+// pdf.js pesa ~700 kB: el visor se carga solo cuando se abre.
+const PdfViewer = lazy(() => import("./PdfViewer"));
+
+export default function GameDetail({ game: picked, onBack }) {
+  const qc = useQueryClient();
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState(null);
+  const [viewing, setViewing] = useState(null);
+  const [selected, setSelected] = useState(new Set());
+
+  const { data: game, isLoading, error } = useQuery({
+    queryKey: ["game", picked.url],
+    queryFn: () => getGame(picked.url, false),
+  });
+
+  const sections = useMemo(() => game?.sections || [], [game]);
+  const allItems = useMemo(() => sections.flatMap((g) => g.items), [sections]);
+
+  // Todas las secciones empiezan marcadas, como en la app original.
+  useEffect(() => {
+    setSelected(new Set(allItems.map((i) => i.index)));
+  }, [allItems]);
+
+  const refresh = async () => {
+    setRefreshing(true);
+    setRefreshError(null);
+    try {
+      const fresh = await getGame(picked.url, true);
+      qc.setQueryData(["game", picked.url], fresh);
+    } catch (err) {
+      setRefreshError(apiErrorMessage(err));
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const back = (
+    <button
+      type="button"
+      onClick={onBack}
+      data-testid="back-button"
+      className="mb-6 inline-flex items-center gap-1.5 text-sm text-cyan-400 hover:text-cyan-300"
+    >
+      <ChevronLeft className="h-4 w-4" /> Volver al buscador
+    </button>
+  );
+
+  if (isLoading) {
+    return (
+      <div>
+        {back}
+        <div className="flex flex-col items-center justify-center gap-3 py-32 text-cyan-400" data-testid="game-loading">
+          <Loader2 className="h-8 w-8 animate-spin" />
+          <p className="text-[11px] font-mono2 uppercase tracking-[0.3em]">Cargando {picked.name}…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (error || !game) {
+    return (
+      <div>
+        {back}
+        <div className="panel p-6 text-center text-rose-400" data-testid="game-error">
+          No se pudo cargar la guía: {apiErrorMessage(error)}
+        </div>
+      </div>
+    );
+  }
+
+  const chosen = allItems.filter((i) => selected.has(i.index));
+
+  return (
+    <div className="space-y-8" data-testid="game-detail">
+      <div>
+        {back}
+        <div className="grid gap-6 md:grid-cols-3">
+          <div className="panel overflow-hidden self-start">
+            <img
+              src={game.banner || game.cover}
+              onError={(e) => {
+                if (game.cover && e.currentTarget.src !== game.cover) e.currentTarget.src = game.cover;
+              }}
+              alt={game.title}
+              data-testid="game-cover"
+              className="w-full h-full max-h-[420px] object-cover"
+            />
+          </div>
+          <div className="md:col-span-2 space-y-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">Guía · EliteGuías</p>
+                <h1
+                  data-testid="game-title"
+                  className="font-heading text-4xl sm:text-5xl font-black uppercase tracking-tight text-white text-glow-cyan"
+                >
+                  {game.title}
+                </h1>
+              </div>
+              <button
+                type="button"
+                onClick={refresh}
+                disabled={refreshing}
+                data-testid="refresh-button"
+                aria-label="Actualizar Metacritic, duración, trailer e imágenes"
+                title="Actualizar Metacritic, duración, trailer e imágenes"
+                className="shrink-0 flex items-center gap-2 rounded-full border border-cyan-500/40 px-4 py-2 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
+              >
+                <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+                <span className="hidden sm:inline">Actualizar datos</span>
+              </button>
+            </div>
+            {refreshError && <p className="text-xs text-rose-400">{refreshError}</p>}
+            <InfoPanel game={game} />
+            <MetacriticBadge score={game.metacritic_score} link={game.metacritic_link} />
+          </div>
+        </div>
+      </div>
+
+      <HltbDeck hltb={game.hltb} />
+
+      <div className="grid gap-6 lg:grid-cols-[1.42fr_1fr]">
+        <section>
+          <h3 className="mb-3 flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
+            <SquarePlay className="h-3.5 w-3.5" /> Trailer / Gameplay en español
+          </h3>
+          <div className="panel scanlines relative overflow-hidden aspect-video" data-testid="youtube-embed">
+            {game.youtube_embed ? (
+              <iframe
+                title="trailer"
+                src={game.youtube_embed}
+                className="absolute inset-0 h-full w-full"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+              />
+            ) : (
+              <a
+                href={game.youtube_link}
+                target="_blank"
+                rel="noreferrer"
+                className="absolute inset-0 flex items-center justify-center text-sm text-cyan-300 hover:text-cyan-200"
+              >
+                Buscar tráiler en YouTube →
+              </a>
+            )}
+          </div>
+        </section>
+        <Gallery images={game.screenshots} title={game.title} />
+      </div>
+
+      <DownloadAll items={chosen} title={game.title} />
+
+      <PdfSections sections={sections} selected={selected} setSelected={setSelected} onView={setViewing} />
+
+      {viewing && (
+        <Suspense fallback={null}>
+          <PdfViewer item={viewing} onClose={() => setViewing(null)} />
+        </Suspense>
+      )}
+    </div>
+  );
+}

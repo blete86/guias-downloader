@@ -14,9 +14,12 @@ import { fetchText, resetProxyCooldowns } from "./http";
 import { fetchSectionHtmlCached, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
 import {
+  resolveHltbData,
+  resolveMetacriticData,
+  resolveWikidataGameIds,
+} from "./gameExtras";
+import {
   ELITEGUIAS_BASE,
-  fetchHltb,
-  fetchMetacritic,
   fetchYoutube,
   isGuideUrl,
   letterPageUrl,
@@ -357,6 +360,7 @@ export async function getGame(url, refresh = false) {
 export async function enrichGameExtras(baseGame, onPartialUpdate) {
   if (!baseGame || !baseGame.url) return baseGame;
   const title = baseGame.title || baseGame.slug.replace(/-/g, " ");
+  const releaseText = baseGame.release || "";
   let current = { ...baseGame };
 
   const applyPatch = (patch) => {
@@ -364,7 +368,9 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     onPartialUpdate?.(current);
   };
 
-  // 1) Tráiler (usa API directa con CORS sin gastar proxies) + capturas de la 1ª sección (queda cacheada para el PDF 1)
+  // Resolver IDs universales en Wikidata (CORS nativo directo, ~120 ms, sin proxies) en paralelo con tráiler y capturas
+  const wdPromise = resolveWikidataGameIds(title, releaseText);
+
   await Promise.allSettled([
     fetchYoutube(title).then((yt) => {
       if (yt) applyPatch(yt);
@@ -372,24 +378,28 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     fetchScreenshotsFromFirstSection(baseGame.sections).then((screenshots) => {
       if (screenshots?.length) applyPatch({ screenshots });
     }),
+    wdPromise.then(async (wdInfo) => {
+      await Promise.allSettled([
+        resolveMetacriticData(title, releaseText, wdInfo).then((meta) => {
+          if (meta && (meta.metacritic_score != null || meta.metacritic_link)) {
+            applyPatch(meta);
+          }
+        }),
+        resolveHltbData(title, releaseText, wdInfo).then((hltb) => {
+          if (hltb) {
+            applyPatch({ hltb });
+          }
+        }),
+      ]);
+    }),
   ]);
 
-  // 2) Metacritic y HLTB de forma escalonada para no saturar el límite por segundo de los proxies CORS gratuitos
-  try {
-    const meta = await fetchMetacritic(title);
-    if (meta) applyPatch(meta);
-  } catch {
-    // opcional
-  }
-
-  try {
-    const hltb = await fetchHltb(title);
-    if (hltb) applyPatch({ hltb });
-  } catch {
-    // opcional
-  }
-
-  current = { ...current, extras_loaded: true, cached_at: new Date().toISOString() };
+  current = {
+    ...current,
+    extras_loaded: true,
+    extras_version: 2,
+    cached_at: new Date().toISOString(),
+  };
   await saveCachedGame(current);
   onPartialUpdate?.(current);
   return current;

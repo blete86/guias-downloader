@@ -1,4 +1,4 @@
-const CACHE_NAME = "guias-downloader-v6";
+const CACHE_NAME = "guias-downloader-v7";
 const PRECACHE_URLS = [
   "./",
   "./index.html",

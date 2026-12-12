@@ -8,16 +8,17 @@ import DownloadAll from "./DownloadAll";
 import PdfSections from "./PdfSections";
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
+const sessionEnrichedUrls = new Set();
 
 export default function GameDetail({ game: picked, onBack }) {
   const qc = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingExtras, setLoadingExtras] = useState(false);
   const [refreshError, setRefreshError] = useState(null);
   const [viewing, setViewing] = useState(null);
   const [selected, setSelected] = useState(new Set());
   const enrichingUrlRef = useRef(null);
 
-  // Precargar fuentes PDF en segundo plano nada más entrar en una ficha
   useEffect(() => {
     preloadPdfFonts();
   }, []);
@@ -27,14 +28,28 @@ export default function GameDetail({ game: picked, onBack }) {
     queryFn: () => getGame(picked.url, false),
   });
 
-  // Cargar Metacritic, HLTB, tráiler y capturas en segundo plano sin bloquear la ficha ni las secciones
+  // Enriquecer Metacritic, HLTB, tráiler y capturas si es nuevo, de versión anterior, o le faltó algún dato en una sesión previa
   useEffect(() => {
-    if (!game || game.extras_loaded || enrichingUrlRef.current === game.url) return;
+    if (!game || enrichingUrlRef.current === game.url) return;
+    const missingAnyMetric = game.metacritic_score == null || !game.hltb;
+    const needsEnrich =
+      !game.extras_loaded ||
+      game.extras_version !== 2 ||
+      (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
+
+    if (!needsEnrich) return;
+
     enrichingUrlRef.current = game.url;
+    sessionEnrichedUrls.add(game.url);
+    setLoadingExtras(true);
+
     enrichGameExtras(game, (updated) => {
       qc.setQueryData(["game", picked.url], updated);
     }).finally(() => {
-      if (enrichingUrlRef.current === game.url) enrichingUrlRef.current = null;
+      if (enrichingUrlRef.current === game.url) {
+        enrichingUrlRef.current = null;
+      }
+      setLoadingExtras(false);
     });
   }, [game, picked.url, qc]);
 
@@ -47,6 +62,7 @@ export default function GameDetail({ game: picked, onBack }) {
 
   const refresh = async () => {
     setRefreshing(true);
+    setLoadingExtras(true);
     setRefreshError(null);
     enrichingUrlRef.current = picked.url;
     try {
@@ -59,6 +75,7 @@ export default function GameDetail({ game: picked, onBack }) {
       setRefreshError(apiErrorMessage(err));
     } finally {
       enrichingUrlRef.current = null;
+      setLoadingExtras(false);
       setRefreshing(false);
     }
   };
@@ -98,6 +115,7 @@ export default function GameDetail({ game: picked, onBack }) {
   }
 
   const chosen = allItems.filter((i) => selected.has(i.index));
+  const extrasBusy = loadingExtras || refreshing;
 
   return (
     <div className="space-y-8" data-testid="game-detail">
@@ -142,12 +160,16 @@ export default function GameDetail({ game: picked, onBack }) {
             </div>
             {refreshError && <p className="text-xs text-rose-400">{refreshError}</p>}
             <InfoPanel game={game} />
-            <MetacriticBadge score={game.metacritic_score} link={game.metacritic_link} />
+            <MetacriticBadge
+              score={game.metacritic_score}
+              link={game.metacritic_link}
+              loading={extrasBusy}
+            />
           </div>
         </div>
       </div>
 
-      <HltbDeck hltb={game.hltb} />
+      <HltbDeck hltb={game.hltb} loading={extrasBusy} />
 
       <div className="grid gap-6 lg:grid-cols-[1.42fr_1fr]">
         <section>

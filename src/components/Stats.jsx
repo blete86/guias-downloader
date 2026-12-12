@@ -1,4 +1,4 @@
-import { Building2, Calendar, Code2, Monitor, Star } from "lucide-react";
+import { Building2, Calendar, Code2, Loader2, Monitor, Star } from "lucide-react";
 import { cn } from "../lib/utils";
 
 function InfoItem({ icon: Icon, label, value }) {
@@ -30,24 +30,32 @@ function scoreTone(score) {
   return "border-rose-500 text-rose-400 shadow-[0_0_18px_rgba(244,63,94,0.35)]";
 }
 
-export function MetacriticBadge({ score, link }) {
+export function MetacriticBadge({ score, link, loading = false }) {
   const has = typeof score === "number";
   return (
     <div className="panel p-5 flex items-center gap-4" data-testid="metacritic-badge">
       <div
         className={cn(
           "flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border-2 font-heading text-2xl font-black",
-          has ? scoreTone(score) : "border-slate-600 text-slate-500",
+          has
+            ? scoreTone(score)
+            : loading
+              ? "border-cyan-500/40 text-cyan-400"
+              : "border-slate-600 text-slate-500",
         )}
       >
-        {has ? score : "—"}
+        {has ? score : loading ? <Loader2 className="h-6 w-6 animate-spin" /> : "—"}
       </div>
       <div>
         <p className="flex items-center gap-1.5 text-[11px] font-mono2 uppercase tracking-[0.25em] text-cyan-400">
           <Star className="h-3 w-3" /> Metacritic
         </p>
         <p className="mt-1 text-sm text-slate-300">
-          {has ? "Puntuación de la crítica" : "Puntuación no disponible"}
+          {has
+            ? "Puntuación de la crítica"
+            : loading
+              ? "Consultando puntuación…"
+              : "Puntuación no disponible"}
         </p>
         {link && (
           <a
@@ -71,7 +79,7 @@ const HLTB_ROWS = [
   { key: "completionist", label: "100%", color: "text-purple-500", bar: "bg-purple-600" },
 ];
 
-export function HltbDeck({ hltb }) {
+export function HltbDeck({ hltb, loading = false }) {
   const values = HLTB_ROWS.map((r) => hltb?.[r.key]).filter((v) => typeof v === "number");
   const max = values.length ? Math.max(...values) : 0;
   return (
@@ -80,8 +88,15 @@ export function HltbDeck({ hltb }) {
         Duración · HowLongToBeat
       </h3>
       {values.length === 0 ? (
-        <div className="panel p-4 text-sm text-slate-500" data-testid="hltb-deck">
-          Duraciones no disponibles para este juego.
+        <div className="panel p-4 flex items-center gap-2.5 text-sm text-slate-400" data-testid="hltb-deck">
+          {loading ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+              <span>Consultando duraciones en HowLongToBeat…</span>
+            </>
+          ) : (
+            <span className="text-slate-500">Duraciones no disponibles para este juego.</span>
+          )}
         </div>
       ) : (
         <div className="grid gap-3 sm:grid-cols-3" data-testid="hltb-deck">

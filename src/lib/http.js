@@ -443,3 +443,117 @@ export async function fetchImageForPdf(imageUrl) {
     releaseImgSlot();
   }
 }
+
+
+/**
+ * Descarga ligera e independiente para APIs externas (Steam JSON, Metacritic, HowLongToBeat)
+ * sin ocupar la cola de secciones PDF de Eliteguías y permitiendo respuestas JSON cortas (< 120 bytes).
+ */
+export async function fetchExternalResource(targetUrl, { timeoutMs = 11000, allowShort = true, preferJinaReader = false } = {}) {
+  const custom = getCustomProxy();
+  const enc = encodeURIComponent(targetUrl);
+  const candidates = [];
+
+  if (custom) {
+    candidates.push({
+      id: "custom",
+      url: custom.includes("{url}") ? custom.replace("{url}", enc) : `${custom}${enc}`,
+      mode: "raw",
+    });
+  }
+
+  if (preferJinaReader) {
+    candidates.push(
+      {
+        id: "jina-text",
+        url: `https://r.jina.ai/${targetUrl}`,
+        mode: "raw",
+        headers: { Accept: "text/plain" },
+      },
+      {
+        id: "jina-html",
+        url: `https://r.jina.ai/${targetUrl}`,
+        mode: "raw",
+        headers: { "X-Return-Format": "html" },
+      },
+    );
+  }
+
+  candidates.push(
+    { id: "corsdev", url: `https://proxy.cors.dev/${targetUrl}`, mode: "raw" },
+    { id: "corsfix", url: `https://proxy.corsfix.com/?${targetUrl}`, mode: "raw" },
+    { id: "allorigins-json", url: `https://api.allorigins.win/get?url=${enc}`, mode: "allorigins-json" },
+    { id: "corslol", url: `https://api.cors.lol/?url=${enc}`, mode: "raw" },
+    { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}`, mode: "raw" },
+  );
+
+  if (!preferJinaReader) {
+    candidates.push({
+      id: "jina-text",
+      url: `https://r.jina.ai/${targetUrl}`,
+      mode: "raw",
+      headers: { Accept: "text/plain" },
+    });
+  }
+
+  const isBadPayload = (txt) => {
+    if (!txt || (!allowShort && txt.length < 80)) return true;
+    const low = txt.slice(0, 3000).toLowerCase();
+    return (
+      low.includes("free usage is limited to localhost") ||
+      low.includes("api key is required") ||
+      low.includes("domain is not whitelisted") ||
+      low.includes("origin is not allowed") ||
+      low.includes("target_not_allowed") ||
+      low.includes("attention required! | cloudflare") ||
+      (low.includes("<title>just a moment...</title>") && low.includes("cloudflare")) ||
+      low.includes("rate limit exceeded")
+    );
+  };
+
+  const tryOne = async (c, signal) => {
+    const opts = c.headers ? { headers: c.headers } : {};
+    const res = await fetchWithTimeout(c.url, opts, timeoutMs, signal);
+    if (!res.ok) throw new Error(`${c.id}: HTTP ${res.status}`);
+    let txt = "";
+    if (c.mode === "allorigins-json") {
+      const data = await res.json();
+      if (data?.status?.http_code >= 400) throw new Error(`HTTP ${data.status.http_code}`);
+      txt = typeof data?.contents === "string" ? data.contents : "";
+    } else {
+      const buf = await res.arrayBuffer();
+      txt = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
+    }
+    if (isBadPayload(txt)) throw new Error(`${c.id}: bloqueado`);
+    return txt;
+  };
+
+  // Carrera escalonada de los 3 primeros candidatos
+  const wave1 = candidates.slice(0, 3);
+  const raceCtrl = new AbortController();
+  try {
+    const winner = await Promise.any(
+      wave1.map(async (c, idx) => {
+        if (idx > 0) {
+          await sleep(idx * 350);
+          if (raceCtrl.signal.aborted) throw new Error("Cancelado");
+        }
+        return tryOne(c, raceCtrl.signal);
+      }),
+    );
+    raceCtrl.abort(new DOMException("OK", "AbortError"));
+    return winner;
+  } catch {
+    raceCtrl.abort(new DOMException("Fallback", "AbortError"));
+  }
+
+  for (const backup of candidates.slice(3)) {
+    try {
+      return await tryOne(backup, null);
+    } catch {
+      // probar siguiente
+    }
+  }
+
+  throw new Error(`No disponible: ${targetUrl}`);
+}

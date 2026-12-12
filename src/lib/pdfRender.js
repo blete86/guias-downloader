@@ -1,6 +1,6 @@
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
-import { fetchImageForPdf, fetchText } from "./http";
+import { fetchImageForPdf, fetchText, repairMojibake } from "./http";
 import { parseHtml } from "./scrapers";
 
 export const PW = 595.276;
@@ -55,15 +55,14 @@ export function preloadPdfFonts() {
   return fontCachePromise;
 }
 
-async function embedFonts(pdfDoc) {
+async function embedFonts(pdfDoc, needsItalic = false) {
   const [regBuf, boldBuf, italicBuf] = await preloadPdfFonts();
   if (regBuf && boldBuf) {
     try {
       pdfDoc.registerFontkit(fontkit);
-      // IMPORTANTE: subset: false evita el bug de reindexado CFF/CID de @pdf-lib/fontkit donde desaparecen letras en pdf.js y visores
       const regular = await pdfDoc.embedFont(regBuf, { subset: false });
       const bold = await pdfDoc.embedFont(boldBuf, { subset: false });
-      const italic = italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: false }) : regular;
+      const italic = needsItalic && italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: false }) : regular;
       return { regular, bold, italic };
     } catch {
       // Fallback seguro a fuentes estándar WinAnsi de PDF
@@ -76,7 +75,7 @@ async function embedFonts(pdfDoc) {
 }
 
 function normalizeTypography(text) {
-  return (text || "")
+  return repairMojibake(text || "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\uFEFF]/g, "")
     .replace(/\u00a0/g, " ")
     .replace(/[\u200b-\u200d]/g, "")
@@ -348,7 +347,8 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
 
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(sectionFilename);
-  const fonts = await embedFonts(pdfDoc);
+  const hasItalic = blocks.some((b) => b.runs?.some((r) => r.italic) || b.paragraphs?.some((p) => p.some((r) => r.italic)));
+  const fonts = await embedFonts(pdfDoc, hasItalic);
 
   // Descargar hasta 10 imágenes simultáneamente desde CDN wsrv.nl (~3-4x más rápido)
   const uniqueImgUrls = Array.from(new Set(blocks.filter((b) => b.type === "img").map((b) => b.src)));

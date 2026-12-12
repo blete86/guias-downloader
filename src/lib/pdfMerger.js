@@ -15,7 +15,8 @@ const DPI = 144;
 const INK_THRESHOLD = 236;
 const IGNORE_LEFT_PT = 36;
 const BOX_COL_PT = 561;
-const DEFAULT_SPLIT_MB = 30;
+// En las especificaciones originales 30 MB era el límite de adjunto del chat; en web permitimos un único PDF hasta 180 MB y solo dividimos guías gigantes para evitar errores de memoria, empaquetándolas en un único ZIP.
+const DEFAULT_SPLIT_MB = 180;
 
 function mulMatrix(m, n) {
   const [a, b, c, d, e, f] = m;
@@ -246,6 +247,100 @@ async function analyzePdfs(files, onProgress) {
   return res;
 }
 
+
+function deduplicateIdenticalStreams(pdfDoc) {
+  try {
+    const indirectObjects = pdfDoc.context.enumerateIndirectObjects();
+    const buckets = new Map();
+    const remap = new Map();
+
+    for (const [ref, obj] of indirectObjects) {
+      const bytes = obj?.contents;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 4096) continue;
+
+      const len = bytes.byteLength;
+      const mid = len >> 1;
+      const fp = `${len}:${bytes[0]},${bytes[17]},${bytes[mid]},${bytes[mid + 13]},${bytes[len - 19]},${bytes[len - 1]}`;
+
+      let list = buckets.get(fp);
+      if (!list) {
+        list = [];
+        buckets.set(fp, list);
+      }
+
+      let matchedRef = null;
+      for (const cand of list) {
+        if (cand.bytes.byteLength !== len) continue;
+        let equal = true;
+        for (let i = 0; i < len; i += 1) {
+          if (cand.bytes[i] !== bytes[i]) {
+            equal = false;
+            break;
+          }
+        }
+        if (equal) {
+          matchedRef = cand.ref;
+          break;
+        }
+      }
+
+      if (matchedRef) {
+        remap.set(ref, matchedRef);
+      } else {
+        list.push({ ref, bytes });
+      }
+    }
+
+    if (remap.size === 0) return;
+
+    const replaceRefsInValue = (val, visited) => {
+      if (!val || typeof val !== "object") return val;
+      if (remap.has(val)) return remap.get(val);
+      if (visited.has(val)) return val;
+
+      if (val.dict instanceof Map) {
+        visited.add(val);
+        for (const [k, v] of val.dict.entries()) {
+          if (remap.has(v)) {
+            val.dict.set(k, remap.get(v));
+          } else if (v && typeof v === "object") {
+            replaceRefsInValue(v, visited);
+          }
+        }
+        return val;
+      }
+
+      if (Array.isArray(val.array)) {
+        visited.add(val);
+        for (let i = 0; i < val.array.length; i += 1) {
+          const v = val.array[i];
+          if (remap.has(v)) {
+            val.array[i] = remap.get(v);
+          } else if (v && typeof v === "object") {
+            replaceRefsInValue(v, visited);
+          }
+        }
+      }
+      return val;
+    };
+
+    const visited = new Set();
+    for (const [ref, obj] of indirectObjects) {
+      if (remap.has(ref)) continue;
+      replaceRefsInValue(obj, visited);
+      if (obj?.dict instanceof Map) {
+        replaceRefsInValue(obj.dict, visited);
+      }
+    }
+
+    for (const dupRef of remap.keys()) {
+      pdfDoc.context.delete(dupRef);
+    }
+  } catch {
+    // conservar intacto si cambia representación interna
+  }
+}
+
 function attachOutlines(pdfDoc, entries) {
   if (!entries.length) return;
   const pages = pdfDoc.getPages();
@@ -400,6 +495,7 @@ async function layoutAndWrite(analyzedData, gameTitle, pagenum = true, pageStart
   }));
   attachOutlines(outDoc, outlineEntries);
   outDoc.setTitle(`Guía ${gameTitle || "Completa"}`);
+  deduplicateIdenticalStreams(outDoc);
 
   const mergedBytes = await outDoc.save({ useObjectStreams: true });
   return {

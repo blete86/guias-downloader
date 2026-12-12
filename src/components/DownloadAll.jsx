@@ -124,18 +124,40 @@ export default function DownloadAll({ items, title }) {
         onProgress: (p) => setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       });
 
-      for (const part of res.parts) {
-        triggerBlobDownload(new Blob([part.bytes], { type: "application/pdf" }), part.filename);
+      // Entrega siempre en UNA ÚNICA descarga:
+      // - Si es 1 único PDF de tamaño normal (<= 80 MB): descarga directa del archivo .pdf único.
+      // - Si supera 80 MB o tuvo que dividirse en partes (> 180 MB para no agotar memoria): se mete dentro de un único .zip para que el navegador no bloquee múltiples descargas ni dé error.
+      const totalMb = res.parts.reduce((acc, p) => acc + p.sizeMb, 0);
+      let deliveryNote = ` (${totalMb.toFixed(1)} MB)`;
+
+      if (res.parts.length === 1 && totalMb <= 80) {
+        const only = res.parts[0];
+        triggerBlobDownload(new Blob([only.bytes], { type: "application/pdf" }), only.filename);
+      } else {
+        setState({
+          phase: "running",
+          current:
+            res.parts.length > 1
+              ? `Empaquetando las ${res.parts.length} partes en un único ZIP…`
+              : "Comprimiendo PDF de gran tamaño en un ZIP…",
+          done: validatedFiles.length,
+          total: validatedFiles.length,
+        });
+        const zipBlob = await buildIndividualZipBlob(
+          res.parts.map((p) => ({ filename: p.filename, bytes: p.bytes })),
+          (p) => setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+        );
+        const zipName = `${safeFilename(title || "Guia")} - Guia Unida.zip`;
+        triggerBlobDownload(zipBlob, zipName);
+        deliveryNote =
+          res.parts.length > 1
+            ? ` · Entregado en un único ZIP dividido en ${res.parts.length} partes (${res.parts
+                .map((p) => `${p.filename}: págs. ${p.pageStart}-${p.pageEnd}, ${p.sizeMb} MB`)
+                .join(" | ")})`
+            : ` · Entregado en ZIP por gran tamaño (${totalMb.toFixed(1)} MB)`;
       }
 
-      const partsInfo =
-        res.parts.length > 1
-          ? ` · Dividido en ${res.parts.length} partes (${res.parts
-              .map((p) => `${p.filename}: págs. ${p.pageStart}-${p.pageEnd}, ${p.sizeMb} MB`)
-              .join(" | ")})`
-          : "";
-
-      const summary = `PDF unido optimizado: ${res.originalPages} págs originales → ${res.finalPages} págs finales · Palabras perdidas: ${res.missingWords} · Relleno medio: ${Math.round(res.avgFill * 100)}%${partsInfo}.`;
+      const summary = `PDF unido optimizado: ${res.originalPages} págs originales → ${res.finalPages} págs finales · Palabras perdidas: ${res.missingWords} · Relleno medio: ${Math.round(res.avgFill * 100)}%${deliveryNote}.`;
 
       setMergeReport(res);
       setState({ phase: "ready", summary });
@@ -335,7 +357,7 @@ export default function DownloadAll({ items, title }) {
                 </p>
                 <p className="mt-1 text-xs text-slate-300">
                   Flujo continuo A4 sin espacios en blanco ni saltos entre apartados, texto 100% vectorial, sin
-                  cabeceras repetidas, con número de página en el pie, índice de marcadores y división par si supera 30 MB.
+                  cabeceras repetidas, con número de página en el pie, índice de marcadores y empaquetado automático en ZIP si es de gran tamaño.
                 </p>
               </div>
             </button>

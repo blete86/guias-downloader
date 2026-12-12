@@ -41,12 +41,11 @@ function decodeHtmlEntities(str) {
 
 function decodeBuffer(buf) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-  const head = new TextDecoder("ascii", { fatal: false }).decode(bytes.subarray(0, 1200)).toLowerCase();
-  if (head.includes("iso-8859-1") || head.includes("windows-1252")) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
     return new TextDecoder("windows-1252").decode(bytes);
   }
-  const utf8 = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  return utf8.includes("\uFFFD") ? new TextDecoder("windows-1252").decode(bytes) : utf8;
 }
 
 function extractAttr(attrs, attrName) {

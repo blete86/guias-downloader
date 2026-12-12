@@ -10,7 +10,7 @@ import {
   upsertGuidesEntries,
 } from "./db";
 import { fetchText } from "./http";
-import { preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
+import { fetchSectionHtmlCached, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
 import {
   ELITEGUIAS_BASE,
@@ -308,7 +308,7 @@ async function fetchScreenshotsFromFirstSection(sections) {
     for (const item of group.items || []) {
       if (item.url.includes("eliteguias.com")) {
         try {
-          return parseSectionImages(await fetchText(item.url, { timeoutMs: 6500 }), item.url, 8);
+          return parseSectionImages(await fetchSectionHtmlCached(item.url), item.url, 8);
         } catch {
           return [];
         }
@@ -363,20 +363,30 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     onPartialUpdate?.(current);
   };
 
+  // 1) Tráiler (usa API directa con CORS sin gastar proxies) + capturas de la 1ª sección (queda cacheada para el PDF 1)
   await Promise.allSettled([
-    fetchScreenshotsFromFirstSection(baseGame.sections).then((screenshots) => {
-      if (screenshots?.length) applyPatch({ screenshots });
-    }),
     fetchYoutube(title).then((yt) => {
       if (yt) applyPatch(yt);
     }),
-    fetchMetacritic(title).then((meta) => {
-      if (meta) applyPatch(meta);
-    }),
-    fetchHltb(title).then((hltb) => {
-      if (hltb) applyPatch({ hltb });
+    fetchScreenshotsFromFirstSection(baseGame.sections).then((screenshots) => {
+      if (screenshots?.length) applyPatch({ screenshots });
     }),
   ]);
+
+  // 2) Metacritic y HLTB de forma escalonada para no saturar el límite por segundo de los proxies CORS gratuitos
+  try {
+    const meta = await fetchMetacritic(title);
+    if (meta) applyPatch(meta);
+  } catch {
+    // opcional
+  }
+
+  try {
+    const hltb = await fetchHltb(title);
+    if (hltb) applyPatch({ hltb });
+  } catch {
+    // opcional
+  }
 
   current = { ...current, extras_loaded: true, cached_at: new Date().toISOString() };
   await saveCachedGame(current);
@@ -446,7 +456,7 @@ export async function generateSelectedSectionPdfs(items, gameTitle, onProgress) 
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(5, items.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(3, items.length) }, () => worker()));
   return { pdfs: results.filter(Boolean), failed };
 }
 

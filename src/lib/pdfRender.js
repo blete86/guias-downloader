@@ -23,6 +23,21 @@ const REMOVE_TAGS = [
 ];
 const AD_HINTS = ["adsbygoogle", "publi", "banner-ad", "advert", "cookie"];
 
+const sectionHtmlMemoryCache = new Map();
+
+export async function fetchSectionHtmlCached(url) {
+  if (sectionHtmlMemoryCache.has(url)) {
+    return sectionHtmlMemoryCache.get(url);
+  }
+  const html = await fetchText(url, { timeoutMs: 14000 });
+  if (sectionHtmlMemoryCache.size > 60) {
+    const oldest = sectionHtmlMemoryCache.keys().next().value;
+    sectionHtmlMemoryCache.delete(oldest);
+  }
+  sectionHtmlMemoryCache.set(url, html);
+  return html;
+}
+
 let fontCachePromise = null;
 
 export function preloadPdfFonts() {
@@ -314,7 +329,7 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
 
 export async function renderSectionPdfBytes(url, sectionFilename = "seccion", gameTitle = "") {
   // Lanzar la descarga de la sección HTML y la precarga de fuentes en paralelo
-  const [html] = await Promise.all([fetchText(url), preloadPdfFonts()]);
+  const [html] = await Promise.all([fetchSectionHtmlCached(url), preloadPdfFonts()]);
   const { root } = cleanAndExtractRoot(html, url);
   const blocks = parseDomBlocks(root);
 

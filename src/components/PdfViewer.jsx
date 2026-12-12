@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, ExternalLink, Loader2 } from "lucide-react";
+import { Download, ExternalLink, Loader2, RefreshCw } from "lucide-react";
 import * as pdfjs from "pdfjs-dist";
 import workerSrc from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
@@ -12,6 +12,7 @@ export default function PdfViewer({ item, gameTitle, onClose }) {
   const [blobUrl, setBlobUrl] = useState(null);
   const [error, setError] = useState(null);
   const [rendering, setRendering] = useState(true);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!item) return undefined;
@@ -33,7 +34,7 @@ export default function PdfViewer({ item, gameTitle, onClose }) {
         const box = containerRef.current;
         if (!box || cancelled) return;
         box.innerHTML = "";
-        const width = Math.min(box.clientWidth - 32, 820);
+        const width = Math.max(280, Math.min((box.clientWidth || 760) - 32, 820));
         for (let n = 1; n <= doc.numPages; n += 1) {
           if (cancelled) return;
           const page = await doc.getPage(n);
@@ -65,7 +66,7 @@ export default function PdfViewer({ item, gameTitle, onClose }) {
       if (task && typeof task.destroy === "function") task.destroy().catch(() => {});
       if (url) URL.revokeObjectURL(url);
     };
-  }, [item, gameTitle]);
+  }, [item, gameTitle, attempt]);
 
   return (
     <Dialog open={!!item} onOpenChange={(o) => !o && onClose()}>
@@ -106,8 +107,15 @@ export default function PdfViewer({ item, gameTitle, onClose }) {
             </div>
           )}
           {error && (
-            <div className="absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-rose-400">
-              {error}
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 p-6 text-center">
+              <p className="max-w-md text-sm text-rose-400">{error}</p>
+              <button
+                type="button"
+                onClick={() => setAttempt((a) => a + 1)}
+                className="inline-flex items-center gap-2 rounded-full border border-cyan-400/50 bg-cyan-500/15 px-4 py-2 text-xs font-bold text-cyan-300 hover:bg-cyan-500/25 transition-colors"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Reintentar vista previa
+              </button>
             </div>
           )}
           <div ref={containerRef} />

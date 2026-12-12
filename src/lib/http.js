@@ -18,6 +18,12 @@ export function setCustomProxy(url) {
   }
 }
 
+function isLocalhostEnv() {
+  if (typeof window === "undefined") return false;
+  const h = window.location.hostname;
+  return h === "localhost" || h === "127.0.0.1" || h.endsWith(".local");
+}
+
 function buildProxyTargets(targetUrl, forBinary = false) {
   const custom = getCustomProxy();
   const enc = encodeURIComponent(targetUrl);
@@ -31,16 +37,29 @@ function buildProxyTargets(targetUrl, forBinary = false) {
     }
   }
 
+  // En localhost corsproxy.io funciona rápido; en dominios públicos (*.github.io) bloquea HTML gratuito.
+  if (isLocalhostEnv()) {
+    list.push({ id: "corsproxy", url: `https://corsproxy.io/?url=${enc}`, mode: "raw" });
+  }
+
   list.push(
-    { id: "corsproxy", url: `https://corsproxy.io/?url=${enc}`, mode: "raw" },
-    { id: "codetabs", url: `https://api.codetabs.com/v1/proxy?quest=${enc}`, mode: "raw" },
-    { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}`, mode: "raw" },
+    { id: "codetabs", url: `https://api.codetabs.com/v1/proxy/?quest=${enc}`, mode: "raw" },
+    { id: "codetabs-alt", url: `https://api.codetabs.com/v1/proxy?quest=${enc}`, mode: "raw" },
   );
 
   if (!forBinary) {
     list.push({ id: "allorigins-json", url: `https://api.allorigins.win/get?url=${enc}`, mode: "allorigins-json" });
-  } else {
+  }
+
+  list.push(
+    { id: "allorigins-raw", url: `https://api.allorigins.win/raw?url=${enc}`, mode: "raw" },
+    { id: "x2u", url: `https://cors.x2u.in/${targetUrl}`, mode: "raw" },
+  );
+
+  if (forBinary) {
     list.push({ id: "wsrv", url: `https://wsrv.nl/?url=${enc}`, mode: "raw" });
+  } else if (!isLocalhostEnv()) {
+    list.push({ id: "corsproxy", url: `https://corsproxy.io/?url=${enc}`, mode: "raw" });
   }
 
   return list;
@@ -68,51 +87,87 @@ export function decodeHtmlBuffer(buffer, contentType = "") {
   return utf8.includes("\uFFFD") ? new TextDecoder("windows-1252").decode(bytes) : utf8;
 }
 
-export async function fetchText(targetUrl, { timeoutMs = 20000 } = {}) {
+function isValidTargetHtml(text, targetUrl) {
+  if (!text || text.length < 120) return false;
+  const sample = text.slice(0, 4000);
+  const lower = sample.toLowerCase();
+
+  // Detectar respuestas falsas HTTP 200 devueltas por proxies bloqueados o Cloudflare
+  if (
+    lower.includes("free usage is limited to localhost") ||
+    lower.includes("we had to disable html content") ||
+    lower.includes("country blocked! your country is blocked") ||
+    lower.includes("attention required! | cloudflare") ||
+    (lower.includes("<title>just a moment...</title>") && lower.includes("cloudflare"))
+  ) {
+    return false;
+  }
+
+  if (targetUrl.includes("eliteguias.com")) {
+    return (
+      lower.includes("eliteguias") ||
+      lower.includes('id="guias"') ||
+      lower.includes("id='guias'") ||
+      lower.includes("gtext") ||
+      lower.includes("gmenu")
+    );
+  }
+
+  return true;
+}
+
+export async function fetchText(targetUrl, { timeoutMs = 9000 } = {}) {
   const targets = orderTargets(buildProxyTargets(targetUrl, false));
   let lastErr = null;
 
   for (const t of targets) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       const res = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
       clearTimeout(timer);
 
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-      if (t.mode === "allorigins-json") {
-        const data = await res.json();
-        if (!data || typeof data.contents !== "string" || !data.contents.length) {
-          throw new Error("Respuesta vacía");
-        }
-        preferredProxyId = t.id;
-        return data.contents;
+      if (!res.ok) {
+        if (preferredProxyId === t.id) preferredProxyId = null;
+        throw new Error(`HTTP ${res.status}`);
       }
 
-      const buf = await res.arrayBuffer();
-      if (!buf || buf.byteLength === 0) throw new Error("Respuesta vacía");
-      const text = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
+      let text = "";
+      if (t.mode === "allorigins-json") {
+        const data = await res.json();
+        text = typeof data?.contents === "string" ? data.contents : "";
+      } else {
+        const buf = await res.arrayBuffer();
+        if (!buf || buf.byteLength === 0) throw new Error("Respuesta vacía");
+        text = decodeHtmlBuffer(buf, res.headers.get("content-type") || "");
+      }
+
+      if (!isValidTargetHtml(text, targetUrl)) {
+        if (preferredProxyId === t.id) preferredProxyId = null;
+        throw new Error(`Respuesta no válida desde proxy ${t.id}`);
+      }
+
       preferredProxyId = t.id;
       return text;
     } catch (err) {
+      clearTimeout(timer);
       lastErr = err;
     }
   }
 
   throw new Error(
-    `No se pudo conectar con ${new URL(targetUrl).hostname} mediante los proxies CORS (${lastErr?.message || "red"}). Puedes configurar un proxy propio en Local DB.`,
+    `No se pudo conectar con ${new URL(targetUrl).hostname} (${lastErr?.message || "red"}). Revisa tu conexión o configura un proxy propio en Local DB.`,
   );
 }
 
-export async function fetchBytes(targetUrl, { timeoutMs = 20000 } = {}) {
+export async function fetchBytes(targetUrl, { timeoutMs = 12000 } = {}) {
   const targets = orderTargets(buildProxyTargets(targetUrl, true));
   let lastErr = null;
 
   for (const t of targets) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       const res = await fetch(t.url, { signal: ctrl.signal, credentials: "omit" });
       clearTimeout(timer);
 
@@ -122,6 +177,7 @@ export async function fetchBytes(targetUrl, { timeoutMs = 20000 } = {}) {
       if (t.id !== "wsrv") preferredProxyId = t.id;
       return new Uint8Array(buf);
     } catch (err) {
+      clearTimeout(timer);
       lastErr = err;
     }
   }
@@ -130,7 +186,7 @@ export async function fetchBytes(targetUrl, { timeoutMs = 20000 } = {}) {
 }
 
 export async function fetchImageForPdf(imageUrl) {
-  const bytes = await fetchBytes(imageUrl, { timeoutMs: 18000 });
+  const bytes = await fetchBytes(imageUrl, { timeoutMs: 15000 });
   const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
   const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
 

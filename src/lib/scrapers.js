@@ -9,9 +9,14 @@ export function parseHtml(html) {
   return new DOMParser().parseFromString(html, "text/html");
 }
 
-export function letterPageUrls(base = ELITEGUIAS_BASE) {
+export function letterPageUrl(letter, base = ELITEGUIAS_BASE) {
   const b = base.replace(/\/$/, "");
-  return LETTERS.map((l) => `${b}/guias/${l}/guias_${l}.php`);
+  const l = /^[a-z]$/i.test(letter) ? letter.toLowerCase() : "0";
+  return `${b}/guias/${l}/guias_${l}.php`;
+}
+
+export function letterPageUrls(base = ELITEGUIAS_BASE) {
+  return LETTERS.map((l) => letterPageUrl(l, base));
 }
 
 export function slugFromUrl(url) {
@@ -30,19 +35,38 @@ export function parseLetterPage(html, pageUrl) {
   const doc = parseHtml(html);
   const root = doc.querySelector("#guias") || doc;
   const out = new Map();
-  for (const a of root.querySelectorAll("a.list[href]")) {
+
+  for (const a of root.querySelectorAll("a[href]")) {
     const rawHref = (a.getAttribute("href") || "").trim();
-    if (!rawHref) continue;
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue;
+
     let url;
     try {
       url = new URL(rawHref, pageUrl).href;
     } catch {
       continue;
     }
-    const name = (a.textContent || "").replace(/\s+/g, " ").trim();
-    if (!name || !url.toLowerCase().endsWith(".php")) continue;
-    out.set(url, { name, url, slug: slugFromUrl(url), norm: normalize(name) });
+
+    const hasListClass = a.classList.contains("list");
+    const matchesGuidePattern = GUIDE_URL_RE.test(url);
+
+    if (!hasListClass && !matchesGuidePattern) continue;
+    if (!url.toLowerCase().endsWith(".php")) continue;
+    if (/\/guias(_[a-z0-9])?\.php$/i.test(url)) continue;
+    if (!hasListClass && /(-p\d+|_trucos|_logros|_trofeos)\.php$/i.test(url)) continue;
+
+    let name = (a.textContent || "").replace(/\s+/g, " ").trim();
+    name = name.replace(/^\s*gu[ií]a\s+/i, "").trim();
+    if (!name || out.has(url)) continue;
+
+    out.set(url, {
+      name,
+      url,
+      slug: slugFromUrl(url),
+      norm: normalize(name),
+    });
   }
+
   return Array.from(out.values());
 }
 
@@ -184,7 +208,7 @@ export function metacriticUrl(title) {
 export async function fetchMetacritic(title) {
   const url = metacriticUrl(title);
   try {
-    const html = await fetchText(url, { timeoutMs: 12000 });
+    const html = await fetchText(url, { timeoutMs: 10000 });
     const doc = parseHtml(html);
     for (const s of doc.querySelectorAll('script[type="application/ld+json"]')) {
       try {
@@ -216,7 +240,7 @@ export function youtubeSearchUrl(title) {
 export async function fetchYoutube(title) {
   const link = youtubeSearchUrl(title);
   try {
-    const html = await fetchText(link, { timeoutMs: 10000 });
+    const html = await fetchText(link, { timeoutMs: 9000 });
     const m = html.match(/"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"/);
     if (m && m[1]) return { youtube_embed: `https://www.youtube.com/embed/${m[1]}`, youtube_link: link };
   } catch {
@@ -226,7 +250,7 @@ export async function fetchYoutube(title) {
   try {
     const q = encodeURIComponent(`${title} trailer español`);
     const res = await fetch(`https://pipedapi.kavin.rocks/search?q=${q}&filter=videos`, {
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(7000),
     });
     if (res.ok) {
       const data = await res.json();
@@ -251,7 +275,7 @@ function hoursOrNull(seconds) {
 export async function fetchHltb(title) {
   try {
     const searchUrl = `https://howlongtobeat.com/?q=${encodeURIComponent(title)}`;
-    const html = await fetchText(searchUrl, { timeoutMs: 10000 });
+    const html = await fetchText(searchUrl, { timeoutMs: 9000 });
     const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
     if (m) {
       const nextData = JSON.parse(m[1]);

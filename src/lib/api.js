@@ -1,6 +1,5 @@
 import JSZip from "jszip";
 import {
-  countGuidesIndex,
   getAllGuidesIndex,
   getCachedGame,
   getCachedPdf,
@@ -8,15 +7,18 @@ import {
   saveCachedGame,
   saveCachedPdf,
   saveGuidesIndex,
+  upsertGuidesEntries,
 } from "./db";
 import { fetchText } from "./http";
 import { renderSectionPdfBytes } from "./pdfRender";
 import {
+  ELITEGUIAS_BASE,
   fetchHltb,
   fetchMetacritic,
   fetchYoutube,
   isGuideUrl,
-  letterPageUrls,
+  letterPageUrl,
+  LETTERS,
   parseGamePage,
   parseLetterPage,
   parseSectionImages,
@@ -25,7 +27,40 @@ import { normalize, safeFilename } from "./utils";
 
 const INDEX_TTL_MS = 168 * 3600 * 1000;
 const SEARCH_LIMIT = 30;
-let indexBuildPromise = null;
+
+// Caché en memoria (RAM) sincronizada con IndexedDB para filtrado en < 1 ms al escribir
+const memoryIndex = new Map();
+const fetchedLetters = new Set();
+const inFlightLetters = new Map();
+const indexListeners = new Set();
+
+let initPromise = null;
+let isIndexComplete = false;
+let backgroundSyncRunning = false;
+
+export function onIndexUpdate(listener) {
+  indexListeners.add(listener);
+  return () => indexListeners.delete(listener);
+}
+
+export function getIndexStatus() {
+  return {
+    count: memoryIndex.size,
+    complete: isIndexComplete,
+    syncing: backgroundSyncRunning || inFlightLetters.size > 0,
+  };
+}
+
+function notifyIndexListeners() {
+  const st = getIndexStatus();
+  for (const fn of indexListeners) {
+    try {
+      fn(st);
+    } catch {
+      // ignore
+    }
+  }
+}
 
 async function fetchStaticPrebuiltIndex() {
   try {
@@ -40,80 +75,231 @@ async function fetchStaticPrebuiltIndex() {
   return null;
 }
 
-export async function buildLiveGuidesIndex(onProgress) {
-  const urls = letterPageUrls();
-  const map = new Map();
-  const concurrency = 4;
-
-  for (let i = 0; i < urls.length; i += concurrency) {
-    const slice = urls.slice(i, i + concurrency);
-    const settled = await Promise.allSettled(
-      slice.map(async (u) => parseLetterPage(await fetchText(u), u)),
-    );
-    for (const r of settled) {
-      if (r.status === "fulfilled") {
-        for (const item of r.value) map.set(item.url, item);
-      }
+function populateMemory(entries) {
+  for (const e of entries) {
+    if (e && e.url && e.name) {
+      memoryIndex.set(e.url, {
+        name: e.name,
+        url: e.url,
+        slug: e.slug,
+        norm: e.norm || normalize(e.name),
+      });
     }
-    onProgress?.(Math.min(urls.length, i + concurrency), urls.length);
   }
-
-  const list = Array.from(map.values());
-  if (!list.length) throw new Error("No se pudo descargar el índice de guías.");
-  await saveGuidesIndex(list);
-  return list;
 }
 
-export async function ensureGuidesIndex() {
-  const currentCount = await countGuidesIndex();
-  const meta = await getMeta("guides_index");
+async function ensureLetterFetched(letter) {
+  const l = /^[a-z]$/i.test(letter) ? letter.toLowerCase() : "0";
+  if (isIndexComplete || fetchedLetters.has(l)) return;
 
-  if (currentCount > 0) {
-    const age = meta?.updated_at ? Date.now() - Date.parse(meta.updated_at) : Infinity;
-    if (age >= INDEX_TTL_MS && !indexBuildPromise) {
-      indexBuildPromise = (async () => {
-        const prebuilt = await fetchStaticPrebuiltIndex();
-        if (prebuilt) await saveGuidesIndex(prebuilt);
-        else await buildLiveGuidesIndex();
-      })().catch(() => {}).finally(() => { indexBuildPromise = null; });
-    }
+  if (inFlightLetters.has(l)) {
+    await inFlightLetters.get(l);
     return;
   }
 
-  if (!indexBuildPromise) {
-    indexBuildPromise = (async () => {
-      const prebuilt = await fetchStaticPrebuiltIndex();
-      if (prebuilt) {
-        await saveGuidesIndex(prebuilt);
-        return;
+  const p = (async () => {
+    const url = letterPageUrl(l);
+    const html = await fetchText(url);
+    const items = parseLetterPage(html, url);
+    populateMemory(items);
+    fetchedLetters.add(l);
+    const allDone = LETTERS.every((x) => fetchedLetters.has(x));
+    if (allDone) isIndexComplete = true;
+    await upsertGuidesEntries(items, {
+      complete: isIndexComplete,
+      fetchedLetters: Array.from(fetchedLetters),
+    });
+    notifyIndexListeners();
+  })().finally(() => {
+    inFlightLetters.delete(l);
+    notifyIndexListeners();
+  });
+
+  inFlightLetters.set(l, p);
+  await p;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function startBackgroundIndexSync() {
+  if (backgroundSyncRunning || isIndexComplete) return;
+  backgroundSyncRunning = true;
+  notifyIndexListeners();
+
+  (async () => {
+    try {
+      // 1) Intentar primero cargar portada de novedades (rápida, 1 petición)
+      try {
+        const latestUrl = `${ELITEGUIAS_BASE}/guias/guias.php`;
+        const html = await fetchText(latestUrl);
+        const items = parseLetterPage(html, latestUrl);
+        if (items.length) {
+          populateMemory(items);
+          await upsertGuidesEntries(items, {
+            complete: false,
+            fetchedLetters: Array.from(fetchedLetters),
+          });
+          notifyIndexListeners();
+        }
+      } catch {
+        // continuar con páginas por letra
       }
-      await buildLiveGuidesIndex();
-    })().finally(() => { indexBuildPromise = null; });
+
+      // 2) Sincronizar progresivamente las letras restantes de 2 en 2 con pausa suave (evita HTTP 429 en proxies gratuitos)
+      const pending = () => LETTERS.filter((l) => !fetchedLetters.has(l));
+      while (pending().length > 0 && !isIndexComplete) {
+        const batch = pending().slice(0, 2);
+        await Promise.allSettled(batch.map((l) => ensureLetterFetched(l)));
+        if (pending().length > 0) await sleep(320);
+      }
+    } finally {
+      backgroundSyncRunning = false;
+      notifyIndexListeners();
+    }
+  })();
+}
+
+async function initMemoryIndex() {
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    // 1) Cargar instantáneamente lo que ya exista en IndexedDB
+    try {
+      const [stored, meta] = await Promise.all([getAllGuidesIndex(), getMeta("guides_index")]);
+      if (stored.length > 0) {
+        populateMemory(stored);
+        if (Array.isArray(meta?.fetched_letters)) {
+          meta.fetched_letters.forEach((l) => fetchedLetters.add(l));
+        }
+        if (meta?.complete || stored.length > 900) {
+          isIndexComplete = true;
+          LETTERS.forEach((l) => fetchedLetters.add(l));
+        }
+        notifyIndexListeners();
+
+        const age = meta?.updated_at ? Date.now() - Date.parse(meta.updated_at) : Infinity;
+        if (isIndexComplete && age < INDEX_TTL_MS) {
+          return;
+        }
+      }
+    } catch {
+      // IndexedDB bloqueado en modo privado estricto: seguimos en RAM
+    }
+
+    // 2) Cargar el índice estático pregenerado por GitHub Actions (public/guides-index.json)
+    const prebuilt = await fetchStaticPrebuiltIndex();
+    if (prebuilt && prebuilt.length > 50) {
+      memoryIndex.clear();
+      populateMemory(prebuilt);
+      isIndexComplete = true;
+      LETTERS.forEach((l) => fetchedLetters.add(l));
+      notifyIndexListeners();
+      saveGuidesIndex(prebuilt, { complete: true, fetchedLetters: LETTERS }).catch(() => {});
+      return;
+    }
+
+    // 3) Si guides-index.json está vacío (ej. npm run dev local), lanzar sincronización progresiva en segundo plano
+    if (!isIndexComplete) {
+      startBackgroundIndexSync();
+    }
+  })();
+
+  return initPromise;
+}
+
+export function warmUpGuidesIndex() {
+  initMemoryIndex().catch(() => {});
+}
+
+export async function buildLiveGuidesIndex(onProgress) {
+  memoryIndex.clear();
+  fetchedLetters.clear();
+  isIndexComplete = false;
+  const total = LETTERS.length;
+  let done = 0;
+
+  for (let i = 0; i < LETTERS.length; i += 2) {
+    const slice = LETTERS.slice(i, i + 2);
+    await Promise.allSettled(slice.map((l) => ensureLetterFetched(l)));
+    done = Math.min(total, i + 2);
+    onProgress?.(done, total);
+    if (done < total) await sleep(300);
   }
-  await indexBuildPromise;
+
+  if (memoryIndex.size === 0) {
+    throw new Error("No se pudo descargar el índice de guías.");
+  }
+
+  const all = Array.from(memoryIndex.values());
+  isIndexComplete = true;
+  await saveGuidesIndex(all, { complete: true, fetchedLetters: LETTERS });
+  notifyIndexListeners();
+  return all;
+}
+
+function queryMatches(words, term, doc) {
+  const norm = doc.norm || normalize(doc.name);
+  if (!words.every((w) => norm.includes(w))) return null;
+
+  let rank = 3;
+  if (norm === term) rank = 0;
+  else if (norm.startsWith(term)) rank = 1;
+  else if (norm.split(" ").some((tok) => tok.startsWith(words[0]))) rank = 2;
+
+  return { rank, len: norm.length, name: doc.name, url: doc.url, slug: doc.slug };
+}
+
+function filterMemoryIndex(term) {
+  const words = term.split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+
+  const matches = [];
+  for (const doc of memoryIndex.values()) {
+    const m = queryMatches(words, term, doc);
+    if (m) matches.push(m);
+  }
+
+  matches.sort((a, b) => a.rank - b.rank || a.len - b.len || a.name.localeCompare(b.name, "es"));
+  return matches.slice(0, SEARCH_LIMIT).map(({ name, url, slug }) => ({ name, url, slug }));
 }
 
 export async function searchGames(q) {
   const term = normalize(q);
   if (!term) return [];
-  await ensureGuidesIndex();
 
-  const words = term.split(/\s+/).filter(Boolean);
-  const all = await getAllGuidesIndex();
-  const matches = [];
+  await initMemoryIndex();
 
-  for (const doc of all) {
-    const norm = doc.norm || normalize(doc.name);
-    if (words.every((w) => norm.includes(w))) {
-      let rank = 2;
-      if (norm === term) rank = 0;
-      else if (norm.startsWith(term)) rank = 1;
-      matches.push({ rank, len: norm.length, name: doc.name, url: doc.url, slug: doc.slug });
+  // Si el índice completo aún no está descargado, descargar AL INSTANTE la letra exacta que busca el usuario (1 petición en <0.5s)
+  if (!isIndexComplete) {
+    const firstChar = term[0];
+    const primaryLetter = /^[a-z]$/.test(firstChar) ? firstChar : "0";
+    const needed = [];
+
+    if (!fetchedLetters.has(primaryLetter)) {
+      needed.push(primaryLetter);
     }
+    // Muchos juegos se listan bajo "The ..." (ej. "zelda" -> "The Legend of Zelda", "witcher" -> "The Witcher")
+    if (
+      term.length >= 3 &&
+      !term.startsWith("the ") &&
+      primaryLetter !== "t" &&
+      !fetchedLetters.has("t")
+    ) {
+      needed.push("t");
+    }
+
+    if (needed.length > 0) {
+      const settled = await Promise.allSettled(needed.map((l) => ensureLetterFetched(l)));
+      // Si fallaron todas las letras pedidas y no tenemos nada en memoria, propagar el error para mostrarlo en la UI
+      if (memoryIndex.size === 0 && settled.every((r) => r.status === "rejected")) {
+        throw settled[0].reason || new Error("No se pudo consultar el catálogo de guías.");
+      }
+    }
+
+    startBackgroundIndexSync();
   }
 
-  matches.sort((a, b) => a.rank - b.rank || a.len - b.len || a.name.localeCompare(b.name, "es"));
-  return matches.slice(0, SEARCH_LIMIT).map(({ name, url, slug }) => ({ name, url, slug }));
+  return filterMemoryIndex(term);
 }
 
 async function fetchScreenshotsFromFirstSection(sections) {

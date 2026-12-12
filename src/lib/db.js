@@ -70,7 +70,7 @@ export async function countGuidesIndex() {
   return reqPromise(tx.objectStore("guides_index").count());
 }
 
-export async function saveGuidesIndex(entries) {
+export async function saveGuidesIndex(entries, { complete = true, fetchedLetters = [] } = {}) {
   const db = await openDb();
   const now = new Date().toISOString();
   const tx = db.transaction(["guides_index", "meta"], "readwrite");
@@ -83,6 +83,28 @@ export async function saveGuidesIndex(entries) {
     id: "guides_index",
     updated_at: now,
     count: entries.length,
+    complete,
+    fetched_letters: fetchedLetters,
+  });
+  await txDone(tx);
+}
+
+export async function upsertGuidesEntries(entries, { complete = false, fetchedLetters = [] } = {}) {
+  if (!entries.length && !complete) return;
+  const db = await openDb();
+  const now = new Date().toISOString();
+  const tx = db.transaction(["guides_index", "meta"], "readwrite");
+  const store = tx.objectStore("guides_index");
+  for (const e of entries) {
+    store.put({ ...e, indexed_at: now });
+  }
+  const totalCount = await reqPromise(store.count());
+  tx.objectStore("meta").put({
+    id: "guides_index",
+    updated_at: now,
+    count: totalCount,
+    complete,
+    fetched_letters: fetchedLetters,
   });
   await txDone(tx);
 }
@@ -127,6 +149,7 @@ export async function getStorageStats() {
     gamesCount,
     pdfsCount,
     indexUpdatedAt: indexMeta?.updated_at || null,
+    indexComplete: !!indexMeta?.complete,
   };
 }
 

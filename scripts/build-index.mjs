@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 import fs from "node:fs/promises";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
+const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_FILE = path.resolve(__dirname, "../public/guides-index.json");
 const BASE = "https://www.eliteguias.com";
 const LETTERS = ["0", ..."abcdefghijklmnopqrstuvwxyz".split("")];
+const GUIDE_URL_RE = /^https?:\/\/(www\.)?eliteguias\.com\/guias\/[a-z0-9]\/[^/]+\/[^/]+\.php$/i;
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 function normalize(text) {
   return (text || "")
@@ -18,76 +25,177 @@ function normalize(text) {
 }
 
 function decodeHtmlEntities(str) {
-  return str
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#039;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&ntilde;/g, "ñ")
-    .replace(/&Ntilde;/g, "Ñ")
-    .replace(/&aacute;/g, "á")
-    .replace(/&eacute;/g, "é")
-    .replace(/&iacute;/g, "í")
-    .replace(/&oacute;/g, "ó")
-    .replace(/&uacute;/g, "ú")
-    .replace(/&Aacute;/g, "Á")
-    .replace(/&Eacute;/g, "É")
-    .replace(/&Iacute;/g, "Í")
-    .replace(/&Oacute;/g, "Ó")
-    .replace(/&Uacute;/g, "Ú")
-    .replace(/&uuml;/g, "ü")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
+  const named = {
+    amp: "&", quot: '"', apos: "'", lt: "<", gt: ">", nbsp: " ",
+    ntilde: "ñ", Ntilde: "Ñ",
+    aacute: "á", eacute: "é", iacute: "í", oacute: "ó", uacute: "ú",
+    Aacute: "Á", Eacute: "É", Iacute: "Í", Oacute: "Ó", Uacute: "Ú",
+    uuml: "ü", Uuml: "Ü", iexcl: "¡", iquest: "¿", ordm: "º", ordf: "ª",
+    rsquo: "’", lsquo: "‘", rdquo: "”", ldquo: "“", ndash: "–", mdash: "—",
+  };
+  return (str || "")
+    .replace(/&([a-zA-Z]+);/g, (full, name) => (name in named ? named[name] : full))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
 }
 
 function decodeBuffer(buf) {
-  const utf8 = new TextDecoder("utf-8").decode(buf);
-  return utf8.includes("\uFFFD") ? new TextDecoder("windows-1252").decode(buf) : utf8;
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const head = new TextDecoder("ascii", { fatal: false }).decode(bytes.subarray(0, 1200)).toLowerCase();
+  if (head.includes("iso-8859-1") || head.includes("windows-1252")) {
+    return new TextDecoder("windows-1252").decode(bytes);
+  }
+  const utf8 = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  return utf8.includes("\uFFFD") ? new TextDecoder("windows-1252").decode(bytes) : utf8;
 }
 
-async function fetchLetter(letter) {
-  const pageUrl = `${BASE}/guias/${letter}/guias_${letter}.php`;
-  const res = await fetch(pageUrl, {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
-      "Accept-Language": "es-ES,es;q=0.9",
-    },
-    signal: AbortSignal.timeout(20000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} en ${pageUrl}`);
-  const html = decodeBuffer(await res.arrayBuffer());
+function extractAttr(attrs, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+  const m = attrs.match(re);
+  if (!m) return "";
+  return (m[1] ?? m[2] ?? m[3] ?? "").trim();
+}
+
+export function parseGuidesFromHtml(html, pageUrl) {
   const entries = [];
-  const re = /<a\b[^>]*class=["'][^"']*\blist\b[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  const seen = new Set();
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
   let m;
-  while ((m = re.exec(html)) !== null) {
-    const rawHref = m[1].trim();
-    const rawText = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
-    const fullUrl = new URL(rawHref, pageUrl).href;
-    if (!rawText || !fullUrl.endsWith(".php")) continue;
-    const slug = new URL(fullUrl).pathname.split("/").pop().replace(/\.php$/, "");
-    entries.push({ name: rawText, url: fullUrl, slug, norm: normalize(rawText) });
+
+  while ((m = anchorRe.exec(html)) !== null) {
+    const attrs = m[1] || "";
+    const inner = m[2] || "";
+    const rawHref = extractAttr(attrs, "href");
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue;
+
+    let fullUrl;
+    try {
+      fullUrl = new URL(decodeHtmlEntities(rawHref), pageUrl).href;
+    } catch {
+      continue;
+    }
+
+    const cls = extractAttr(attrs, "class");
+    const hasListClass = /\blist\b/i.test(cls);
+    const isGuidePath = GUIDE_URL_RE.test(fullUrl);
+
+    if (!hasListClass && !isGuidePath) continue;
+    if (!fullUrl.toLowerCase().endsWith(".php")) continue;
+    // Excluir enlaces de paginación alfabética (/guias/a/guias_a.php o /guias/guias.php)
+    if (/\/guias(_[a-z0-9])?\.php$/i.test(fullUrl)) continue;
+    // Excluir subpáginas de secciones (-p1.php, _trucos.php) si aparecieran fuera del listado
+    if (!hasListClass && /(-p\d+|_trucos|_logros|_trofeos)\.php$/i.test(fullUrl)) continue;
+
+    let rawText = decodeHtmlEntities(inner.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+    rawText = rawText.replace(/^\s*gu[ií]a\s+/i, "").trim();
+    if (!rawText || seen.has(fullUrl)) continue;
+    seen.add(fullUrl);
+
+    const slug = new URL(fullUrl).pathname.split("/").pop().replace(/\.php$/i, "");
+    entries.push({
+      name: rawText,
+      url: fullUrl,
+      slug,
+      norm: normalize(rawText),
+    });
   }
   return entries;
 }
 
-async function main() {
+async function fetchHtmlWithFallbacks(pageUrl) {
+  // 1) Fetch directo con cabeceras completas de navegador
   try {
-    const map = new Map();
-    for (let i = 0; i < LETTERS.length; i += 6) {
-      const results = await Promise.allSettled(LETTERS.slice(i, i + 6).map(fetchLetter));
-      for (const r of results) {
-        if (r.status === "fulfilled") {
-          for (const item of r.value) map.set(item.url, item);
-        }
+    const res = await fetch(pageUrl, {
+      headers: {
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        "Cache-Control": "no-cache",
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.ok) {
+      const html = decodeBuffer(await res.arrayBuffer());
+      if (html.includes("eliteguias") && !html.includes("Just a moment...")) return html;
+    }
+  } catch {
+    // intentar curl
+  }
+
+  // 2) Fallback con curl del sistema (evita bloqueos TLS/JA3 de Node undici)
+  try {
+    const { stdout } = await execFileAsync(
+      "curl",
+      ["-fsSL", "--max-time", "15", "-A", BROWSER_UA, "-H", "Accept-Language: es-ES,es;q=0.9", pageUrl],
+      { encoding: "buffer", maxBuffer: 10 * 1024 * 1024 },
+    );
+    const html = decodeBuffer(stdout);
+    if (html.includes("eliteguias") && !html.includes("Just a moment...")) return html;
+  } catch {
+    // intentar proxies públicos
+  }
+
+  // 3) Fallback vía proxies públicos si la IP del runner de GitHub Actions está filtrada
+  const enc = encodeURIComponent(pageUrl);
+  const proxies = [
+    `https://api.codetabs.com/v1/proxy/?quest=${enc}`,
+    `https://api.allorigins.win/raw?url=${enc}`,
+  ];
+  for (const pUrl of proxies) {
+    try {
+      const res = await fetch(pUrl, { signal: AbortSignal.timeout(15000) });
+      if (res.ok) {
+        const html = decodeBuffer(await res.arrayBuffer());
+        if (html.includes("eliteguias")) return html;
+      }
+    } catch {
+      // siguiente
+    }
+  }
+
+  throw new Error(`No se pudo descargar ${pageUrl}`);
+}
+
+async function fetchLetter(letter) {
+  const pageUrl = `${BASE}/guias/${letter}/guias_${letter}.php`;
+  const html = await fetchHtmlWithFallbacks(pageUrl);
+  const items = parseGuidesFromHtml(html, pageUrl);
+  console.log(`[build-index] Letra ${letter.toUpperCase()}: ${items.length} guías`);
+  return items;
+}
+
+async function main() {
+  const map = new Map();
+  // Procesar en lotes moderados de 4 para evitar límites de tasa
+  for (let i = 0; i < LETTERS.length; i += 4) {
+    const slice = LETTERS.slice(i, i + 4);
+    const results = await Promise.allSettled(slice.map(fetchLetter));
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        for (const item of r.value) map.set(item.url, item);
+      } else {
+        console.warn("[build-index] Fallo en lote:", r.reason?.message || r.reason);
       }
     }
-    const list = Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, "es"));
-    if (list.length > 0) {
-      await fs.writeFile(OUT_FILE, JSON.stringify(list), "utf-8");
-      console.log(`[build-index] ${list.length} guías indexadas.`);
+  }
+
+  // Añadir también portada /guias/guias.php por si hay novedades recientes aún no listadas
+  try {
+    const latestUrl = `${BASE}/guias/guias.php`;
+    const latestHtml = await fetchHtmlWithFallbacks(latestUrl);
+    for (const item of parseGuidesFromHtml(latestHtml, latestUrl)) {
+      if (!map.has(item.url)) map.set(item.url, item);
     }
-  } catch (err) {
-    console.warn("[build-index] Fallback a indexación en cliente:", err.message);
+  } catch {
+    // opcional
+  }
+
+  const list = Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, "es"));
+  if (list.length > 0) {
+    await fs.writeFile(OUT_FILE, JSON.stringify(list), "utf-8");
+    console.log(`[build-index] ÉXITO TOTAL: ${list.length} guías guardadas en public/guides-index.json`);
+  } else {
+    console.warn("[build-index] Aviso: 0 guías en build; el navegador usará búsqueda dinámica por letra.");
   }
 }
 

@@ -1,5 +1,5 @@
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 4; // v4 limpia PDFs y fichas cacheadas con mojibake UTF-8/Windows-1252
+const DB_VERSION = 5;
 
 let dbPromise = null;
 
@@ -16,12 +16,12 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("games")) {
         db.createObjectStore("games", { keyPath: "url" });
-      } else if (event.oldVersion < 4) {
+      } else if (event.oldVersion < 5) {
         req.transaction.objectStore("games").clear();
       }
       if (!db.objectStoreNames.contains("pdfs")) {
         db.createObjectStore("pdfs", { keyPath: "url" });
-      } else if (event.oldVersion < 4) {
+      } else if (event.oldVersion < 5) {
         req.transaction.objectStore("pdfs").clear();
       }
       if (!db.objectStoreNames.contains("meta")) {

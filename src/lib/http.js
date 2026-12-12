@@ -128,21 +128,23 @@ const CP1252_REVERSE = new Map([
   [0x0153, 0x9c], [0x017e, 0x9e], [0x0178, 0x9f],
 ]);
 
-// Detecta patrones clásicos de UTF-8 leído erróneamente como Windows-1252 / ISO-8859-1 (ej. estÃ¡, ContinÃºa, â€œSalesâ€)
-const MOJIBAKE_RE = /(?:Ã[\x80-\xbf¡-ÿ]|Â[\x80-\xbf¡-ÿ]|â€[\x80-\xbfœ™˜”—–¦¢]|â‚¬)/;
+const MOJIBAKE_RE = /(?:Ã[\x80-\xbf¡-ÿ\ufffd]|Â[\x80-\xbf¡-ÿ]|â€[\x80-\xbfœ™˜”—–¦¢\ufffd]|â‚¬|\b(?:[Gg]u|[Hh]ab|[Tt]en|[Pp]odr|[Dd]eber|[Ee]star|[Ss]er|[Vv]en|[Ss]al|[Aa]h|[Aa]qu|[Aa]ll|[Aa]s|[Ss]|[Dd])Ã(?:\s|\ufffd))/;
 
-export function repairMojibake(str) {
+export function hasMojibake(str) {
+  return !!str && MOJIBAKE_RE.test(str);
+}
+
+function repairMojibakeOnce(str) {
   if (!str || !MOJIBAKE_RE.test(str)) return str;
 
-  // Intentar reconstruir el buffer de bytes Windows-1252 original y decodificarlo como UTF-8 real
-  const bytes = new Uint8Array(str.length);
   let canReverseFull = true;
+  const fullBytes = new Uint8Array(str.length);
   for (let i = 0; i < str.length; i += 1) {
     const code = str.charCodeAt(i);
     if (code <= 0xff) {
-      bytes[i] = code;
+      fullBytes[i] = code;
     } else if (CP1252_REVERSE.has(code)) {
-      bytes[i] = CP1252_REVERSE.get(code);
+      fullBytes[i] = CP1252_REVERSE.get(code);
     } else {
       canReverseFull = false;
       break;
@@ -151,36 +153,104 @@ export function repairMojibake(str) {
 
   if (canReverseFull) {
     try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      return new TextDecoder("utf-8", { fatal: true }).decode(fullBytes);
     } catch {
-      // si hay algún byte aislado no-UTF8, reparar por fragmentos debajo
+      // Páginas PHP con mezcla de cuerpo UTF-8 y algún byte Latin-1 aislado (ej. © 0xA9): reparar secuencia por secuencia debajo
     }
   }
 
-  // Reparación por secuencias contiguas de bytes CP1252 (>= 2 bytes) para textos mixtos
-  return str.replace(/[\x80-\xff\u20ac\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u017d\u2018-\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u017e\u0178]{2,}/g, (chunk) => {
-    const b = new Uint8Array(chunk.length);
-    for (let i = 0; i < chunk.length; i += 1) {
-      const c = chunk.charCodeAt(i);
-      b[i] = c <= 0xff ? c : (CP1252_REVERSE.get(c) ?? 0x20);
+  const out = [];
+  const cpByteOf = (chCode) => {
+    if (chCode <= 0xff) return chCode;
+    return CP1252_REVERSE.has(chCode) ? CP1252_REVERSE.get(chCode) : -1;
+  };
+
+  let i = 0;
+  const n = str.length;
+  const utf8Fatal = new TextDecoder("utf-8", { fatal: true });
+
+  while (i < n) {
+    const b0 = cpByteOf(str.charCodeAt(i));
+    if (b0 >= 0xc2 && b0 <= 0xdf && i + 1 < n) {
+      const b1 = cpByteOf(str.charCodeAt(i + 1));
+      if (b1 >= 0x80 && b1 <= 0xbf) {
+        try {
+          out.push(utf8Fatal.decode(new Uint8Array([b0, b1])));
+          i += 2;
+          continue;
+        } catch {
+          // continuar
+        }
+      }
+      if (b0 === 0xc3 && str.charCodeAt(i + 1) === 0xfffd) {
+        out.push("í");
+        i += 2;
+        continue;
+      }
     }
-    try {
-      return new TextDecoder("utf-8", { fatal: true }).decode(b);
-    } catch {
-      return chunk;
+    if (b0 >= 0xe0 && b0 <= 0xef && i + 2 < n) {
+      const b1 = cpByteOf(str.charCodeAt(i + 1));
+      const c2 = str.charCodeAt(i + 2);
+      const b2 = cpByteOf(c2);
+      if (b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf) {
+        try {
+          out.push(utf8Fatal.decode(new Uint8Array([b0, b1, b2])));
+          i += 3;
+          continue;
+        } catch {
+          // continuar
+        }
+      }
+      if (b0 === 0xe2 && b1 === 0x80 && c2 === 0xfffd) {
+        out.push("”");
+        i += 3;
+        continue;
+      }
     }
-  });
+    if (b0 >= 0xf0 && b0 <= 0xf4 && i + 3 < n) {
+      const b1 = cpByteOf(str.charCodeAt(i + 1));
+      const b2 = cpByteOf(str.charCodeAt(i + 2));
+      const b3 = cpByteOf(str.charCodeAt(i + 3));
+      if (b1 >= 0x80 && b1 <= 0xbf && b2 >= 0x80 && b2 <= 0xbf && b3 >= 0x80 && b3 <= 0xbf) {
+        try {
+          out.push(utf8Fatal.decode(new Uint8Array([b0, b1, b2, b3])));
+          i += 4;
+          continue;
+        } catch {
+          // continuar
+        }
+      }
+    }
+
+    out.push(str[i]);
+    i += 1;
+  }
+
+  return out
+    .join("")
+    .replace(/\b(Gu|gu|Hab|hab|Ten|ten|Podr|podr|Deber|deber|Estar|estar|Ser|ser|Ven|ven|Sal|sal|Sab|sab|Hac|hac|Dec|dec|quer|Quer|viv|Viv|segu|Segu|consegu|Consegu|ab|Ab|sub|Sub|part|Part|dorm|Dorm|mor|Mor|eleg|Eleg|dirig|Dirig)Ã\s+(a|as|an|amos|ais)\b/g, "$1í$2")
+    .replace(/\b(as|As|ah|Ah|aqu|Aqu|all|All|s|S)Ã(?=\s|[.,;:!?)]|$)/g, "$1í")
+    .replace(/\b(d|D)Ã\s+(a|as)\b/g, "$1í$2");
+}
+
+export function repairMojibake(str) {
+  if (!str) return str;
+  let res = repairMojibakeOnce(str);
+  if (MOJIBAKE_RE.test(res)) {
+    res = repairMojibakeOnce(res);
+  }
+  return res;
 }
 
 export function decodeHtmlBuffer(buffer) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  // 1) Probar SIEMPRE UTF-8 estricto primero: muchos proxies convierten la web a UTF-8 pero dejan <meta charset="iso-8859-1"> en el HTML.
   try {
     const utf8Strict = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     return repairMojibake(utf8Strict);
   } catch {
-    // 2) Si tiene bytes no válidos en UTF-8, entonces sí es Windows-1252 / ISO-8859-1 nativo
-    return new TextDecoder("windows-1252").decode(bytes);
+    // Si hay 1 byte Latin-1 aislado en una página UTF-8, decodificar como Windows-1252 conserva todos los bytes 0x80..0xFF y repairMojibake restaura el 100% del UTF-8
+    const win1252 = new TextDecoder("windows-1252").decode(bytes);
+    return repairMojibake(win1252);
   }
 }
 

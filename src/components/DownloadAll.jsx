@@ -1,31 +1,55 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, Eye, FileStack, FolderArchive, Loader2, Package, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, Eye, FileStack, FolderArchive, Loader2, Package, RefreshCw } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import {
   apiErrorMessage,
   buildIndividualZipBlob,
+  buildSinglePdfZipBlob,
   generateSelectedSectionPdfs,
   getOrCreateSectionPdf,
+  splitZipBlobIntoParts,
   triggerBlobDownload,
 } from "../lib/api";
 import { executeGuideMerge, validateSectionPdfs } from "../lib/pdfMerger";
 import { safeFilename } from "../lib/utils";
 
+const PDF_AUTO_ZIP_THRESHOLD_MB = 30; // Si el PDF único supera 30 MB, se comprime dentro de un .zip
+
 export default function DownloadAll({ items, title }) {
   const count = items.length;
   const [choiceOpen, setChoiceOpen] = useState(false);
+  const [zipPartMaxMb, setZipPartMaxMb] = useState(50); // Tamaño máx. por parte del ZIP (MB); 0 = sin dividir
   const [validationAlert, setValidationAlert] = useState(null);
   const [mergeReport, setMergeReport] = useState(null);
+  const [downloadParts, setDownloadParts] = useState([]);
   const [state, setState] = useState({ phase: "idle" });
 
   const key = items.map((i) => i.index).join(",");
   useEffect(() => {
     setState((s) => (s.phase === "running" ? s : { phase: "idle" }));
+    setDownloadParts([]);
   }, [key]);
 
-  /**
-   * Regenera desde cero (borrando caché IndexedDB y HTML) únicamente los apartados que hayan dado error o incidencia en validación.
-   */
+  const deliverZipWithOptionalParts = async (zipBlob, baseZipName) => {
+    const parts = splitZipBlobIntoParts(zipBlob, baseZipName, zipPartMaxMb);
+    if (parts.length === 1) {
+      setDownloadParts([]);
+      triggerBlobDownload(parts[0].blob, parts[0].filename);
+      return { partsCount: 1, totalMb: parts[0].sizeMb };
+    }
+
+    // Guardar partes en estado con botones directos de respaldo y descargar espaciadamente para evitar bloqueos del navegador
+    setDownloadParts(parts);
+    for (let i = 0; i < parts.length; i += 1) {
+      triggerBlobDownload(parts[i].blob, parts[i].filename);
+      if (i < parts.length - 1) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
+    const totalMb = Number(parts.reduce((a, p) => a + p.sizeMb, 0).toFixed(2));
+    return { partsCount: parts.length, totalMb };
+  };
+
   const healProblematicPdfs = async (currentPdfs, failedList, contentProblems) => {
     const problemUrls = new Set();
     for (const f of failedList) {
@@ -83,13 +107,13 @@ export default function DownloadAll({ items, title }) {
   const runIndividualZip = async () => {
     setChoiceOpen(false);
     setMergeReport(null);
+    setDownloadParts([]);
     setState({ phase: "running", current: "Generando apartados en PDF…", done: 0, total: count });
     try {
       let { pdfs, failed } = await generateSelectedSectionPdfs(items, title, (p) =>
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       );
 
-      // Si algún PDF individual tuvo problema al crearse, volver a crearlo automáticamente antes de empaquetar
       if (failed.length > 0) {
         const healed = await healProblematicPdfs(pdfs, failed, []);
         pdfs = healed.pdfs;
@@ -99,10 +123,17 @@ export default function DownloadAll({ items, title }) {
       const zipBlob = await buildIndividualZipBlob(pdfs, (p) =>
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       );
-      triggerBlobDownload(zipBlob, `${safeFilename(title || "Guia")}.zip`);
+
+      const baseZipName = `${safeFilename(title || "Guia")}.zip`;
+      const delivery = await deliverZipWithOptionalParts(zipBlob, baseZipName);
+      const partsMsg =
+        delivery.partsCount > 1
+          ? ` dividido en ${delivery.partsCount} partes ZIP (.zip.001…${String(delivery.partsCount).padStart(3, "0")})`
+          : "";
+
       setState({
         phase: "ready",
-        summary: `ZIP generado con ${pdfs.length} secciones individuales. La descarga debería iniciarse automáticamente.`,
+        summary: `ZIP con ${pdfs.length} PDFs individuales generado (${delivery.totalMb} MB)${partsMsg}.`,
       });
     } catch (err) {
       setState({ phase: "error", message: apiErrorMessage(err) });
@@ -111,9 +142,10 @@ export default function DownloadAll({ items, title }) {
 
   const finishMerge = async (validatedFiles, skipProblems = false, problemSet = new Set()) => {
     setValidationAlert(null);
+    setDownloadParts([]);
     setState({
       phase: "running",
-      current: "Analizando bandas y maquetando PDF continuo…",
+      current: "Analizando bandas y maquetando PDF único continuo…",
       done: 0,
       total: validatedFiles.length,
     });
@@ -124,40 +156,25 @@ export default function DownloadAll({ items, title }) {
         onProgress: (p) => setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       });
 
-      // Entrega siempre en UNA ÚNICA descarga:
-      // - Si es 1 único PDF de tamaño normal (<= 80 MB): descarga directa del archivo .pdf único.
-      // - Si supera 80 MB o tuvo que dividirse en partes (> 180 MB para no agotar memoria): se mete dentro de un único .zip para que el navegador no bloquee múltiples descargas ni dé error.
-      const totalMb = res.parts.reduce((acc, p) => acc + p.sizeMb, 0);
-      let deliveryNote = ` (${totalMb.toFixed(1)} MB)`;
-
-      if (res.parts.length === 1 && totalMb <= 80) {
-        const only = res.parts[0];
-        triggerBlobDownload(new Blob([only.bytes], { type: "application/pdf" }), only.filename);
+      // SIEMPRE es un único PDF continuo.
+      // Si pesa <= 30 MB se descarga directamente el .pdf; si supera 30 MB se comprime en un .zip,
+      // y si ese .zip supera zipPartMaxMb se divide el propio .zip en partes (.zip.001, .zip.002, ...).
+      let deliveryNote = ` (${res.sizeMb} MB)`;
+      if (res.sizeMb <= PDF_AUTO_ZIP_THRESHOLD_MB) {
+        triggerBlobDownload(new Blob([res.mergedBytes], { type: "application/pdf" }), res.filename);
       } else {
-        setState({
-          phase: "running",
-          current:
-            res.parts.length > 1
-              ? `Empaquetando las ${res.parts.length} partes en un único ZIP…`
-              : "Comprimiendo PDF de gran tamaño en un ZIP…",
-          done: validatedFiles.length,
-          total: validatedFiles.length,
-        });
-        const zipBlob = await buildIndividualZipBlob(
-          res.parts.map((p) => ({ filename: p.filename, bytes: p.bytes })),
-          (p) => setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+        const zipBlob = await buildSinglePdfZipBlob(res.filename, res.mergedBytes, (p) =>
+          setState({ phase: "running", current: p.current, done: validatedFiles.length, total: validatedFiles.length }),
         );
-        const zipName = `${safeFilename(title || "Guia")} - Guia Unida.zip`;
-        triggerBlobDownload(zipBlob, zipName);
+        const baseZipName = `${safeFilename(title || "Guia")}.zip`;
+        const delivery = await deliverZipWithOptionalParts(zipBlob, baseZipName);
         deliveryNote =
-          res.parts.length > 1
-            ? ` · Entregado en un único ZIP dividido en ${res.parts.length} partes (${res.parts
-                .map((p) => `${p.filename}: págs. ${p.pageStart}-${p.pageEnd}, ${p.sizeMb} MB`)
-                .join(" | ")})`
-            : ` · Entregado en ZIP por gran tamaño (${totalMb.toFixed(1)} MB)`;
+          delivery.partsCount > 1
+            ? ` · PDF único (${res.sizeMb} MB) comprimido en ZIP de ${delivery.partsCount} partes (${delivery.totalMb} MB total)`
+            : ` · PDF único (${res.sizeMb} MB) comprimido en un ZIP (${delivery.totalMb} MB)`;
       }
 
-      const summary = `PDF unido optimizado: ${res.originalPages} págs originales → ${res.finalPages} págs finales · Palabras perdidas: ${res.missingWords} · Relleno medio: ${Math.round(res.avgFill * 100)}%${deliveryNote}.`;
+      const summary = `PDF único optimizado: ${res.originalPages} págs originales → ${res.finalPages} págs finales · Palabras perdidas: ${res.missingWords} · Relleno medio: ${Math.round(res.avgFill * 100)}%${deliveryNote}.`;
 
       setMergeReport(res);
       setState({ phase: "ready", summary });
@@ -169,6 +186,7 @@ export default function DownloadAll({ items, title }) {
   const runMergedPdf = async () => {
     setChoiceOpen(false);
     setMergeReport(null);
+    setDownloadParts([]);
     setState({ phase: "running", current: "Generando apartados seleccionados…", done: 0, total: count });
     try {
       let { pdfs, failed } = await generateSelectedSectionPdfs(items, title, (p) =>
@@ -179,7 +197,6 @@ export default function DownloadAll({ items, title }) {
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       );
 
-      // AUTO-RECREACIÓN: si la revisión detecta cualquier PDF fallido, vacío, corrupto o con poco texto, vuelve a crearlo automáticamente y revalida
       if (failed.length > 0 || check.problems.length > 0) {
         const healed = await healProblematicPdfs(check.files, failed, check.problems);
         pdfs = healed.pdfs;
@@ -288,17 +305,35 @@ export default function DownloadAll({ items, title }) {
             )}
 
             {state.phase === "ready" && (
-              <div className="mt-3 flex flex-wrap items-center gap-3">
-                <p className="text-xs text-emerald-400">{state.summary}</p>
-                {mergeReport?.previewImages?.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="open-merge-verification-button"
-                    onClick={() => setMergeReport({ ...mergeReport, modalOpen: true })}
-                    className="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/15"
-                  >
-                    <Eye className="h-3 w-3" /> Verificación visual
-                  </button>
+              <div className="mt-3 space-y-2">
+                <div className="flex flex-wrap items-center gap-3">
+                  <p className="text-xs text-emerald-400">{state.summary}</p>
+                  {mergeReport?.previewImages?.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="open-merge-verification-button"
+                      onClick={() => setMergeReport({ ...mergeReport, modalOpen: true })}
+                      className="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/15"
+                    >
+                      <Eye className="h-3 w-3" /> Verificación visual
+                    </button>
+                  )}
+                </div>
+
+                {downloadParts.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <span className="text-[11px] font-mono2 uppercase text-slate-400">Partes ZIP (7-Zip / WinRAR):</span>
+                    {downloadParts.map((part) => (
+                      <button
+                        key={part.filename}
+                        type="button"
+                        onClick={() => triggerBlobDownload(part.blob, part.filename)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20"
+                      >
+                        <Download className="h-3 w-3" /> {part.filename} ({part.sizeMb} MB)
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
             )}
@@ -338,7 +373,7 @@ export default function DownloadAll({ items, title }) {
           </DialogTitle>
           <DialogDescription className="mt-1 text-sm text-slate-400">
             Elige si prefieres unirlos en un único PDF continuo optimizado para imprimir o descargarlos de forma
-            individual dentro de un ZIP.
+            individual en un ZIP.
           </DialogDescription>
 
           <div className="mt-5 grid gap-3">
@@ -356,8 +391,8 @@ export default function DownloadAll({ items, title }) {
                   Unir en un único PDF
                 </p>
                 <p className="mt-1 text-xs text-slate-300">
-                  Flujo continuo A4 sin espacios en blanco ni saltos entre apartados, texto 100% vectorial, sin
-                  cabeceras repetidas, con número de página en el pie, índice de marcadores y empaquetado automático en ZIP si es de gran tamaño.
+                  Crea siempre un único PDF A4 continuo y vectorial con marcadores y pie de página. Si supera 30 MB se
+                  comprime en ZIP automáticamente.
                 </p>
               </div>
             </button>
@@ -377,10 +412,27 @@ export default function DownloadAll({ items, title }) {
                 </p>
                 <p className="mt-1 text-xs text-slate-400">
                   Un archivo PDF independiente por cada apartado seleccionado (`1 - …pdf`, `2 - …pdf`) empaquetados en
-                  un archivo `.zip`.
+                  un `.zip`.
                 </p>
               </div>
             </button>
+          </div>
+
+          <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-cyan-500/15 bg-[#070a10]/70 px-3.5 py-2.5">
+            <label htmlFor="zip-part-size" className="text-xs text-slate-400">
+              Dividir archivo ZIP en partes si supera:
+            </label>
+            <select
+              id="zip-part-size"
+              value={zipPartMaxMb}
+              onChange={(e) => setZipPartMaxMb(Number(e.target.value))}
+              className="rounded-lg border border-cyan-500/30 bg-[#0b111c] px-2.5 py-1 text-xs font-semibold text-cyan-300 outline-none focus:border-cyan-400"
+            >
+              <option value={25}>25 MB por parte</option>
+              <option value={50}>50 MB por parte</option>
+              <option value={100}>100 MB por parte</option>
+              <option value={0}>No dividir el ZIP</option>
+            </select>
           </div>
         </DialogContent>
       </Dialog>

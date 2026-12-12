@@ -657,10 +657,14 @@ export async function executeGuideMerge(validatedFiles, gameTitle, { skipProblem
 
   onProgress?.({ phase: "verifying", current: "Verificando palabras y relleno de páginas…", done: workingFiles.length, total: workingFiles.length });
   const verification = await verifyAndInspect(workingFiles, mergedBytes, sectionPages, boxedPages);
-  const parts = await splitPdfIfNeeded(mergedBytes, outlineEntries, gameTitle, splitMb);
+  const cleanBase = safeFilename(gameTitle || "Guia");
+  const sizeMb = Number((mergedBytes.byteLength / (1024 * 1024)).toFixed(2));
 
+  // SIEMPRE un único archivo PDF continuo (nunca se divide el PDF en varios PDFs)
   return {
-    parts,
+    filename: `${cleanBase}.pdf`,
+    mergedBytes,
+    sizeMb,
     originalPages,
     finalPages: pageCount,
     sectionCount: workingFiles.length,

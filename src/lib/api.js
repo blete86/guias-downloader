@@ -10,10 +10,11 @@ import {
   saveGuidesIndex,
   upsertGuidesEntries,
 } from "./db";
-import { fetchText, resetProxyCooldowns } from "./http";
+import { fetchText, hasMojibake, resetProxyCooldowns } from "./http";
 import { fetchSectionHtmlCached, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
 import {
+  resolveGameCoverArt,
   resolveHltbData,
   resolveMetacriticData,
   resolveWikidataGameIds,
@@ -332,7 +333,7 @@ export async function getGame(url, refresh = false) {
 
   if (!refresh) {
     const cached = await getCachedGame(cleanUrl);
-    if (cached) return cached;
+    if (cached && !hasMojibake(cached.title)) return cached;
   }
 
   const html = await fetchText(cleanUrl, { timeoutMs: 8000 });
@@ -380,6 +381,11 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     }),
     wdPromise.then(async (wdInfo) => {
       await Promise.allSettled([
+        resolveGameCoverArt(baseGame, wdInfo).then((coverArt) => {
+          if (coverArt) {
+            applyPatch({ cover_art: coverArt });
+          }
+        }),
         resolveMetacriticData(title, releaseText, wdInfo).then((meta) => {
           if (meta && (meta.metacritic_score != null || meta.metacritic_link)) {
             applyPatch(meta);
@@ -397,7 +403,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
   current = {
     ...current,
     extras_loaded: true,
-    extras_version: 2,
+    extras_version: 3,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
@@ -557,4 +563,60 @@ export function triggerBlobDownload(blob, filename) {
 
 export function apiErrorMessage(err) {
   return err?.message || "Error inesperado";
+}
+
+
+/**
+ * Comprime el PDF único unido dentro de un archivo .zip cuando supera el umbral de tamaño.
+ */
+export async function buildSinglePdfZipBlob(pdfFilename, pdfBytes, onProgress) {
+  const zip = new JSZip();
+  const cleanName = pdfFilename.toLowerCase().endsWith(".pdf") ? pdfFilename : `${pdfFilename}.pdf`;
+  zip.file(cleanName, pdfBytes);
+  return zip.generateAsync(
+    { type: "blob", compression: "DEFLATE", compressionOptions: { level: 6 } },
+    (meta) => {
+      onProgress?.({
+        phase: "zipping",
+        current: `Comprimiendo PDF único en ZIP (${Math.round(meta.percent)}%)…`,
+        done: 1,
+        total: 1,
+      });
+    },
+  );
+}
+
+/**
+ * Si el archivo .zip supera maxPartMb, divide el propio ZIP en partes multivolumen estándar
+ * (.zip.001, .zip.002, ...) compatibles con 7-Zip, WinRAR, PeaZip, Bandizip, Keka, etc.
+ */
+export function splitZipBlobIntoParts(zipBlob, baseZipName, maxPartMb = 50) {
+  const cleanZip = baseZipName.toLowerCase().endsWith(".zip") ? baseZipName : `${baseZipName}.zip`;
+  const maxBytes = Math.floor(maxPartMb * 1024 * 1024);
+  if (!maxPartMb || maxPartMb <= 0 || zipBlob.size <= maxBytes) {
+    return [
+      {
+        filename: cleanZip,
+        blob: zipBlob,
+        sizeMb: Number((zipBlob.size / (1024 * 1024)).toFixed(2)),
+      },
+    ];
+  }
+
+  const parts = [];
+  let offset = 0;
+  let partNum = 1;
+  while (offset < zipBlob.size) {
+    const end = Math.min(zipBlob.size, offset + maxBytes);
+    const slice = zipBlob.slice(offset, end, "application/octet-stream");
+    const ext = String(partNum).padStart(3, "0");
+    parts.push({
+      filename: `${cleanZip}.${ext}`,
+      blob: slice,
+      sizeMb: Number((slice.size / (1024 * 1024)).toFixed(2)),
+    });
+    offset = end;
+    partNum += 1;
+  }
+  return parts;
 }

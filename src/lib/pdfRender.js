@@ -105,7 +105,7 @@ function sanitizeForFont(text, font) {
 }
 
 export function cleanAndExtractRoot(pageHtml, url) {
-  const doc = parseHtml(pageHtml);
+  const doc = parseHtml(repairMojibake(pageHtml));
   let host = "";
   try {
     host = new URL(url).hostname;

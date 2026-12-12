@@ -1,4 +1,4 @@
-import { fetchText } from "./http";
+import { fetchText, repairMojibake } from "./http";
 import { normalize, safeFilename } from "./utils";
 
 export const ELITEGUIAS_BASE = "https://www.eliteguias.com";
@@ -55,8 +55,7 @@ export function parseLetterPage(html, pageUrl) {
     if (/\/guias(_[a-z0-9])?\.php$/i.test(url)) continue;
     if (!hasListClass && /(-p\d+|_trucos|_logros|_trofeos)\.php$/i.test(url)) continue;
 
-    let name = (a.textContent || "").replace(/\s+/g, " ").trim();
-    name = name.replace(/^\s*gu[ií]a\s+/i, "").trim();
+    let name = cleanTitle(a.textContent || "");
     if (!name || out.has(url)) continue;
 
     out.set(url, {
@@ -70,8 +69,11 @@ export function parseLetterPage(html, pageUrl) {
   return Array.from(out.values());
 }
 
-function cleanTitle(text) {
-  return (text || "").replace(/^\s*gu[ií]a\s+/i, "").replace(/\s+/g, " ").trim();
+export function cleanTitle(text) {
+  return repairMojibake(text || "")
+    .replace(/^\s*(?:gu[ií]a|guÃ[^\s]*a)\s+(?:completa\s+(?:de\s+)?)?/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function extractLabelValues(root) {
@@ -90,7 +92,7 @@ function extractLabelValues(root) {
       }
       sib = sib.nextSibling;
     }
-    const val = parts.join(" ").replace(/\s+/g, " ").trim().replace(/^:+\s*/, "").trim();
+    const val = repairMojibake(parts.join(" ")).replace(/\s+/g, " ").trim().replace(/^:+\s*/, "").trim();
     if (label && val && !(label in values)) values[label] = val;
   }
   return values;
@@ -105,7 +107,7 @@ export function parseSections(doc, pageUrl) {
 
   for (const el of menu.querySelectorAll("*")) {
     if (el.classList.contains("gmenu_tit")) {
-      const groupTitle = (el.textContent || "").replace(/\s+/g, " ").trim() || "Guía";
+      const groupTitle = repairMojibake(el.textContent || "").replace(/\s+/g, " ").trim() || "Guía";
       current = { group: groupTitle, items: [] };
       groups.push(current);
     } else if (el.tagName.toLowerCase() === "a" && el.classList.contains("gmenu_sub")) {
@@ -120,7 +122,7 @@ export function parseSections(doc, pageUrl) {
       if (seen.has(url)) continue;
       seen.add(url);
 
-      const name = (el.textContent || "").replace(/\s+/g, " ").trim().replace(/^[-–·\s]+/, "").trim();
+      const name = repairMojibake(el.textContent || "").replace(/\s+/g, " ").trim().replace(/^[-–·\s]+/, "").trim();
       if (!current) {
         current = { group: "Guía", items: [] };
         groups.push(current);

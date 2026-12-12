@@ -17,24 +17,28 @@ export default function GameDetail({ game: picked, onBack }) {
   const [refreshError, setRefreshError] = useState(null);
   const [viewing, setViewing] = useState(null);
   const [selected, setSelected] = useState(new Set());
+  const [coverFailedUrls, setCoverFailedUrls] = useState(new Set());
   const enrichingUrlRef = useRef(null);
 
   useEffect(() => {
     preloadPdfFonts();
   }, []);
 
+  useEffect(() => {
+    setCoverFailedUrls(new Set());
+  }, [picked.url]);
+
   const { data: game, isLoading, error } = useQuery({
     queryKey: ["game", picked.url],
     queryFn: () => getGame(picked.url, false),
   });
 
-  // Enriquecer Metacritic, HLTB, tráiler y capturas si es nuevo, de versión anterior, o le faltó algún dato en una sesión previa
   useEffect(() => {
     if (!game || enrichingUrlRef.current === game.url) return;
-    const missingAnyMetric = game.metacritic_score == null || !game.hltb;
+    const missingAnyMetric = game.metacritic_score == null || !game.hltb || !game.cover_art;
     const needsEnrich =
       !game.extras_loaded ||
-      game.extras_version !== 2 ||
+      game.extras_version !== 3 ||
       (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
 
     if (!needsEnrich) return;
@@ -64,6 +68,7 @@ export default function GameDetail({ game: picked, onBack }) {
     setRefreshing(true);
     setLoadingExtras(true);
     setRefreshError(null);
+    setCoverFailedUrls(new Set());
     enrichingUrlRef.current = picked.url;
     try {
       const freshBase = await getGame(picked.url, true);
@@ -117,24 +122,42 @@ export default function GameDetail({ game: picked, onBack }) {
   const chosen = allItems.filter((i) => selected.has(i.index));
   const extrasBusy = loadingExtras || refreshing;
 
+  // Priorizar siempre la carátula/portada vertical del juego (cover_art -> cover -> banner de respaldo)
+  const coverCandidates = [game.cover_art, game.cover, game.banner].filter(
+    (u) => u && !coverFailedUrls.has(u),
+  );
+  const activeCoverSrc = coverCandidates[0] || game.banner || game.cover;
+
   return (
     <div className="space-y-8" data-testid="game-detail">
       <div>
         {back}
-        <div className="grid gap-6 md:grid-cols-3">
-          <div className="panel overflow-hidden self-start">
-            <img
-              src={game.banner || game.cover}
-              referrerPolicy="no-referrer"
-              onError={(e) => {
-                if (game.cover && e.currentTarget.src !== game.cover) e.currentTarget.src = game.cover;
-              }}
-              alt={game.title}
-              data-testid="game-cover"
-              className="w-full h-full max-h-[420px] object-cover"
-            />
+        <div className="grid gap-6 md:grid-cols-3 md:items-stretch">
+          <div className="panel relative overflow-hidden aspect-[3/4] max-w-[320px] mx-auto w-full md:max-w-none md:aspect-auto md:min-h-[410px] md:h-full">
+            {activeCoverSrc ? (
+              <img
+                key={activeCoverSrc}
+                src={activeCoverSrc}
+                referrerPolicy="no-referrer"
+                onError={() => {
+                  setCoverFailedUrls((prev) => {
+                    const next = new Set(prev);
+                    next.add(activeCoverSrc);
+                    return next;
+                  });
+                }}
+                alt={`Carátula de ${game.title}`}
+                data-testid="game-cover"
+                className="h-full w-full md:absolute md:inset-0 object-cover object-top transition-opacity duration-300"
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-500">
+                {game.title}
+              </div>
+            )}
           </div>
-          <div className="md:col-span-2 space-y-4">
+
+          <div className="md:col-span-2 flex flex-col justify-between gap-4">
             <div className="flex items-start justify-between gap-4">
               <div className="min-w-0">
                 <p className="text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">Guía de videojuego</p>
@@ -150,8 +173,8 @@ export default function GameDetail({ game: picked, onBack }) {
                 onClick={refresh}
                 disabled={refreshing}
                 data-testid="refresh-button"
-                aria-label="Actualizar Metacritic, duración, trailer e imágenes"
-                title="Actualizar Metacritic, duración, trailer e imágenes"
+                aria-label="Actualizar carátula, Metacritic, duración, trailer e imágenes"
+                title="Actualizar carátula, Metacritic, duración, trailer e imágenes"
                 className="shrink-0 flex items-center gap-2 rounded-full border border-cyan-500/40 px-4 py-2 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
               >
                 <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
@@ -159,12 +182,14 @@ export default function GameDetail({ game: picked, onBack }) {
               </button>
             </div>
             {refreshError && <p className="text-xs text-rose-400">{refreshError}</p>}
-            <InfoPanel game={game} />
-            <MetacriticBadge
-              score={game.metacritic_score}
-              link={game.metacritic_link}
-              loading={extrasBusy}
-            />
+            <div className="space-y-4">
+              <InfoPanel game={game} />
+              <MetacriticBadge
+                score={game.metacritic_score}
+                link={game.metacritic_link}
+                loading={extrasBusy}
+              />
+            </div>
           </div>
         </div>
       </div>

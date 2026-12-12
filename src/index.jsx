@@ -16,7 +16,18 @@ import { queryClient } from "./lib/queryClient";
 if ("serviceWorker" in navigator && import.meta.env.PROD) {
   window.addEventListener("load", () => {
     const swUrl = `${import.meta.env.BASE_URL}sw.js`;
-    navigator.serviceWorker.register(swUrl).catch(() => {});
+    let hadController = !!navigator.serviceWorker.controller;
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadController && !refreshing) {
+        refreshing = true;
+        window.location.reload();
+      }
+    });
+    navigator.serviceWorker
+      .register(swUrl, { updateViaCache: "none" })
+      .then((reg) => reg.update())
+      .catch(() => {});
   });
 }
 

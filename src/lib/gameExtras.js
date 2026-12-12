@@ -12,7 +12,7 @@
  *     lector visual Jina/HTML de "Main Story" / "Main + Sides" / "Completionist") + descubrimiento
  *     automático del ID de juego cuando aún no figura en Wikidata.
  */
-import { fetchExternalResource } from "./http";
+import { fetchExternalResource, repairMojibake } from "./http";
 import { normalize } from "./utils";
 
 const VIDEO_GAME_QIDS = new Set([
@@ -32,7 +32,7 @@ export function extractYear(text) {
 }
 
 export function cleanGameTitleVariants(rawTitle) {
-  const original = (rawTitle || "").replace(/^\s*gu[ií]a\s+/i, "").replace(/\s+/g, " ").trim();
+  const original = repairMojibake(rawTitle || "").replace(/^\s*(?:gu[ií]a|guÃ[^\s]*a)\s+/i, "").replace(/\s+/g, " ").trim();
   const strippedParens = original
     .replace(/\s*\((?:19|20)\d{2}\)\s*/g, " ")
     .replace(/\s*\((?:PC|PS\d|PlayStation[^)]*|Xbox[^)]*|Switch|Nintendo[^)]*|Remake|Remastered)\)\s*/gi, " ")
@@ -163,7 +163,7 @@ export async function resolveWikidataGameIds(rawTitle, releaseText = "") {
 
     const entitiesUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qids
       .slice(0, 12)
-      .join("|")}&props=labels|descriptions|claims&languages=es|en&format=json&origin=*`;
+      .join("|")}&props=labels|descriptions|claims|sitelinks&sitefilter=enwiki|eswiki&languages=es|en&format=json&origin=*`;
 
     const entRes = await fetch(entitiesUrl, { signal: AbortSignal.timeout(6000) });
     if (!entRes.ok) return null;
@@ -232,6 +232,9 @@ export async function resolveWikidataGameIds(rawTitle, releaseText = "") {
       qid: best.id,
       englishTitle: best?.labels?.en?.value || null,
       spanishTitle: best?.labels?.es?.value || null,
+      enwikiTitle: best?.sitelinks?.enwiki?.title || null,
+      eswikiTitle: best?.sitelinks?.eswiki?.title || null,
+      commonsImage: claimFirstString(best, "P18"),
       hltbId: claimFirstString(best, "P2816"),
       metacriticSlug: cleanMcSlug,
       steamAppId: claimFirstString(best, "P1733"),
@@ -645,6 +648,137 @@ export async function resolveHltbData(rawTitle, releaseText = "", wdInfo = null)
   if (discoveredId && discoveredId !== wdInfo?.hltbId) {
     const fromDiscovered = await fetchHltbById(discoveredId, preferredTitle);
     if (fromDiscovered) return fromDiscovered;
+  }
+
+  return null;
+}
+
+
+// ========================================================= CARÁTULA / PORTADA
+
+function probeImageDimensions(url, timeoutMs = 4500) {
+  if (!url || typeof Image === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    img.referrerPolicy = "no-referrer";
+    img.onload = () => {
+      clearTimeout(timer);
+      if (img.naturalWidth >= 120 && img.naturalHeight >= 140) {
+        finish({ url, width: img.naturalWidth, height: img.naturalHeight });
+      } else {
+        finish(null);
+      }
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      finish(null);
+    };
+    img.src = url;
+  });
+}
+
+async function fetchWikiSummaryImage(lang, pageTitle) {
+  if (!pageTitle) return null;
+  try {
+    const api = `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(pageTitle.replace(/ /g, "_"))}`;
+    const res = await fetch(api, { signal: AbortSignal.timeout(4500) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const thumb = data?.thumbnail?.source || null;
+    const orig = data?.originalimage?.source || null;
+    if (thumb) {
+      const hiThumb = thumb.replace(/\/\d+px-/, "/600px-");
+      const probed = await probeImageDimensions(hiThumb);
+      if (probed && probed.height >= probed.width * 0.85) return probed.url;
+    }
+    if (orig && !/\.svg$/i.test(orig)) {
+      const probed = await probeImageDimensions(orig);
+      if (probed && probed.height >= probed.width * 0.85) return probed.url;
+    }
+    return orig || thumb || null;
+  } catch {
+    return null;
+  }
+}
+
+async function searchWikiCoverByTitle(lang, gameTitle) {
+  if (!gameTitle) return null;
+  try {
+    const q = lang === "es" ? `${gameTitle} videojuego` : `${gameTitle} video game`;
+    const searchApi = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+      q,
+    )}&srlimit=3&format=json&origin=*`;
+    const res = await fetch(searchApi, { signal: AbortSignal.timeout(4500) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const hits = data?.query?.search || [];
+    const normTarget = normalize(gameTitle);
+    for (const h of hits) {
+      if (!h?.title) continue;
+      const normHit = normalize(h.title.replace(/\([^)]*\)/g, ""));
+      if (normHit.includes(normTarget) || normTarget.includes(normHit)) {
+        const img = await fetchWikiSummaryImage(lang, h.title);
+        if (img) return img;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function resolveGameCoverArt(baseGame, wdInfo = null) {
+  const rawTitle = baseGame?.title || "";
+  const variants = cleanGameTitleVariants(rawTitle);
+  const preferredEn = wdInfo?.englishTitle || variants[0] || rawTitle;
+
+  // 1) Portada vertical propia de Eliteguías (/img/portada/<slug>.jpg) si existe
+  if (baseGame?.cover) {
+    const eliteCover = await probeImageDimensions(baseGame.cover, 3500);
+    if (eliteCover && eliteCover.height >= eliteCover.width * 0.85) {
+      return eliteCover.url;
+    }
+  }
+
+  // 2) Carátula vertical 600x900 de Steam CDN si tiene Steam App ID
+  if (wdInfo?.steamAppId) {
+    const appId = wdInfo.steamAppId;
+    for (const candidate of [
+      `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900_2x.jpg`,
+      `https://cdn.cloudflare.steamstatic.com/steam/apps/${appId}/library_600x900_2x.jpg`,
+      `https://cdn.cloudflare.steamstatic.com/steam/apps/${appId}/library_600x900.jpg`,
+    ]) {
+      const ok = await probeImageDimensions(candidate, 3500);
+      if (ok) return ok.url;
+    }
+  }
+
+  // 3) Carátula oficial de Wikipedia EN / ES (API REST directa con CORS nativo, cubre exclusivos Nintendo/PS/Xbox)
+  if (wdInfo?.enwikiTitle) {
+    const enImg = await fetchWikiSummaryImage("en", wdInfo.enwikiTitle);
+    if (enImg) return enImg;
+  }
+  if (wdInfo?.eswikiTitle) {
+    const esImg = await fetchWikiSummaryImage("es", wdInfo.eswikiTitle);
+    if (esImg) return esImg;
+  }
+
+  const searchedWiki = await searchWikiCoverByTitle("en", preferredEn);
+  if (searchedWiki) return searchedWiki;
+
+  if (wdInfo?.commonsImage) {
+    const commonsUrl = `https://commons.wikimedia.org/wiki/Special:FilePath/${encodeURIComponent(
+      wdInfo.commonsImage,
+    )}?width=600`;
+    const ok = await probeImageDimensions(commonsUrl, 4000);
+    if (ok) return ok.url;
   }
 
   return null;

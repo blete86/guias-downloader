@@ -1,3 +1,55 @@
+
+const SYNC_TOMBSTONES_KEY = "guias_sync_tombstones_v1";
+
+export function loadSyncTombstones() {
+  try {
+    const raw = localStorage.getItem(SYNC_TOMBSTONES_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return {
+      favorites: parsed?.favorites && typeof parsed.favorites === "object" ? parsed.favorites : {},
+      recents: parsed?.recents && typeof parsed.recents === "object" ? parsed.recents : {},
+    };
+  } catch {
+    return { favorites: {}, recents: {} };
+  }
+}
+
+export function saveSyncTombstones(tombObj) {
+  try {
+    const trimMap = (obj) =>
+      Object.fromEntries(
+        Object.entries(obj || {})
+          .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
+          .slice(0, 1000),
+      );
+    localStorage.setItem(
+      SYNC_TOMBSTONES_KEY,
+      JSON.stringify({
+        favorites: trimMap(tombObj?.favorites),
+        recents: trimMap(tombObj?.recents),
+      }),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function markTombstone(group, url) {
+  if (!url) return;
+  const tombs = loadSyncTombstones();
+  tombs[group][url] = Date.now();
+  saveSyncTombstones(tombs);
+}
+
+function clearTombstone(group, url) {
+  if (!url) return;
+  const tombs = loadSyncTombstones();
+  if (tombs[group]?.[url]) {
+    delete tombs[group][url];
+    saveSyncTombstones(tombs);
+  }
+}
+
 const DB_NAME = "guias_downloader_db";
 const DB_VERSION = 9;
 
@@ -153,9 +205,13 @@ export async function getCachedGame(url) {
 }
 
 export async function saveCachedGame(game) {
+  if (!game?.url) return;
   const db = await openDb();
   const tx = db.transaction("games", "readwrite");
-  tx.objectStore("games").put(game);
+  tx.objectStore("games").put({
+    ...game,
+    updated_ts: game.updated_ts || Date.now(),
+  });
   await txDone(tx);
 }
 
@@ -237,17 +293,23 @@ export async function getFavorite(url) {
 }
 
 export async function saveFavorite(favRecord) {
+  if (!favRecord?.url) return;
+  clearTombstone("favorites", favRecord.url);
+  const nowIso = new Date().toISOString();
   const db = await openDb();
   const tx = db.transaction("favorites", "readwrite");
   tx.objectStore("favorites").put({
     ...favRecord,
-    added_at: favRecord.added_at || new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    added_at: favRecord.added_at || nowIso,
+    updated_at: nowIso,
+    updated_ts: Date.now(),
   });
   await txDone(tx);
 }
 
 export async function removeFavorite(url) {
+  if (!url) return;
+  markTombstone("favorites", url);
   const db = await openDb();
   const tx = db.transaction("favorites", "readwrite");
   tx.objectStore("favorites").delete(url);
@@ -263,6 +325,7 @@ export async function getAllRecentGames(limit = 12) {
 
 export async function recordRecentGame(game) {
   if (!game?.url) return;
+  clearTombstone("recents", game.url);
   const db = await openDb();
   const tx = db.transaction("recent_games", "readwrite");
   const store = tx.objectStore("recent_games");
@@ -275,6 +338,7 @@ export async function recordRecentGame(game) {
     metacritic_score: game.metacritic_score ?? null,
     has_guide: game.is_catalog_only ? false : (game.has_text_guide !== false),
     visited_at: new Date().toISOString(),
+    visited_ts: Date.now(),
   });
   // Mantener solo los 20 más recientes para no inflar IndexedDB
   const all = (await reqPromise(store.getAll())) || [];
@@ -288,6 +352,8 @@ export async function recordRecentGame(game) {
 }
 
 export async function removeRecentGame(url) {
+  if (!url) return;
+  markTombstone("recents", url);
   const db = await openDb();
   const tx = db.transaction("recent_games", "readwrite");
   tx.objectStore("recent_games").delete(url);
@@ -306,11 +372,44 @@ export async function saveGameProgress(gameUrl, { completedSections, completedTr
   const db = await openDb();
   const tx = db.transaction("progress", "readwrite");
   const existing = (await reqPromise(tx.objectStore("progress").get(gameUrl))) || {};
+  const nowTs = Date.now();
+
+  const nextSections = completedSections ?? existing.completedSections ?? [];
+  const nextTrophies = completedTrophies ?? existing.completedTrophies ?? [];
+
+  // Guardar marca temporal individual por capítulo y trofeo para fusión sin conflictos PC <-> Móvil
+  const sectionMarks = { ...(existing.sectionMarks || {}) };
+  if (completedSections !== undefined) {
+    const prevSet = new Set(existing.completedSections || []);
+    const nextSet = new Set(nextSections);
+    for (const idx of nextSet) {
+      if (!prevSet.has(idx) || !sectionMarks[idx]) sectionMarks[idx] = { done: true, ts: nowTs };
+    }
+    for (const idx of prevSet) {
+      if (!nextSet.has(idx)) sectionMarks[idx] = { done: false, ts: nowTs };
+    }
+  }
+
+  const trophyMarks = { ...(existing.trophyMarks || {}) };
+  if (completedTrophies !== undefined) {
+    const prevSet = new Set(existing.completedTrophies || []);
+    const nextSet = new Set(nextTrophies);
+    for (const id of nextSet) {
+      if (!prevSet.has(id) || !trophyMarks[id]) trophyMarks[id] = { done: true, ts: nowTs };
+    }
+    for (const id of prevSet) {
+      if (!nextSet.has(id)) trophyMarks[id] = { done: false, ts: nowTs };
+    }
+  }
+
   tx.objectStore("progress").put({
     url: gameUrl,
-    completedSections: completedSections ?? existing.completedSections ?? [],
-    completedTrophies: completedTrophies ?? existing.completedTrophies ?? [],
-    updated_at: new Date().toISOString(),
+    completedSections: nextSections,
+    completedTrophies: nextTrophies,
+    sectionMarks,
+    trophyMarks,
+    updated_at: new Date(nowTs).toISOString(),
+    updated_ts: nowTs,
   });
   await txDone(tx);
 }
@@ -509,4 +608,162 @@ export async function clearCacheStores({ includeFavorites = false, clearIndex = 
     else tx.objectStore(n).clear();
   }
   await txDone(tx);
+}
+
+
+// ------------------------------------------------------------ Exportación e Importación para Bóveda Cifrada KV
+export async function exportVaultDatabaseSnapshot() {
+  const db = await openDb();
+  const tx = db.transaction(["favorites", "recent_games", "progress", "games", "trophies"], "readonly");
+  const [favorites, recents, progressList, allGames, allTrophies] = await Promise.all([
+    reqPromise(tx.objectStore("favorites").getAll()),
+    reqPromise(tx.objectStore("recent_games").getAll()),
+    reqPromise(tx.objectStore("progress").getAll()),
+    reqPromise(tx.objectStore("games").getAll()),
+    reqPromise(tx.objectStore("trophies").getAll()),
+  ]);
+
+  const favMap = {};
+  for (const f of favorites || []) {
+    if (f?.url) favMap[f.url] = f;
+  }
+
+  const recMap = {};
+  for (const r of recents || []) {
+    if (r?.url) recMap[r.url] = r;
+  }
+
+  const progMap = {};
+  for (const p of progressList || []) {
+    if (p?.url && ((p.completedSections?.length || 0) > 0 || (p.completedTrophies?.length || 0) > 0 || p.sectionMarks || p.trophyMarks)) {
+      progMap[p.url] = p;
+    }
+  }
+
+  // Sincronizar fichas de juegos relevantes (Favoritos, Recientes, con Progreso o con Personalizaciones manuales)
+  const relevantUrls = new Set([
+    ...Object.keys(favMap),
+    ...Object.keys(recMap),
+    ...Object.keys(progMap),
+  ]);
+
+  const gamesMap = {};
+  for (const g of allGames || []) {
+    if (!g?.url) continue;
+    const hasCustom = Boolean(g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query);
+    if (relevantUrls.has(g.url) || hasCustom) {
+      gamesMap[g.url] = g;
+    }
+  }
+
+  const trophiesMap = {};
+  for (const tr of allTrophies || []) {
+    if (tr?.url && favMap[tr.url]) {
+      trophiesMap[tr.url] = tr;
+    }
+  }
+
+  return {
+    favorites: favMap,
+    recents: recMap,
+    progress: progMap,
+    games: gamesMap,
+    trophies: trophiesMap,
+    tombstones: loadSyncTombstones(),
+  };
+}
+
+export async function applyVaultDatabaseSnapshot(snapshot, { replaceAll = false } = {}) {
+  if (!snapshot || typeof snapshot !== "object") return { missingPdfFavorites: [] };
+
+  saveSyncTombstones(snapshot.tombstones || { favorites: {}, recents: {} });
+
+  const db = await openDb();
+  const tx = db.transaction(["favorites", "recent_games", "progress", "games", "trophies", "pdfs"], "readwrite");
+
+  const favStore = tx.objectStore("favorites");
+  const recStore = tx.objectStore("recent_games");
+  const progStore = tx.objectStore("progress");
+  const gameStore = tx.objectStore("games");
+  const trophyStore = tx.objectStore("trophies");
+  const pdfStore = tx.objectStore("pdfs");
+
+  if (replaceAll) {
+    favStore.clear();
+    recStore.clear();
+    progStore.clear();
+  } else {
+    // Respetar bajas por tombstones en favoritos y recientes
+    const favTombs = snapshot.tombstones?.favorites || {};
+    const existingFavs = (await reqPromise(favStore.getAll())) || [];
+    for (const ef of existingFavs) {
+      if (!snapshot.favorites?.[ef.url] && favTombs[ef.url]) {
+        favStore.delete(ef.url);
+      }
+    }
+
+    const recTombs = snapshot.tombstones?.recents || {};
+    const existingRecs = (await reqPromise(recStore.getAll())) || [];
+    for (const er of existingRecs) {
+      if (!snapshot.recents?.[er.url] && recTombs[er.url]) {
+        recStore.delete(er.url);
+      }
+    }
+  }
+
+  // Guardar fichas sincronizadas
+  for (const g of Object.values(snapshot.games || {})) {
+    if (g?.url) gameStore.put(g);
+  }
+
+  // Guardar trofeos sincronizados
+  for (const tr of Object.values(snapshot.trophies || {})) {
+    if (tr?.url && tr?.data) trophyStore.put(tr);
+  }
+
+  // Guardar progreso sincronizado
+  for (const p of Object.values(snapshot.progress || {})) {
+    if (p?.url) progStore.put(p);
+  }
+
+  // Guardar recientes (máximo 20 más recientes)
+  const sortedRecents = Object.values(snapshot.recents || {})
+    .filter((r) => r?.url)
+    .sort((a, b) => (b.visited_at || "").localeCompare(a.visited_at || ""))
+    .slice(0, 20);
+  for (const r of sortedRecents) {
+    recStore.put(r);
+  }
+
+  // Guardar favoritos ajustando el contador real de PDFs cacheados en ESTE dispositivo
+  const allPdfKeys = new Set(((await reqPromise(pdfStore.getAllKeys())) || []).map(String));
+  const missingPdfFavorites = [];
+
+  for (const fav of Object.values(snapshot.favorites || {})) {
+    if (!fav?.url) continue;
+    const gameObj = snapshot.games?.[fav.url] || (await reqPromise(gameStore.get(fav.url)));
+    let totalSec = fav.total_sections || 0;
+    let localCachedCount = 0;
+
+    if (gameObj?.sections?.length) {
+      const textItems = gameObj.sections
+        .flatMap((grp) => grp.items || [])
+        .filter((it) => it.kind !== "video" && it.kind !== "external_web");
+      totalSec = textItems.length;
+      localCachedCount = textItems.filter((it) => allPdfKeys.has(it.url)).length;
+      if (totalSec > 0 && localCachedCount < totalSec) {
+        missingPdfFavorites.push(gameObj);
+      }
+    }
+
+    favStore.put({
+      ...fav,
+      total_sections: totalSec,
+      cached_pdfs: localCachedCount,
+      offline_ready: totalSec === 0 || localCachedCount >= totalSec,
+    });
+  }
+
+  await txDone(tx);
+  return { missingPdfFavorites };
 }

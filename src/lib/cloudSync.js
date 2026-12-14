@@ -1,0 +1,714 @@
+/**
+ * Motor Criptográfico Zero-Knowledge (Web Crypto API: PBKDF2-SHA256 + AES-256-GCM)
+ * y Sincronización Bidireccional Inteligente PC ↔ Móvil sobre Cloudflare Worker + KV.
+ *
+ * Doble Cerradura:
+ *  - Cerradura 1 (Borde Cloudflare): Cabecera X-Sync-Token validada en tiempo constante contra SYNC_SECRET.
+ *  - Cerradura 2 (Cliente Local): PBKDF2-SHA256 (250.000 iteraciones) + AES-256-GCM con salt (16B) e IV (12B) aleatorios.
+ *    Tu Contraseña Maestra jamás viaja por la red y Cloudflare KV solo almacena texto cifrado indescifrable.
+ */
+import { applyVaultDatabaseSnapshot, exportVaultDatabaseSnapshot } from "./db";
+import { getCustomProxy } from "./http";
+import { getSteamGridDbApiKey, setSteamGridDbApiKey } from "./steamGridDb";
+import { pinGameToFavorites } from "./api";
+import { queryClient } from "./queryClient";
+
+const PBKDF2_ITERATIONS = 250000;
+
+const SYNC_KEYS = {
+  TOKEN: "guias_cloud_sync_token",
+  PASS: "guias_cloud_master_pass",
+  REMEMBER: "guias_cloud_remember_pass",
+  INC_APIS: "guias_cloud_include_apis",
+  LAST_SYNC: "guias_cloud_last_sync_iso",
+};
+
+let sessionMasterPass = "";
+let syncingNow = false;
+const syncListeners = new Set();
+
+export function onCloudSyncStateChange(fn) {
+  syncListeners.add(fn);
+  return () => syncListeners.delete(fn);
+}
+
+function emitSyncState(extra = {}) {
+  const st = { ...getCloudSyncStatus(), ...extra };
+  for (const fn of syncListeners) {
+    try {
+      fn(st);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function getCleanWorkerBaseUrl(rawInput) {
+  const raw = (rawInput ?? getCustomProxy() ?? "").trim();
+  if (!raw) return "";
+  let clean = raw
+    .replace(/\{url\}/gi, "")
+    .replace(/[?&]url=$/i, "")
+    .replace(/\?$/, "")
+    .replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = `https://${clean}`;
+  }
+  try {
+    const u = new URL(clean);
+    u.searchParams.delete("url");
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return clean;
+  }
+}
+
+export function loadCloudCredentials() {
+  try {
+    const rememberRaw = localStorage.getItem(SYNC_KEYS.REMEMBER);
+    const rememberMaster = rememberRaw === null ? true : rememberRaw === "1";
+    const incRaw = localStorage.getItem(SYNC_KEYS.INC_APIS);
+    const includeApis = incRaw === null ? true : incRaw === "1";
+    const syncToken = (localStorage.getItem(SYNC_KEYS.TOKEN) || "").trim();
+    const storedPass = rememberMaster ? (localStorage.getItem(SYNC_KEYS.PASS) || "") : "";
+    const masterPass = sessionMasterPass || storedPass;
+    const lastSyncIso = localStorage.getItem(SYNC_KEYS.LAST_SYNC) || "";
+
+    return {
+      workerBaseUrl: getCleanWorkerBaseUrl(),
+      syncToken,
+      masterPass,
+      rememberMaster,
+      includeApis,
+      lastSyncIso,
+    };
+  } catch {
+    return {
+      workerBaseUrl: getCleanWorkerBaseUrl(),
+      syncToken: "",
+      masterPass: sessionMasterPass || "",
+      rememberMaster: true,
+      includeApis: true,
+      lastSyncIso: "",
+    };
+  }
+}
+
+export function saveCloudCredentials({ syncToken, masterPass, rememberMaster = true, includeApis = true }) {
+  try {
+    const cleanToken = (syncToken || "").trim();
+    if (cleanToken) localStorage.setItem(SYNC_KEYS.TOKEN, cleanToken);
+    else localStorage.removeItem(SYNC_KEYS.TOKEN);
+
+    localStorage.setItem(SYNC_KEYS.REMEMBER, rememberMaster ? "1" : "0");
+    localStorage.setItem(SYNC_KEYS.INC_APIS, includeApis ? "1" : "0");
+
+    const cleanPass = (masterPass || "").trim();
+    sessionMasterPass = cleanPass;
+    if (rememberMaster && cleanPass) {
+      localStorage.setItem(SYNC_KEYS.PASS, cleanPass);
+    } else {
+      localStorage.removeItem(SYNC_KEYS.PASS);
+    }
+  } catch {
+    // ignore
+  }
+  emitSyncState();
+}
+
+export function getCloudSyncStatus() {
+  const creds = loadCloudCredentials();
+  const hasWorker = Boolean(creds.workerBaseUrl);
+  const hasToken = Boolean(creds.syncToken);
+  const hasPass = Boolean(creds.masterPass && creds.masterPass.length >= 8);
+  const ready = hasWorker && hasToken && hasPass;
+  const configured = hasWorker && hasToken;
+
+  let formattedLast = "";
+  if (creds.lastSyncIso) {
+    const d = new Date(creds.lastSyncIso);
+    if (!Number.isNaN(d.getTime())) {
+      formattedLast = d.toLocaleString("es-ES", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    }
+  }
+
+  let badgeText = "Configuración pendiente";
+  if (configured) {
+    badgeText = formattedLast
+      ? `Cifrado Activo • Últ. Sync: ${formattedLast}`
+      : "Bóveda Lista para Sincronizar";
+  }
+
+  return {
+    syncing: syncingNow,
+    configured,
+    ready,
+    hasWorker,
+    hasToken,
+    hasPass,
+    lastSyncIso: creds.lastSyncIso,
+    formattedLast,
+    badgeText,
+  };
+}
+
+// ------------------------------------------------------------ Criptografía Web Crypto AES-256-GCM
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, sub);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function deriveAesGcmKey(masterPassword, saltBytes, iterations = PBKDF2_ITERATIONS) {
+  if (!window.crypto || !window.crypto.subtle) {
+    throw new Error("Web Crypto API requiere contexto seguro (HTTPS en GitHub Pages o localhost).");
+  }
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(masterPassword),
+    { name: "PBKDF2" },
+    false,
+    ["deriveKey"],
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: saltBytes,
+      iterations,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+export async function encryptVaultPayload(plainObject, masterPassword) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aesKey = await deriveAesGcmKey(masterPassword, salt, PBKDF2_ITERATIONS);
+
+  const plainBytes = new TextEncoder().encode(JSON.stringify(plainObject));
+  const cipherBuffer = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, plainBytes);
+
+  return {
+    v: 1,
+    alg: "AES-256-GCM",
+    kdf: "PBKDF2-SHA256",
+    iter: PBKDF2_ITERATIONS,
+    salt: bytesToBase64(salt),
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(cipherBuffer)),
+    clientUpdatedAt: new Date().toISOString(),
+  };
+}
+
+export async function decryptVaultEnvelope(envelope, masterPassword) {
+  if (!envelope || envelope.alg !== "AES-256-GCM" || !envelope.ct || !envelope.iv || !envelope.salt) {
+    throw new Error("El paquete recibido de KV no tiene un formato cifrado AES-256-GCM válido.");
+  }
+  const salt = base64ToBytes(envelope.salt);
+  const iv = base64ToBytes(envelope.iv);
+  const ct = base64ToBytes(envelope.ct);
+  const iter = Number(envelope.iter) || PBKDF2_ITERATIONS;
+
+  const aesKey = await deriveAesGcmKey(masterPassword, salt, iter);
+  let plainBuffer;
+  try {
+    plainBuffer = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
+  } catch {
+    throw new Error(
+      "Cerradura 2 rechazada: Contraseña Maestra incorrecta o datos alterados (falló verificación AES-256-GCM).",
+    );
+  }
+
+  return JSON.parse(new TextDecoder().decode(plainBuffer));
+}
+
+// ------------------------------------------------------------ Construcción y Fusión Inteligente Bidireccional
+async function buildLocalSnapshot(includeApis = true) {
+  const dbSnap = await exportVaultDatabaseSnapshot();
+  const payload = {
+    schema: "guias-downloader-vault-v1",
+    exportedAt: Date.now(),
+    ...dbSnap,
+  };
+  if (includeApis) {
+    payload.apis = {
+      sgdb: getSteamGridDbApiKey(),
+    };
+  }
+  return payload;
+}
+
+function toTimestamp(record, fallbackField = "updated_at") {
+  if (!record) return 0;
+  if (typeof record.updated_ts === "number") return record.updated_ts;
+  if (typeof record.visited_ts === "number") return record.visited_ts;
+  const iso = record[fallbackField] || record.added_at || record.cached_at;
+  const parsed = iso ? Date.parse(iso) : NaN;
+  return Number.isNaN(parsed) ? 1 : parsed;
+}
+
+function mergeProgressEntry(loc, rem) {
+  if (loc && !rem) return loc;
+  if (!loc && rem) return rem;
+
+  const url = loc.url || rem.url;
+
+  // Fusionar marcas individuales por capítulo y trofeo (sin perder avances simultáneos de PC y Móvil)
+  const mergeMarksMap = (locMarks = {}, remMarks = {}, locArr = [], remArr = [], isNumericKey = false) => {
+    const combined = {};
+    // Poblar con arrays heredados si aún no tenían mapa de marcas individuales
+    const locFallbackTs = toTimestamp(loc);
+    const remFallbackTs = toTimestamp(rem);
+
+    for (const item of locArr) {
+      combined[item] = locMarks[item] || { done: true, ts: locFallbackTs };
+    }
+    for (const [k, v] of Object.entries(locMarks)) {
+      if (!combined[k] || (v?.ts || 0) >= (combined[k]?.ts || 0)) combined[k] = v;
+    }
+
+    for (const item of remArr) {
+      const rMark = remMarks[item] || { done: true, ts: remFallbackTs };
+      if (!combined[item] || (rMark.ts || 0) > (combined[item].ts || 0)) {
+        combined[item] = rMark;
+      }
+    }
+    for (const [k, v] of Object.entries(remMarks)) {
+      if (!combined[k] || (v?.ts || 0) > (combined[k]?.ts || 0)) {
+        combined[k] = v;
+      }
+    }
+
+    const activeList = Object.entries(combined)
+      .filter(([, v]) => Boolean(v?.done))
+      .map(([k]) => (isNumericKey ? Number(k) : k));
+
+    if (isNumericKey) activeList.sort((a, b) => a - b);
+    return { marks: combined, list: activeList };
+  };
+
+  const secMerged = mergeMarksMap(
+    loc.sectionMarks,
+    rem.sectionMarks,
+    loc.completedSections,
+    rem.completedSections,
+    true,
+  );
+  const trMerged = mergeMarksMap(
+    loc.trophyMarks,
+    rem.trophyMarks,
+    loc.completedTrophies,
+    rem.completedTrophies,
+    false,
+  );
+
+  const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem), Date.now());
+  return {
+    url,
+    completedSections: secMerged.list,
+    completedTrophies: trMerged.list,
+    sectionMarks: secMerged.marks,
+    trophyMarks: trMerged.marks,
+    updated_at: new Date(newestTs).toISOString(),
+    updated_ts: newestTs,
+  };
+}
+
+function mergeGameFicha(loc, rem) {
+  if (loc && !rem) return loc;
+  if (!loc && rem) return rem;
+
+  const locTs = toTimestamp(loc, "cached_at");
+  const remTs = toTimestamp(rem, "cached_at");
+  const newer = remTs > locTs ? rem : loc;
+  const older = remTs > locTs ? loc : rem;
+
+  return {
+    ...older,
+    ...newer,
+    custom_cover_art: newer.custom_cover_art ?? older.custom_cover_art ?? null,
+    cover_art: newer.custom_cover_art || newer.cover_art || older.custom_cover_art || older.cover_art || null,
+    custom_metacritic_query: newer.custom_metacritic_query ?? older.custom_metacritic_query ?? null,
+    metacritic_score: newer.metacritic_score ?? older.metacritic_score ?? null,
+    metacritic_link: newer.metacritic_link || older.metacritic_link || null,
+    custom_hltb_query: newer.custom_hltb_query ?? older.custom_hltb_query ?? null,
+    hltb: newer.hltb || older.hltb || null,
+    youtube_embed: newer.youtube_embed || older.youtube_embed || null,
+    screenshots: newer.screenshots?.length ? newer.screenshots : older.screenshots || [],
+    sections: newer.sections?.length ? newer.sections : older.sections || [],
+  };
+}
+
+export function smartMergeSnapshots(localSnap, remoteSnap) {
+  const mergedFavTombs = { ...(remoteSnap.tombstones?.favorites || {}) };
+  for (const [u, ts] of Object.entries(localSnap.tombstones?.favorites || {})) {
+    if (!mergedFavTombs[u] || ts > mergedFavTombs[u]) mergedFavTombs[u] = ts;
+  }
+
+  const mergedRecTombs = { ...(remoteSnap.tombstones?.recents || {}) };
+  for (const [u, ts] of Object.entries(localSnap.tombstones?.recents || {})) {
+    if (!mergedRecTombs[u] || ts > mergedRecTombs[u]) mergedRecTombs[u] = ts;
+  }
+
+  // 1) Fusionar Favoritos respetando bajas recientes (tombstones)
+  const allFavUrls = new Set([
+    ...Object.keys(localSnap.favorites || {}),
+    ...Object.keys(remoteSnap.favorites || {}),
+  ]);
+  const mergedFavorites = {};
+  let favsAddedFromCloud = 0;
+  let favsUpdatedFromCloud = 0;
+
+  for (const url of allFavUrls) {
+    const loc = localSnap.favorites?.[url] || null;
+    const rem = remoteSnap.favorites?.[url] || null;
+    const tombTs = Number(mergedFavTombs[url]) || 0;
+    const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem));
+
+    if (tombTs > newestTs) continue;
+
+    if (loc && !rem) {
+      mergedFavorites[url] = loc;
+    } else if (!loc && rem) {
+      mergedFavorites[url] = rem;
+      favsAddedFromCloud += 1;
+    } else {
+      const remWins = toTimestamp(rem) > toTimestamp(loc);
+      mergedFavorites[url] = remWins
+        ? { ...loc, ...rem, cover: rem.cover || loc.cover || null }
+        : { ...rem, ...loc, cover: loc.cover || rem.cover || null };
+      if (remWins) favsUpdatedFromCloud += 1;
+    }
+  }
+
+  // 2) Fusionar Recientes
+  const allRecUrls = new Set([
+    ...Object.keys(localSnap.recents || {}),
+    ...Object.keys(remoteSnap.recents || {}),
+  ]);
+  const mergedRecents = {};
+  for (const url of allRecUrls) {
+    const loc = localSnap.recents?.[url] || null;
+    const rem = remoteSnap.recents?.[url] || null;
+    const tombTs = Number(mergedRecTombs[url]) || 0;
+    const locTs = toTimestamp(loc, "visited_at");
+    const remTs = toTimestamp(rem, "visited_at");
+    if (tombTs > Math.max(locTs, remTs)) continue;
+
+    mergedRecents[url] = remTs > locTs ? { ...loc, ...rem } : { ...rem, ...loc };
+  }
+
+  // 3) Fusionar Progreso (capítulos leídos + trofeos conseguidos)
+  const allProgUrls = new Set([
+    ...Object.keys(localSnap.progress || {}),
+    ...Object.keys(remoteSnap.progress || {}),
+  ]);
+  const mergedProgress = {};
+  let progressUpdated = 0;
+  for (const url of allProgUrls) {
+    const loc = localSnap.progress?.[url] || null;
+    const rem = remoteSnap.progress?.[url] || null;
+    if (!loc && rem) progressUpdated += 1;
+    else if (loc && rem && toTimestamp(rem) > toTimestamp(loc)) progressUpdated += 1;
+    mergedProgress[url] = mergeProgressEntry(loc, rem);
+  }
+
+  // 4) Fusionar Fichas de juegos y personalizaciones
+  const allGameUrls = new Set([
+    ...Object.keys(localSnap.games || {}),
+    ...Object.keys(remoteSnap.games || {}),
+  ]);
+  const mergedGames = {};
+  for (const url of allGameUrls) {
+    mergedGames[url] = mergeGameFicha(localSnap.games?.[url], remoteSnap.games?.[url]);
+  }
+
+  // 5) Fusionar caché de Trofeos de favoritos
+  const mergedTrophies = {
+    ...(remoteSnap.trophies || {}),
+    ...(localSnap.trophies || {}),
+  };
+
+  // 6) Claves API
+  const mergedApis = {
+    sgdb: localSnap.apis?.sgdb || remoteSnap.apis?.sgdb || "",
+  };
+
+  return {
+    mergedPayload: {
+      schema: "guias-downloader-vault-v1",
+      exportedAt: Date.now(),
+      favorites: mergedFavorites,
+      recents: mergedRecents,
+      progress: mergedProgress,
+      games: mergedGames,
+      trophies: mergedTrophies,
+      tombstones: {
+        favorites: mergedFavTombs,
+        recents: mergedRecTombs,
+      },
+      apis: mergedApis,
+    },
+    stats: {
+      totalFavorites: Object.keys(mergedFavorites).length,
+      favsAddedFromCloud,
+      favsUpdatedFromCloud,
+      totalProgress: Object.keys(mergedProgress).length,
+      progressUpdated,
+    },
+  };
+}
+
+// ------------------------------------------------------------ Diagnóstico y Sincronización con Cloudflare KV
+export async function diagnoseCloudVault(overrideCreds = null) {
+  const creds = overrideCreds || loadCloudCredentials();
+  const workerBaseUrl = getCleanWorkerBaseUrl(creds.workerBaseUrl);
+  const syncToken = (creds.syncToken || "").trim();
+
+  if (!workerBaseUrl) {
+    throw new Error("Introduce primero la URL de tu Cloudflare Worker arriba (ej. https://...workers.dev).");
+  }
+
+  let pingData;
+  try {
+    const pingResp = await fetch(`${workerBaseUrl}?ping=1`, { cache: "no-store" });
+    pingData = await pingResp.json();
+  } catch {
+    throw new Error("No se pudo conectar con la URL del Worker. Verifica que esté desplegado en Cloudflare.");
+  }
+
+  if (!pingData || !pingData.ok) {
+    throw new Error("El Worker respondió, pero aún tiene el código antiguo sin Bóveda KV. Pulsa «Copiar código Worker» y actualízalo en Cloudflare.");
+  }
+  if (!pingData.kvBound) {
+    throw new Error("⚠️ Worker activo, pero falta vincular el KV Namespace con el nombre GUIAS_KV en Settings → Bindings.");
+  }
+  if (!pingData.secretConfigured) {
+    throw new Error("⚠️ KV vinculado, pero falta crear el secreto SYNC_SECRET en Settings → Variables and Secrets de tu Worker.");
+  }
+  if (!syncToken) {
+    return "✅ Worker y Bóveda KV verificados en Cloudflare. Escribe ahora tu SYNC_SECRET en Cerradura 1.";
+  }
+
+  const vaultResp = await fetch(`${workerBaseUrl}?vault=1`, {
+    method: "GET",
+    headers: {
+      "X-Sync-Token": syncToken,
+      Accept: "application/json",
+    },
+    cache: "no-store",
+  });
+  const vaultData = await vaultResp.json();
+  if (vaultResp.status === 401 || !vaultData.ok) {
+    throw new Error(vaultData?.error || "Token del Worker (SYNC_SECRET) incorrecto.");
+  }
+
+  if (vaultData.empty) {
+    return "✅ Conexión y Cerradura 1 verificadas al 100%. La bóveda KV está limpia y lista para tu primera sincronización.";
+  }
+
+  const savedDate = vaultData.envelope?.serverSavedAt
+    ? new Date(vaultData.envelope.serverSavedAt).toLocaleString("es-ES")
+    : "reciente";
+  return `✅ Bóveda KV conectada y autenticada. Contiene una copia cifrada (${savedDate}).`;
+}
+
+async function applyPayloadAndRefreshUi(payload, includeApis, { replaceAll = false } = {}) {
+  const { missingPdfFavorites } = await applyVaultDatabaseSnapshot(payload, { replaceAll });
+
+  if (includeApis && payload.apis?.sgdb && !getSteamGridDbApiKey()) {
+    setSteamGridDbApiKey(payload.apis.sgdb);
+  }
+
+  queryClient.invalidateQueries();
+
+  // Si llegaron nuevos Favoritos desde el otro dispositivo cuyos PDFs aún no estaban descargados en este,
+  // pre-guardarlos silenciosamente en segundo plano para que queden accesibles offline sin regenerar.
+  if (missingPdfFavorites.length > 0) {
+    (async () => {
+      for (const favGame of missingPdfFavorites.slice(0, 5)) {
+        try {
+          await pinGameToFavorites(favGame);
+          queryClient.invalidateQueries();
+          emitSyncState();
+        } catch {
+          // silencioso en segundo plano
+        }
+      }
+    })();
+  }
+}
+
+/**
+ * Ejecuta la sincronización cifrada Zero-Knowledge PC ↔ Móvil.
+ * Modos: 'merge' (fusión inteligente), 'push' (forzar subida), 'pull' (forzar descarga), 'restore-prev' (copia previa KV).
+ */
+export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null) {
+  if (syncingNow) throw new Error("Ya hay una sincronización en curso.");
+
+  const creds = overrideCreds || loadCloudCredentials();
+  const workerBaseUrl = getCleanWorkerBaseUrl(creds.workerBaseUrl);
+  const syncToken = (creds.syncToken || "").trim();
+  const masterPass = (creds.masterPass || "").trim();
+  const includeApis = creds.includeApis !== false;
+
+  if (!workerBaseUrl) {
+    const err = new Error("1️⃣ Configura primero la URL de tu Cloudflare Worker.");
+    err.needsSetup = true;
+    throw err;
+  }
+  if (!syncToken) {
+    const err = new Error("2️⃣ Introduce el Token del Worker (SYNC_SECRET) en Cerradura 1.");
+    err.needsSetup = true;
+    throw err;
+  }
+  if (!masterPass || masterPass.length < 8) {
+    const err = new Error("3️⃣ Introduce tu Contraseña Maestra (mínimo 8 caracteres) en Cerradura 2.");
+    err.needsSetup = true;
+    throw err;
+  }
+
+  syncingNow = true;
+  emitSyncState({ syncing: true });
+
+  try {
+    const endpoint =
+      mode === "restore-prev" ? `${workerBaseUrl}?vault=1&backup=1` : `${workerBaseUrl}?vault=1`;
+
+    if (mode === "push") {
+      const localSnap = await buildLocalSnapshot(includeApis);
+      const encryptedEnvelope = await encryptVaultPayload(localSnap, masterPass);
+
+      const putResp = await fetch(`${workerBaseUrl}?vault=1`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sync-Token": syncToken,
+        },
+        body: JSON.stringify(encryptedEnvelope),
+      });
+      const putData = await putResp.json();
+      if (!putResp.ok || !putData.ok) {
+        throw new Error(putData?.error || "Error subiendo bóveda cifrada a Cloudflare KV.");
+      }
+
+      const nowIso = new Date().toISOString();
+      localStorage.setItem(SYNC_KEYS.LAST_SYNC, nowIso);
+      emitSyncState({ syncing: false });
+      return `⬆️ Subida cifrada completada (${Object.keys(localSnap.favorites).length} favoritos y ${Object.keys(localSnap.progress).length} progresos guardados en KV).`;
+    }
+
+    // Descargar paquete cifrado desde Cloudflare KV
+    const getResp = await fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "X-Sync-Token": syncToken,
+      },
+      cache: "no-store",
+    });
+
+    let getData;
+    try {
+      getData = await getResp.json();
+    } catch {
+      throw new Error("El Worker no devolvió una respuesta JSON válida. Asegúrate de actualizar el código del Worker.");
+    }
+
+    if (!getResp.ok || !getData.ok) {
+      throw new Error(getData?.error || "No se pudo acceder a la bóveda en Cloudflare KV.");
+    }
+
+    if (getData.empty || !getData.envelope) {
+      if (mode === "pull" || mode === "restore-prev") {
+        return mode === "restore-prev"
+          ? "ℹ️ Aún no existe una copia previa de respaldo en Cloudflare KV."
+          : "ℹ️ La bóveda en la nube aún está vacía. Sincroniza o sube primero desde el dispositivo que tenga tus datos.";
+      }
+
+      // Primera sincronización en modo 'merge': crear bóveda cifrada inicial automáticamente
+      const localSnap = await buildLocalSnapshot(includeApis);
+      const encryptedEnvelope = await encryptVaultPayload(localSnap, masterPass);
+      const initPut = await fetch(`${workerBaseUrl}?vault=1`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sync-Token": syncToken,
+        },
+        body: JSON.stringify(encryptedEnvelope),
+      });
+      const initData = await initPut.json();
+      if (!initPut.ok || !initData.ok) {
+        throw new Error(initData?.error || "Error creando bóveda inicial en Cloudflare KV.");
+      }
+
+      localStorage.setItem(SYNC_KEYS.LAST_SYNC, new Date().toISOString());
+      emitSyncState({ syncing: false });
+      return `🔒 Primera bóveda cifrada creada en Cloudflare KV (${Object.keys(localSnap.favorites).length} favoritos). Ahora ya puedes pulsar Sincronizar en tu otro dispositivo.`;
+    }
+
+    // Descifrar localmente con AES-256-GCM
+    const remoteSnap = await decryptVaultEnvelope(getData.envelope, masterPass);
+
+    if (mode === "pull" || mode === "restore-prev") {
+      await applyPayloadAndRefreshUi(remoteSnap, includeApis, { replaceAll: true });
+      localStorage.setItem(SYNC_KEYS.LAST_SYNC, new Date().toISOString());
+      emitSyncState({ syncing: false });
+      const totalFavs = Object.keys(remoteSnap.favorites || {}).length;
+      return mode === "restore-prev"
+        ? `⏪ Copia previa de KV restaurada y descifrada (${totalFavs} favoritos).`
+        : `⬇️ Datos descargados y descifrados desde la nube (${totalFavs} favoritos).`;
+    }
+
+    // Modo 'merge': Fusión inteligente bidireccional PC ↔ Móvil + subida del estado unificado re-cifrado
+    const localSnap = await buildLocalSnapshot(includeApis);
+    const { mergedPayload, stats } = smartMergeSnapshots(localSnap, remoteSnap);
+
+    await applyPayloadAndRefreshUi(mergedPayload, includeApis, { replaceAll: false });
+
+    const reEncrypted = await encryptVaultPayload(mergedPayload, masterPass);
+    const pushMerged = await fetch(`${workerBaseUrl}?vault=1`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Sync-Token": syncToken,
+      },
+      body: JSON.stringify(reEncrypted),
+    });
+    const pushData = await pushMerged.json();
+    if (!pushMerged.ok || !pushData.ok) {
+      throw new Error(pushData?.error || "Datos fusionados en local, pero falló la subida a KV.");
+    }
+
+    localStorage.setItem(SYNC_KEYS.LAST_SYNC, new Date().toISOString());
+    emitSyncState({ syncing: false });
+    return `☁️ Sincronizado PC ↔ Móvil (${stats.totalFavorites} favoritos, +${stats.favsAddedFromCloud} nuevos · ${stats.totalProgress} juegos con progreso).`;
+  } finally {
+    syncingNow = false;
+    emitSyncState({ syncing: false });
+  }
+}

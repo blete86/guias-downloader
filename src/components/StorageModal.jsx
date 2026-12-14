@@ -1,6 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
   Check,
+  Cloud,
   Copy,
   Database,
   ExternalLink,
@@ -8,11 +11,14 @@ import {
   EyeOff,
   HardDrive,
   Heart,
+  History,
   KeyRound,
   Loader2,
+  Lock,
   RefreshCw,
   Save,
   Sparkles,
+  Stethoscope,
   Trash2,
   Zap,
 } from "lucide-react";
@@ -25,39 +31,257 @@ import {
   searchSteamGridDbGames,
   setSteamGridDbApiKey,
 } from "../lib/steamGridDb";
+import {
+  diagnoseCloudVault,
+  getCloudSyncStatus,
+  loadCloudCredentials,
+  onCloudSyncStateChange,
+  runEncryptedCloudSync,
+  saveCloudCredentials,
+} from "../lib/cloudSync";
+import { cn } from "../lib/utils";
 
-const WORKER_SNIPPET = `export default {
-  async fetch(request) {
-    const reqHeadersList =
-      request.headers.get("Access-Control-Request-Headers") ||
-      "Authorization, Content-Type, Accept, X-Requested-With, x-corsfix-headers";
+export const WORKER_SNIPPET = `/**
+ * Guías Downloader — Cloudflare Worker Unificado:
+ *   1. Proxy CORS de alta velocidad (Eliteguías, SteamGridDB con _bearer / Authorization, Metacritic, HLTB, TrofeosPSN).
+ *   2. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil en Cloudflare KV (AES-256-GCM):
+ *      - Binding KV requerido en Settings → Bindings: GUIAS_KV
+ *      - Variable Secreta requerida en Settings → Variables and Secrets: SYNC_SECRET
+ *      - Variable opcional: ALLOWED_ORIGIN (por defecto "*" permite tu GitHub Pages y localhost)
+ */
 
-    const corsHeaders = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-      "Access-Control-Allow-Headers": reqHeadersList,
-      "Access-Control-Max-Age": "86400",
-    };
+const VAULT_PRIMARY_KEY = "guias_downloader_vault_v1";
+const VAULT_BACKUP_KEY = "guias_downloader_vault_v1_prev";
+
+function buildCorsHeaders(request, env) {
+  const configuredOrigin = env && env.ALLOWED_ORIGIN ? String(env.ALLOWED_ORIGIN).trim() : "*";
+  const allowOrigin = configuredOrigin || "*";
+  const reqHeaders =
+    request.headers.get("Access-Control-Request-Headers") ||
+    "Authorization, Content-Type, Accept, X-Sync-Token, X-Requested-With, x-corsfix-headers";
+
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": reqHeaders,
+    "Access-Control-Max-Age": "86400",
+    ...(allowOrigin !== "*" ? { Vary: "Origin" } : {}),
+  };
+}
+
+function jsonResponse(obj, status = 200, corsHeaders = {}) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+    },
+  });
+}
+
+// Comparación en tiempo constante (Timing-Safe) para Cerradura 1 (SYNC_SECRET)
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const enc = new TextEncoder();
+  const aBytes = enc.encode(a);
+  const bBytes = enc.encode(b);
+  if (aBytes.length !== bBytes.length || aBytes.length === 0) return false;
+  let diff = 0;
+  for (let i = 0; i < aBytes.length; i += 1) {
+    diff |= aBytes[i] ^ bBytes[i];
+  }
+  return diff === 0;
+}
+
+function getVaultKv(env) {
+  if (!env) return null;
+  return env.GUIAS_KV || env.VAULT_KV || env.GAMESLIST_KV || null;
+}
+
+async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
+  const kv = getVaultKv(env);
+  if (!kv) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "KV_NOT_BOUND",
+        error:
+          "Falta vincular el KV Namespace con el nombre de variable GUIAS_KV en la pestaña Bindings de tu Worker.",
+      },
+      500,
+      corsHeaders,
+    );
+  }
+
+  if (!env.SYNC_SECRET || String(env.SYNC_SECRET).trim().length < 6) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "SECRET_NOT_SET",
+        error:
+          "Falta configurar el secreto SYNC_SECRET (mínimo 6 caracteres) en Settings → Variables and Secrets de tu Worker.",
+      },
+      500,
+      corsHeaders,
+    );
+  }
+
+  const clientToken = (
+    request.headers.get("X-Sync-Token") ||
+    reqUrl.searchParams.get("_sync_token") ||
+    ""
+  ).trim();
+
+  if (!timingSafeEqualStr(clientToken, String(env.SYNC_SECRET).trim())) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: "INVALID_TOKEN",
+        error: "Cerradura 1 rechazada: el Token del Worker (SYNC_SECRET) no coincide.",
+      },
+      401,
+      corsHeaders,
+    );
+  }
+
+  const usePrevBackup = reqUrl.searchParams.get("backup") === "1";
+  const targetKey = usePrevBackup ? VAULT_BACKUP_KEY : VAULT_PRIMARY_KEY;
+
+  if (request.method === "GET") {
+    const rawEnvelope = await kv.get(targetKey);
+    if (!rawEnvelope) {
+      return jsonResponse({ ok: true, empty: true, envelope: null }, 200, corsHeaders);
+    }
+    try {
+      const parsed = JSON.parse(rawEnvelope);
+      return jsonResponse({ ok: true, empty: false, envelope: parsed }, 200, corsHeaders);
+    } catch {
+      return jsonResponse({ ok: false, error: "El paquete almacenado en KV está corrupto." }, 500, corsHeaders);
+    }
+  }
+
+  if (request.method === "PUT" || request.method === "POST") {
+    let bodyText = "";
+    try {
+      bodyText = await request.text();
+    } catch {
+      return jsonResponse({ ok: false, error: "No se pudo leer el cuerpo cifrado." }, 400, corsHeaders);
+    }
+
+    if (!bodyText || bodyText.length > 24 * 1024 * 1024) {
+      return jsonResponse({ ok: false, error: "Tamaño de paquete inválido (máximo 24 MB)." }, 413, corsHeaders);
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch {
+      return jsonResponse({ ok: false, error: "Formato JSON inválido." }, 400, corsHeaders);
+    }
+
+    if (!parsed || parsed.alg !== "AES-256-GCM" || !parsed.ct || !parsed.iv || !parsed.salt) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Rechazado por seguridad: la bóveda solo admite bloques cifrados AES-256-GCM.",
+        },
+        400,
+        corsHeaders,
+      );
+    }
+
+    const existing = await kv.get(VAULT_PRIMARY_KEY);
+    if (existing) {
+      await kv.put(VAULT_BACKUP_KEY, existing);
+    }
+
+    const savedAt = new Date().toISOString();
+    await kv.put(
+      VAULT_PRIMARY_KEY,
+      JSON.stringify({
+        ...parsed,
+        serverSavedAt: savedAt,
+      }),
+    );
+
+    return jsonResponse(
+      {
+        ok: true,
+        savedAt,
+        hadPreviousBackup: Boolean(existing),
+      },
+      200,
+      corsHeaders,
+    );
+  }
+
+  if (request.method === "DELETE") {
+    await kv.delete(VAULT_PRIMARY_KEY);
+    if (reqUrl.searchParams.get("all") === "1") {
+      await kv.delete(VAULT_BACKUP_KEY);
+    }
+    return jsonResponse({ ok: true, deleted: true }, 200, corsHeaders);
+  }
+
+  return jsonResponse({ ok: false, error: "Método HTTP no soportado." }, 405, corsHeaders);
+}
+
+export default {
+  async fetch(request, env) {
+    const corsHeaders = buildCorsHeaders(request, env);
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
-    const reqUrl = new URL(request.url);
-    let target = reqUrl.searchParams.get("url");
+    if (env && env.ALLOWED_ORIGIN && String(env.ALLOWED_ORIGIN).trim() !== "*") {
+      const origin = request.headers.get("Origin");
+      if (origin && origin !== String(env.ALLOWED_ORIGIN).trim()) {
+        return jsonResponse({ ok: false, error: "Origen bloqueado por ALLOWED_ORIGIN" }, 403, corsHeaders);
+      }
+    }
 
-    // Soportar también formato /https://... por si se invoca como ruta
+    const reqUrl = new URL(request.url);
+
+    // 1. Diagnóstico de salud y estado de Bóveda KV (?ping=1)
+    if (reqUrl.searchParams.get("ping") === "1") {
+      const kv = getVaultKv(env);
+      return jsonResponse(
+        {
+          ok: true,
+          service: "guias-downloader-worker-vault-v2",
+          kvBound: Boolean(kv),
+          secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
+          timestamp: new Date().toISOString(),
+        },
+        200,
+        corsHeaders,
+      );
+    }
+
+    // 2. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil (?vault=1 o /vault)
+    if (reqUrl.searchParams.get("vault") === "1" || reqUrl.pathname.endsWith("/vault")) {
+      return handleEncryptedVault(request, reqUrl, env, corsHeaders);
+    }
+
+    // 3. Proxy CORS para guías, portadas SteamGridDB, Metacritic, HLTB y TrofeosPSN (?url=https://...)
+    let target = reqUrl.searchParams.get("url");
     if (!target && /^\\/https?:\\/\\//i.test(reqUrl.pathname)) {
       target = reqUrl.pathname.slice(1) + reqUrl.search;
     }
 
     if (!target || !/^https?:\\/\\//i.test(target)) {
-      return new Response(
-        JSON.stringify({ ok: true, service: "guias-downloader-worker", usage: "?url=https://..." }),
+      const kv = getVaultKv(env);
+      return jsonResponse(
         {
-          status: 200,
-          headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" },
+          ok: true,
+          service: "guias-downloader-worker-vault-v2",
+          kvBound: Boolean(kv),
+          secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
+          usage: "?url=https://... | ?ping=1 | ?vault=1",
         },
+        200,
+        corsHeaders,
       );
     }
 
@@ -86,8 +310,9 @@ const WORKER_SNIPPET = `export default {
       });
 
       const headers = new Headers(upstream.headers);
-      headers.set("Access-Control-Allow-Origin", "*");
-      headers.set("Access-Control-Allow-Headers", reqHeadersList);
+      for (const [k, v] of Object.entries(corsHeaders)) {
+        headers.set(k, v);
+      }
       headers.set("Access-Control-Expose-Headers", "*");
       headers.delete("Content-Security-Policy");
       headers.delete("Content-Security-Policy-Report-Only");
@@ -100,42 +325,163 @@ const WORKER_SNIPPET = `export default {
         headers,
       });
     } catch (err) {
-      return new Response(
-        JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) }),
-        {
-          status: 502,
-          headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" },
-        },
+      return jsonResponse(
+        { ok: false, error: String(err && err.message ? err.message : err) },
+        502,
+        corsHeaders,
       );
     }
   },
 };`;
 
-export default function StorageModal({ open, onClose, onMemoryChanged }) {
+export default function StorageModal({
+  open,
+  onClose,
+  onMemoryChanged,
+  focusSyncSection = false,
+  onSyncMessage,
+}) {
   const [stats, setStats] = useState(null);
   const [proxyUrl, setProxyUrl] = useState("");
   const [sgdbKey, setSgdbKey] = useState("");
   const [showSgdbKey, setShowSgdbKey] = useState(false);
+
+  // Estado de Bloque 3: Sincronización Cifrada PC <-> Móvil (Zero-Knowledge AES-256)
+  const [syncToken, setSyncToken] = useState("");
+  const [masterPass, setMasterPass] = useState("");
+  const [rememberMaster, setRememberMaster] = useState(true);
+  const [includeApis, setIncludeApis] = useState(true);
+  const [showCloudSecrets, setShowCloudSecrets] = useState(false);
+  const [syncStatus, setSyncStatus] = useState(() => getCloudSyncStatus());
+  const [syncFeedback, setSyncFeedback] = useState(null);
+
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [msg, setMsg] = useState(null);
 
-  const load = async () => {
+  const syncSectionRef = useRef(null);
+  const tokenInputRef = useRef(null);
+
+  const loadAll = async () => {
     const s = await getStorageStats();
     setStats(s);
     setProxyUrl(getCustomProxy());
     setSgdbKey(getSteamGridDbApiKey());
+
+    const creds = loadCloudCredentials();
+    setSyncToken(creds.syncToken || "");
+    setMasterPass(creds.masterPass || "");
+    setRememberMaster(creds.rememberMaster);
+    setIncludeApis(creds.includeApis);
+    setSyncStatus(getCloudSyncStatus());
   };
+
+  useEffect(() => {
+    return onCloudSyncStateChange((st) => {
+      setSyncStatus(st);
+    });
+  }, []);
 
   useEffect(() => {
     if (open) {
       setMsg(null);
+      setSyncFeedback(null);
       setCopied(false);
       setConfirmResetAll(false);
-      load();
+      setShowCloudSecrets(false);
+      loadAll().then(() => {
+        if (focusSyncSection) {
+          setTimeout(() => {
+            syncSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+            tokenInputRef.current?.focus();
+          }, 120);
+        }
+      });
     }
-  }, [open]);
+  }, [open, focusSyncSection]);
+
+  const persistWorkerAndCloudInputs = () => {
+    const normalizedWorker = normalizeWorkerProxyUrl(proxyUrl);
+    setProxyUrl(normalizedWorker);
+    setCustomProxy(normalizedWorker);
+
+    saveCloudCredentials({
+      syncToken,
+      masterPass,
+      rememberMaster,
+      includeApis,
+    });
+
+    setSyncStatus(getCloudSyncStatus());
+    return {
+      workerBaseUrl: normalizedWorker,
+      syncToken: syncToken.trim(),
+      masterPass: masterPass.trim(),
+      rememberMaster,
+      includeApis,
+    };
+  };
+
+  const handleSaveCloudCredentials = () => {
+    const saved = persistWorkerAndCloudInputs();
+    if (!saved.workerBaseUrl) {
+      setSyncFeedback({ tone: "warn", text: "Pega también arriba la URL de tu Cloudflare Worker (https://...workers.dev)." });
+      return;
+    }
+    if (!saved.syncToken) {
+      setSyncFeedback({ tone: "warn", text: "Introduce el Token del Worker (SYNC_SECRET) en Cerradura 1." });
+      return;
+    }
+    if (!saved.masterPass || saved.masterPass.length < 8) {
+      setSyncFeedback({ tone: "warn", text: "La Contraseña Maestra (Cerradura 2) debe tener al menos 8 caracteres." });
+      return;
+    }
+    setSyncFeedback({
+      tone: "ok",
+      text: "🔒 Credenciales guardadas localmente. Ya puedes pulsar «Sincronizar Ahora» o usar el botón de la cabecera.",
+    });
+  };
+
+  const handleDiagnoseVault = async () => {
+    const creds = persistWorkerAndCloudInputs();
+    setBusy(true);
+    setSyncFeedback({ tone: "info", text: "Diagnosticando conexión con tu Worker y Bóveda KV en Cloudflare…" });
+    try {
+      const report = await diagnoseCloudVault(creds);
+      setSyncFeedback({ tone: "ok", text: report });
+    } catch (err) {
+      setSyncFeedback({ tone: "err", text: err?.message || "Error al diagnosticar la bóveda KV." });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunSyncMode = async (mode) => {
+    const creds = persistWorkerAndCloudInputs();
+    setBusy(true);
+    const loadingText =
+      mode === "push"
+        ? "🔒 Cifrando con AES-256-GCM y subiendo copia a Cloudflare KV…"
+        : mode === "pull"
+          ? "☁️ Descargando y descifrando bóveda desde Cloudflare KV…"
+          : mode === "restore-prev"
+            ? "⏪ Recuperando copia previa de respaldo desde Cloudflare KV…"
+            : "☁️ Sincronizando y fusionando datos cifrados PC ↔ Móvil…";
+    setSyncFeedback({ tone: "info", text: loadingText });
+
+    try {
+      const resultMsg = await runEncryptedCloudSync(mode, creds);
+      await loadAll();
+      onMemoryChanged?.();
+      onSyncMessage?.(resultMsg);
+      setSyncFeedback({ tone: "ok", text: resultMsg });
+    } catch (err) {
+      setSyncFeedback({ tone: "err", text: err?.message || "Error en la sincronización cifrada." });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSaveSgdbKey = async () => {
     const clean = (sgdbKey || "").trim();
@@ -149,10 +495,10 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
     try {
       const test = await searchSteamGridDbGames("Elden Ring", clean);
       setMsg(
-        `API Key de SteamGridDB guardada solo en este navegador y verificada (${test.length} coincidencias de prueba).`,
+        `API Key de SteamGridDB guardada solo en local y verificada (${test.length} resultados de prueba).`,
       );
     } catch (err) {
-      setMsg(`Clave guardada en local, pero la prueba devolvió aviso: ${err?.message || "error"}`);
+      setMsg(`Clave guardada en local (aviso en prueba: ${err?.message || "red"})`);
     } finally {
       setBusy(false);
     }
@@ -168,13 +514,14 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
     const clean = normalizeWorkerProxyUrl(proxyUrl);
     setProxyUrl(clean);
     setCustomProxy(clean);
+    setSyncStatus(getCloudSyncStatus());
     setBusy(true);
-    setMsg(clean ? "Probando tu proxy personalizado…" : "Probando pasarelas automáticas…");
+    setMsg(clean ? "Probando tu Cloudflare Worker…" : "Probando pasarelas automáticas…");
     try {
       const t0 = performance.now();
       await fetchText("https://www.eliteguias.com/guias/guias.php", { timeoutMs: 10000 });
       const ms = Math.round(performance.now() - t0);
-      setMsg(`Conexión verificada con éxito en ${ms} ms.`);
+      setMsg(`✅ Worker conectado y verificado en ${ms} ms.`);
     } catch (err) {
       setMsg(`Aviso en prueba: ${err?.message || "No se pudo conectar"}`);
     } finally {
@@ -199,7 +546,7 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
       const list = await buildLiveGuidesIndex((done, total) => {
         setMsg(`Descargando índice alfabético (${done}/${total})…`);
       });
-      await load();
+      await loadAll();
       onMemoryChanged?.();
       setMsg(`Índice actualizado: ${list.length} guías guardadas en local.`);
     } catch (err) {
@@ -215,7 +562,7 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
     try {
       const freedMb = stats?.nonFavPdfMb || 0;
       await cleanNonFavoriteCache();
-      await load();
+      await loadAll();
       onMemoryChanged?.();
       setMsg(
         `Memoria temporal liberada (${freedMb} MB liberados). Tus Favoritos y sus PDFs siguen disponibles sin regenerar.`,
@@ -228,16 +575,16 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
   const handleClearEverything = async () => {
     if (!confirmResetAll) {
       setConfirmResetAll(true);
-      setMsg("Pulsa de nuevo 'Confirmar borrado total' si también quieres eliminar tus Favoritos guardados.");
+      setMsg("Pulsa de nuevo 'Confirmar borrado total' si también quieres eliminar tus Favoritos locales.");
       return;
     }
     setBusy(true);
     try {
       await clearCacheStores({ includeFavorites: true, clearIndex: false });
       setConfirmResetAll(false);
-      await load();
+      await loadAll();
       onMemoryChanged?.();
-      setMsg("Toda la memoria caché y los Favoritos se han vaciado por completo.");
+      setMsg("Toda la memoria caché y los Favoritos locales se han vaciado.");
     } finally {
       setBusy(false);
     }
@@ -245,191 +592,381 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-lg p-6 max-h-[92vh] overflow-y-auto">
+      <DialogContent className="max-w-2xl p-6 max-h-[92vh] overflow-y-auto" data-testid="storage-settings-modal">
         <div className="flex items-center gap-2.5 text-cyan-400">
           <Database className="h-5 w-5" />
           <DialogTitle className="font-heading text-xl font-black uppercase tracking-tight text-white">
-            Memoria Local y Claves API
+            Configuración, Memoria y Sincronización
           </DialogTitle>
         </div>
         <DialogDescription className="mt-1 text-xs text-slate-400">
-          Gestiona el espacio de IndexedDB y tus claves locales. Ninguna clave se guarda en el código del repositorio.
+          Gestiona IndexedDB, tus claves locales y la sincronización cifrada entre tu PC y tu móvil.
         </DialogDescription>
 
-        <div className="mt-4 grid grid-cols-4 gap-2.5 text-center">
-          <div className="rounded-xl border border-cyan-500/20 bg-[#070a10]/70 p-2.5">
-            <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Índice</p>
-            <p className="mt-1 font-heading text-xl font-black text-cyan-400">{stats?.guidesCount ?? "—"}</p>
-          </div>
-          <div className="rounded-xl border border-pink-500/25 bg-pink-500/5 p-2.5">
-            <p className="text-[10px] font-mono2 uppercase tracking-wider text-pink-300">Favoritos</p>
-            <p className="mt-1 font-heading text-xl font-black text-pink-400">{stats?.favoritesCount ?? 0}</p>
-          </div>
-          <div className="rounded-xl border border-cyan-500/20 bg-[#070a10]/70 p-2.5">
-            <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Fichas</p>
-            <p className="mt-1 font-heading text-xl font-black text-fuchsia-400">{stats?.gamesCount ?? "—"}</p>
-          </div>
-          <div className="rounded-xl border border-cyan-500/20 bg-[#070a10]/70 p-2.5">
-            <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">PDFs</p>
-            <p className="mt-1 font-heading text-xl font-black text-emerald-400">{stats?.pdfsCount ?? "—"}</p>
-          </div>
-        </div>
+        {/* BLOQUE 1: MEMORIA LOCAL INDEXEDDB */}
+        <div className="mt-4 rounded-2xl border border-cyan-500/20 bg-[#070a10]/75 p-4 space-y-3">
+          <h3 className="flex items-center gap-2 text-xs font-mono2 font-bold uppercase tracking-wider text-cyan-400">
+            <HardDrive className="h-3.5 w-3.5" /> 1. Memoria Local (IndexedDB)
+          </h3>
 
-        <div className="mt-3 rounded-xl border border-cyan-500/20 bg-[#070a10]/85 p-3.5 text-xs space-y-1.5">
-          <div className="flex items-center justify-between text-slate-300">
-            <span className="flex items-center gap-1.5">
-              <Heart className="h-3.5 w-3.5 text-pink-400" /> Protegido en Favoritos ({stats?.favPdfsCount ?? 0} PDF):
-            </span>
-            <span className="font-mono2 font-bold text-pink-300">{stats?.favPdfMb ?? 0} MB</span>
+          <div className="grid grid-cols-4 gap-2.5 text-center">
+            <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c] p-2.5">
+              <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Índice</p>
+              <p className="mt-1 font-heading text-xl font-black text-cyan-400">{stats?.guidesCount ?? "—"}</p>
+            </div>
+            <div className="rounded-xl border border-pink-500/25 bg-pink-500/5 p-2.5">
+              <p className="text-[10px] font-mono2 uppercase tracking-wider text-pink-300">Favoritos</p>
+              <p className="mt-1 font-heading text-xl font-black text-pink-400">{stats?.favoritesCount ?? 0}</p>
+            </div>
+            <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c] p-2.5">
+              <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Fichas</p>
+              <p className="mt-1 font-heading text-xl font-black text-fuchsia-400">{stats?.gamesCount ?? "—"}</p>
+            </div>
+            <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c] p-2.5">
+              <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">PDFs</p>
+              <p className="mt-1 font-heading text-xl font-black text-emerald-400">{stats?.pdfsCount ?? "—"}</p>
+            </div>
           </div>
-          <div className="flex items-center justify-between text-slate-300">
-            <span className="flex items-center gap-1.5">
-              <HardDrive className="h-3.5 w-3.5 text-amber-400" /> Caché temporal ({stats?.nonFavGamesCount ?? 0} fichas · {stats?.nonFavPdfsCount ?? 0} PDF):
-            </span>
-            <span className="font-mono2 font-bold text-amber-300">{stats?.nonFavPdfMb ?? 0} MB</span>
-          </div>
-          {stats?.quotaUsageMb != null && (
-            <div className="flex items-center justify-between border-t border-cyan-500/10 pt-1.5 text-[11px] text-slate-400">
-              <span>Uso total en navegador:</span>
-              <span className="font-mono2">
-                {stats.quotaUsageMb} MB{stats.quotaTotalMb ? ` / ${stats.quotaTotalMb} MB` : ""}
+
+          <div className="rounded-xl border border-cyan-500/15 bg-[#0b111c]/80 p-3 text-xs space-y-1.5">
+            <div className="flex items-center justify-between text-slate-300">
+              <span className="flex items-center gap-1.5">
+                <Heart className="h-3.5 w-3.5 text-pink-400" /> Protegido en Favoritos ({stats?.favPdfsCount ?? 0} PDF):
               </span>
+              <span className="font-mono2 font-bold text-pink-300">{stats?.favPdfMb ?? 0} MB</span>
             </div>
-          )}
-        </div>
-
-        <div className="mt-4 space-y-2">
-          <button
-            type="button"
-            data-testid="smart-clean-memory-button"
-            disabled={busy}
-            onClick={handleSmartCleanMemory}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-50"
-          >
-            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            Limpiar memoria temporal (Conserva Favoritos)
-          </button>
-
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleRebuildIndex}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15 disabled:opacity-50"
-            >
-              <RefreshCw className="h-3.5 w-3.5" /> Actualizar índice
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleClearEverything}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/15 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {confirmResetAll ? "Confirmar borrado total" : "Borrar todo (incl. Favoritos)"}
-            </button>
-          </div>
-        </div>
-
-        {/* SteamGridDB API Key — 100% en localStorage del navegador, nunca en el código */}
-        <div className="mt-5 border-t border-cyan-500/15 pt-4">
-          <div className="flex items-center justify-between gap-2">
-            <label className="flex items-center gap-1.5 text-[10px] font-mono2 uppercase tracking-widest text-cyan-400">
-              <KeyRound className="h-3.5 w-3.5" /> API Key de SteamGridDB (Solo en local)
-            </label>
-            <a
-              href="https://www.steamgriddb.com/profile/preferences/api"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
-            >
-              Mi clave en SteamGridDB <ExternalLink className="h-3 w-3" />
-            </a>
-          </div>
-          <p className="mt-1 text-[11px] text-slate-400">
-            Se usa para cargar y elegir portadas al pulsar sobre la carátula de cualquier juego. Se guarda únicamente en
-            tu navegador (<code className="text-cyan-300">localStorage</code>).
-          </p>
-          <div className="mt-2 flex gap-2">
-            <div className="relative min-w-0 flex-1">
-              <input
-                type={showSgdbKey ? "text" : "password"}
-                data-testid="storage-sgdb-key-input"
-                value={sgdbKey}
-                onChange={(e) => setSgdbKey(e.target.value)}
-                placeholder="Pega tu API Key de SteamGridDB…"
-                autoComplete="off"
-                className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] pl-3 pr-9 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
-              />
-              <button
-                type="button"
-                onClick={() => setShowSgdbKey((s) => !s)}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                aria-label={showSgdbKey ? "Ocultar clave" : "Mostrar clave"}
-              >
-                {showSgdbKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              </button>
+            <div className="flex items-center justify-between text-slate-300">
+              <span className="flex items-center gap-1.5">
+                <HardDrive className="h-3.5 w-3.5 text-amber-400" /> Caché temporal ({stats?.nonFavGamesCount ?? 0} fichas · {stats?.nonFavPdfsCount ?? 0} PDF):
+              </span>
+              <span className="font-mono2 font-bold text-amber-300">{stats?.nonFavPdfMb ?? 0} MB</span>
             </div>
+            {stats?.quotaUsageMb != null && (
+              <div className="flex items-center justify-between border-t border-cyan-500/10 pt-1.5 text-[11px] text-slate-400">
+                <span>Uso total en navegador:</span>
+                <span className="font-mono2">
+                  {stats.quotaUsageMb} MB{stats.quotaTotalMb ? ` / ${stats.quotaTotalMb} MB` : ""}
+                </span>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
             <button
               type="button"
+              data-testid="smart-clean-memory-button"
               disabled={busy}
-              onClick={handleSaveSgdbKey}
-              className="flex items-center gap-1.5 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+              onClick={handleSmartCleanMemory}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-50"
             >
-              <Save className="h-3.5 w-3.5" /> Guardar
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+              Limpiar memoria temporal (Conserva Favoritos)
             </button>
-            {sgdbKey && (
+
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleClearSgdbKey}
-                title="Borrar API Key local"
-                className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
+                onClick={handleRebuildIndex}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15 disabled:opacity-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Actualizar índice
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleClearEverything}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/15 disabled:opacity-50"
               >
                 <Trash2 className="h-3.5 w-3.5" />
+                {confirmResetAll ? "Confirmar borrado total" : "Borrar todo (incl. Favoritos)"}
               </button>
-            )}
+            </div>
           </div>
         </div>
 
-        {/* Proxy CORS opcional */}
-        <div className="mt-4 border-t border-cyan-500/15 pt-4">
-          <div className="flex items-center justify-between gap-2">
-            <label className="flex items-center gap-1.5 text-[10px] font-mono2 uppercase tracking-widest text-cyan-400">
-              <Zap className="h-3.5 w-3.5" /> Modo Turbo opcional (Cloudflare Worker gratis)
+        {/* BLOQUE 2: CLOUDFLARE WORKER Y STEAMGRIDDB */}
+        <div className="mt-4 rounded-2xl border border-cyan-500/20 bg-[#070a10]/75 p-4 space-y-4">
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="flex items-center gap-2 text-xs font-mono2 font-bold uppercase tracking-wider text-cyan-400">
+                <Zap className="h-3.5 w-3.5" /> 2. Cloudflare Worker y Claves API (Solo en local)
+              </h3>
+              <button
+                type="button"
+                onClick={handleCopyWorker}
+                className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/20"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? "¡Código Worker copiado!" : "Copiar código Worker (Proxy + KV)"}
+              </button>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              URL de tu Worker en Cloudflare (acelera las descargas, desbloquea SteamGridDB y aloja tu Bóveda Cifrada KV):
+            </p>
+            <div className="mt-2 flex gap-2">
+              <input
+                type="url"
+                data-testid="worker-url-input"
+                value={proxyUrl}
+                onChange={(e) => setProxyUrl(e.target.value)}
+                placeholder="https://guias-proxy.tu-usuario.workers.dev"
+                className="min-w-0 flex-1 rounded-xl border border-cyan-500/25 bg-[#0b111c] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleSaveAndTestProxy}
+                className="flex items-center gap-1.5 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> Guardar
+              </button>
+            </div>
+          </div>
+
+          <div className="border-t border-cyan-500/15 pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                <KeyRound className="h-3.5 w-3.5 text-cyan-400" /> API Key de SteamGridDB
+              </label>
+              <a
+                href="https://www.steamgriddb.com/profile/preferences/api"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+              >
+                Obtener clave en SteamGridDB <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="mt-1.5 flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <input
+                  type={showSgdbKey ? "text" : "password"}
+                  data-testid="storage-sgdb-key-input"
+                  value={sgdbKey}
+                  onChange={(e) => setSgdbKey(e.target.value)}
+                  placeholder="Pega tu API Key de SteamGridDB…"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-cyan-500/25 bg-[#0b111c] pl-3 pr-9 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSgdbKey((s) => !s)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  aria-label={showSgdbKey ? "Ocultar clave" : "Mostrar clave"}
+                >
+                  {showSgdbKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleSaveSgdbKey}
+                className="flex items-center gap-1.5 rounded-xl border border-cyan-400/50 bg-cyan-500/15 px-3.5 py-2 text-xs font-bold text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> Guardar
+              </button>
+              {sgdbKey && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleClearSgdbKey}
+                  title="Borrar API Key local"
+                  className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {msg && <p className="text-xs text-cyan-300">{msg}</p>}
+        </div>
+
+        {/* BLOQUE 3: SINCRONIZACIÓN CIFRADA PC <-> MÓVIL (ZERO-KNOWLEDGE AES-256) */}
+        <div
+          ref={syncSectionRef}
+          data-testid="cloud-sync-panel"
+          className="mt-4 rounded-2xl border border-indigo-400/35 bg-gradient-to-br from-cyan-500/[0.08] via-indigo-500/[0.08] to-slate-900/90 p-5 space-y-4"
+        >
+          <div className="space-y-2">
+            <h3 className="flex items-center gap-2 font-heading text-base font-black tracking-tight text-white">
+              <Cloud className="h-4 w-4 text-sky-300" />
+              <span>3. Sincronización Cifrada PC ↔ Móvil (Zero-Knowledge AES-256)</span>
+            </h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Tus favoritos, progreso de capítulos, trofeos y portadas se cifran en tu dispositivo antes de enviarse a
+              Cloudflare KV. Ni Cloudflare ni terceros pueden leerlos.
+            </p>
+            <div>
+              <span
+                data-testid="cloud-sync-status-badge"
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold",
+                  syncStatus.configured
+                    ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-300"
+                    : "border-slate-600 bg-slate-800/80 text-slate-400",
+                )}
+              >
+                <Lock className="h-3 w-3 text-amber-400" />
+                {syncStatus.badgeText}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label htmlFor="input-sync-token" className="block text-xs font-semibold text-slate-300">
+                Cerradura 1: Token del Worker (<code className="text-cyan-300">SYNC_SECRET</code>)
+              </label>
+              <input
+                ref={tokenInputRef}
+                id="input-sync-token"
+                data-testid="sync-token-input"
+                type={showCloudSecrets ? "text" : "password"}
+                value={syncToken}
+                onChange={(e) => setSyncToken(e.target.value)}
+                placeholder="El secreto configurado en tu Cloudflare Worker…"
+                autoComplete="off"
+                className="w-full rounded-xl border border-slate-700/80 bg-[#05080f] px-3.5 py-2.5 text-xs text-slate-100 outline-none focus:border-indigo-400"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="input-master-pass" className="block text-xs font-semibold text-slate-300">
+                Cerradura 2: Contraseña Maestra (Cifrado AES-256)
+              </label>
+              <input
+                id="input-master-pass"
+                data-testid="master-password-input"
+                type={showCloudSecrets ? "text" : "password"}
+                value={masterPass}
+                onChange={(e) => setMasterPass(e.target.value)}
+                placeholder="Mínimo 8 caracteres (jamás sale de tu navegador)…"
+                autoComplete="off"
+                className="w-full rounded-xl border border-slate-700/80 bg-[#05080f] px-3.5 py-2.5 text-xs text-slate-100 outline-none focus:border-indigo-400"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2 pt-0.5">
+            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={rememberMaster}
+                onChange={(e) => setRememberMaster(e.target.checked)}
+                className="h-4 w-4 rounded accent-sky-400"
+              />
+              <span>Recordar Contraseña Maestra en este dispositivo</span>
             </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeApis}
+                  onChange={(e) => setIncludeApis(e.target.checked)}
+                  className="h-4 w-4 rounded accent-sky-400"
+                />
+                <span>Incluir también mis claves API (SteamGridDB) en el paquete cifrado</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => setShowCloudSecrets((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-600/80 bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700/80 transition-colors"
+              >
+                {showCloudSecrets ? <EyeOff className="h-3.5 w-3.5 text-amber-400" /> : <Eye className="h-3.5 w-3.5 text-amber-400" />}
+                {showCloudSecrets ? "Ocultar claves" : "Ver claves"}
+              </button>
+            </div>
+          </div>
+
+          {/* Fila principal de acciones de sincronización */}
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <button
               type="button"
-              onClick={handleCopyWorker}
-              className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 px-2 py-1 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/15"
+              data-testid="save-cloud-credentials-button"
+              disabled={busy}
+              onClick={handleSaveCloudCredentials}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-600/80 bg-slate-800/80 px-3.5 py-2.5 text-xs font-bold text-slate-100 hover:bg-slate-700/90 transition-colors disabled:opacity-50"
             >
-              {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-              {copied ? "¡Código copiado!" : "Copiar código Worker"}
+              <Save className="h-3.5 w-3.5 text-pink-300" /> Guardar Credenciales
+            </button>
+
+            <button
+              type="button"
+              data-testid="diagnose-vault-button"
+              disabled={busy}
+              onClick={handleDiagnoseVault}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-600/80 bg-slate-800/80 px-3.5 py-2.5 text-xs font-bold text-slate-100 hover:bg-slate-700/90 transition-colors disabled:opacity-50"
+            >
+              <Stethoscope className="h-3.5 w-3.5 text-cyan-300" /> Diagnosticar Bóveda KV
+            </button>
+
+            <button
+              type="button"
+              data-testid="cloud-smart-sync-button"
+              disabled={busy}
+              onClick={() => handleRunSyncMode("merge")}
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-black text-white shadow-[0_0_20px_rgba(99,102,241,0.45)] hover:bg-indigo-500 transition-colors disabled:opacity-50"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Cloud className="h-4 w-4" />}
+              Sincronizar Ahora (Fusión PC ↔ Móvil)
             </button>
           </div>
-          <div className="mt-2 flex gap-2">
-            <input
-              type="url"
-              value={proxyUrl}
-              onChange={(e) => setProxyUrl(e.target.value)}
-              placeholder="https://mi-worker.tu-usuario.workers.dev/?url="
-              className="min-w-0 flex-1 rounded-xl border border-cyan-500/25 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
-            />
+
+          {/* Fila secundaria: Forzar Subida, Forzar Descarga, Copia Previa KV */}
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={busy}
-              onClick={handleSaveAndTestProxy}
-              className="flex items-center gap-1.5 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+              onClick={() => handleRunSyncMode("push")}
+              title="Sobrescribe la nube con los datos actuales de este dispositivo"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-[11px] font-bold text-slate-200 hover:border-sky-400/50 hover:text-sky-300 transition-colors disabled:opacity-50"
             >
-              <Save className="h-3.5 w-3.5" /> Guardar
+              <ArrowUpFromLine className="h-3.5 w-3.5 text-sky-400" /> Forzar Subida
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => handleRunSyncMode("pull")}
+              title="Reemplaza los datos de este dispositivo con la copia guardada en la nube"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-[11px] font-bold text-slate-200 hover:border-sky-400/50 hover:text-sky-300 transition-colors disabled:opacity-50"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5 text-sky-400" /> Forzar Descarga
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => handleRunSyncMode("restore-prev")}
+              title="Recupera la versión anterior guardada automáticamente en Cloudflare KV"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-[11px] font-bold text-slate-200 hover:border-amber-400/50 hover:text-amber-300 transition-colors disabled:opacity-50"
+            >
+              <History className="h-3.5 w-3.5 text-sky-400" /> Copia Previa KV
             </button>
           </div>
-        </div>
 
-        {msg && <p className="mt-3 text-xs text-cyan-300">{msg}</p>}
+          {syncFeedback && (
+            <p
+              className={cn(
+                "rounded-xl border px-3.5 py-2.5 text-xs",
+                syncFeedback.tone === "ok"
+                  ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                  : syncFeedback.tone === "err"
+                    ? "border-rose-500/35 bg-rose-500/10 text-rose-300"
+                    : syncFeedback.tone === "warn"
+                      ? "border-amber-500/35 bg-amber-500/10 text-amber-300"
+                      : "border-cyan-500/30 bg-cyan-500/10 text-cyan-300",
+              )}
+            >
+              {syncFeedback.text}
+            </p>
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   );
 }
-
-export { WORKER_SNIPPET };

@@ -40,7 +40,7 @@ import { cn } from "../lib/utils";
 const PdfViewer = lazy(() => import("./PdfViewer"));
 const sessionEnrichedUrls = new Set();
 
-export default function GameDetail({ game: picked, onBack }) {
+export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
   const qc = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
   const [loadingExtras, setLoadingExtras] = useState(false);
@@ -78,7 +78,7 @@ export default function GameDetail({ game: picked, onBack }) {
         setCompletedSections([]);
         setCompletedTrophies([]);
       });
-  }, [picked.url]);
+  }, [picked.url, syncRev]);
 
   const { data: game, isLoading, error } = useQuery({
     queryKey: ["game", picked.url],

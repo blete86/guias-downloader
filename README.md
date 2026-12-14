@@ -26,3 +26,10 @@ npm run dev        # http://localhost:3000
 1. Sube el contenido de esta carpeta al repositorio **`guias-downloader`** en GitHub.
 2. En **Settings → Pages → Build and deployment**, selecciona **Source: GitHub Actions**.
 3. Cada `push` a `main` ejecutará `.github/workflows/deploy.yml`, pregenerará el índice de guías y publicará la app en `https://<tu-usuario>.github.io/guias-downloader/`.
+
+## Sincronización Cifrada PC ↔ Móvil (Cloudflare Worker + KV + AES-256-GCM)
+
+- **Doble Cerradura Zero-Knowledge:**
+  1. **Cerradura 1 (Cloudflare Edge):** Cabecera `X-Sync-Token` validada en tiempo constante contra tu secreto `SYNC_SECRET`.
+  2. **Cerradura 2 (Dispositivo Local):** Derivación `PBKDF2-SHA256` (250.000 iteraciones) + cifrado autenticado `AES-256-GCM` con `salt` e `IV` aleatorios en cada subida. Tu Contraseña Maestra jamás sale de tu navegador y Cloudflare KV (`GUIAS_KV`) solo almacena texto cifrado indescifrable.
+- **Fusión Inteligente Bidireccional (*Smart Merge*) + Copia Previa KV:** Sincroniza tus favoritos, progreso de lectura por capítulos, trofeos completados, portadas personalizadas, ajustes manuales de Metacritic/HLTB y opcionalmente tu clave de SteamGridDB.

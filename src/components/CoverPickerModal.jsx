@@ -12,10 +12,12 @@ import {
   RotateCcw,
   Search,
   Trash2,
+  Zap,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import SafeCoverImage from "./SafeCoverImage";
 import { WORKER_SNIPPET } from "./StorageModal";
+import { getCustomProxy, normalizeWorkerProxyUrl, setCustomProxy } from "../lib/http";
 import {
   getSteamGridDbApiKey,
   getSteamGridDbCoversForGame,
@@ -73,6 +75,10 @@ export default function CoverPickerModal({ open, onClose, game, onSelectCover })
   const [keyInput, setKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [editingKey, setEditingKey] = useState(false);
+
+  const [workerUrlInput, setWorkerUrlInput] = useState("");
+  const [activeWorkerUrl, setActiveWorkerUrl] = useState("");
+  const [editingWorker, setEditingWorker] = useState(false);
   const [copiedWorker, setCopiedWorker] = useState(false);
 
   const [searchTerm, setSearchTerm] = useState("");
@@ -90,9 +96,13 @@ export default function CoverPickerModal({ open, onClose, game, onSelectCover })
   useEffect(() => {
     if (!open) return;
     const currentKey = getSteamGridDbApiKey();
+    const currentWorker = getCustomProxy();
     setSavedKey(currentKey);
     setKeyInput(currentKey);
     setEditingKey(!currentKey);
+    setActiveWorkerUrl(currentWorker);
+    setWorkerUrlInput(currentWorker);
+    setEditingWorker(false);
     setCopiedWorker(false);
 
     const defaultTitle = game?.title || "";
@@ -201,6 +211,19 @@ export default function CoverPickerModal({ open, onClose, game, onSelectCover })
     if (searchTerm.trim()) loadOfficialFallback(searchTerm);
   };
 
+  const handleSaveWorkerInline = async (e) => {
+    e?.preventDefault();
+    const normalized = normalizeWorkerProxyUrl(workerUrlInput);
+    setCustomProxy(normalized);
+    setActiveWorkerUrl(normalized);
+    setWorkerUrlInput(normalized);
+    setEditingWorker(false);
+    setErrorMsg(null);
+    if (savedKey && searchTerm.trim()) {
+      await runGameSearch(searchTerm, savedKey);
+    }
+  };
+
   const handleCopyUpdatedWorker = async () => {
     try {
       await navigator.clipboard.writeText(WORKER_SNIPPET);
@@ -235,7 +258,7 @@ export default function CoverPickerModal({ open, onClose, game, onSelectCover })
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-4xl p-6 max-h-[92vh] overflow-y-auto" data-testid="cover-picker-modal">
-        <div className="flex flex-wrap items-center justify-between gap-3 pr-8">
+        <div className="flex flex-wrap items-center justify-between gap-2 pr-8">
           <div className="flex items-center gap-2.5 text-cyan-400">
             <ImagePlus className="h-5 w-5" />
             <DialogTitle className="font-heading text-xl font-black uppercase tracking-tight text-white">
@@ -243,21 +266,87 @@ export default function CoverPickerModal({ open, onClose, game, onSelectCover })
             </DialogTitle>
           </div>
 
-          {savedKey && !editingKey && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setEditingKey(true)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/35 px-3 py-1 text-xs text-cyan-300 hover:bg-cyan-500/15"
+              onClick={() => setEditingWorker((w) => !w)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs transition-colors",
+                activeWorkerUrl
+                  ? "border-emerald-400/50 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
+                  : "border-amber-400/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20",
+              )}
             >
-              <KeyRound className="h-3.5 w-3.5" /> API Key SteamGridDB activa (local)
+              <Zap className="h-3.5 w-3.5" />
+              {activeWorkerUrl ? "Worker propio activo" : "Conectar Worker propio"}
             </button>
-          )}
+
+            {savedKey && !editingKey && (
+              <button
+                type="button"
+                onClick={() => setEditingKey(true)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/35 px-3 py-1 text-xs text-cyan-300 hover:bg-cyan-500/15"
+              >
+                <KeyRound className="h-3.5 w-3.5" /> API Key activa
+              </button>
+            )}
+          </div>
         </div>
 
         <DialogDescription className="mt-1 text-xs text-slate-400">
           Selecciona cualquier carátula de <strong>SteamGridDB</strong> (o de las portadas oficiales) con un clic. Tu
-          API Key vive exclusivamente en <code className="text-cyan-300">localStorage</code> de tu navegador.
+          API Key y tu Worker viven exclusivamente en tu navegador local.
         </DialogDescription>
+
+        {/* Configuración rápida de Cloudflare Worker directo dentro del selector */}
+        {(editingWorker || (errorMsg && !activeWorkerUrl)) && (
+          <form
+            onSubmit={handleSaveWorkerInline}
+            className="mt-4 rounded-2xl border border-cyan-400/35 bg-[#070a10]/95 p-4 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-mono2 uppercase tracking-wider text-cyan-400">
+                <Zap className="h-3.5 w-3.5" /> Cloudflare Worker propio (habilita SteamGridDB y acelera toda la app)
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyUpdatedWorker}
+                className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/20"
+              >
+                {copiedWorker ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedWorker ? "¡Código Worker copiado!" : "1. Copiar código del Worker"}
+              </button>
+            </div>
+            <p className="text-xs text-slate-400">
+              Los proxies públicos gratuitos bloquean por seguridad las cabeceras de clave API (<code className="text-cyan-300">Authorization</code>). Pega aquí la URL de tu Worker gratuito (<code className="text-cyan-300">https://...workers.dev</code>) y pulsa <strong>Conectar Worker</strong>:
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                data-testid="inline-worker-url-input"
+                value={workerUrlInput}
+                onChange={(e) => setWorkerUrlInput(e.target.value)}
+                placeholder="https://guias-proxy.tu-usuario.workers.dev"
+                className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#0b111c] px-3.5 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+              />
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400"
+              >
+                <Check className="h-3.5 w-3.5" /> Conectar Worker
+              </button>
+              {editingWorker && (
+                <button
+                  type="button"
+                  onClick={() => setEditingWorker(false)}
+                  className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                >
+                  Ocultar
+                </button>
+              )}
+            </div>
+          </form>
+        )}
 
         {/* Configuración local de la API Key de SteamGridDB */}
         {(!savedKey || editingKey) && (
@@ -384,7 +473,7 @@ export default function CoverPickerModal({ open, onClose, game, onSelectCover })
             </div>
           )}
 
-          {errorMsg && (
+          {errorMsg && activeWorkerUrl && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-300">
               <span className="flex-1">{errorMsg}</span>
               <button
@@ -420,11 +509,11 @@ export default function CoverPickerModal({ open, onClose, game, onSelectCover })
             </div>
           )}
 
-          {/* Portadas oficiales 600×900 de respaldo cuando no hay clave o como alternativa rápida */}
+          {/* Portadas oficiales 600×900 de respaldo mientras aún no se haya conectado el Worker */}
           {!searchingGames && !loadingCovers && covers.length === 0 && officialBackupCovers.length > 0 && (
             <div className="space-y-2">
               <p className="text-[11px] font-mono2 uppercase tracking-wider text-cyan-400">
-                Portadas oficiales disponibles (600×900 HD):
+                Portadas oficiales disponibles (sin necesidad de Worker):
               </p>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 max-h-[380px] overflow-y-auto pr-1">
                 {officialBackupCovers.map((cov) => {

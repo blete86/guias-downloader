@@ -1,16 +1,31 @@
 const CUSTOM_PROXY_KEY = "guias_custom_cors_proxy";
 
+export function normalizeWorkerProxyUrl(rawUrl) {
+  let clean = (rawUrl || "").trim();
+  if (!clean) return "";
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = `https://${clean}`;
+  }
+  if (!clean.includes("{url}") && !clean.includes("?url=") && !clean.includes("&url=")) {
+    clean = clean.includes("?")
+      ? `${clean.replace(/[?&]+$/, "")}&url=`
+      : `${clean.replace(/\/+$/, "")}/?url=`;
+  }
+  return clean;
+}
+
 export function getCustomProxy() {
   try {
-    return localStorage.getItem(CUSTOM_PROXY_KEY) || import.meta.env.VITE_CORS_PROXY || "";
+    const raw = localStorage.getItem(CUSTOM_PROXY_KEY) || import.meta.env.VITE_CORS_PROXY || "";
+    return normalizeWorkerProxyUrl(raw);
   } catch {
-    return import.meta.env.VITE_CORS_PROXY || "";
+    return normalizeWorkerProxyUrl(import.meta.env.VITE_CORS_PROXY || "");
   }
 }
 
 export function setCustomProxy(url) {
   try {
-    const clean = (url || "").trim();
+    const clean = normalizeWorkerProxyUrl(url);
     if (clean) localStorage.setItem(CUSTOM_PROXY_KEY, clean);
     else localStorage.removeItem(CUSTOM_PROXY_KEY);
   } catch {

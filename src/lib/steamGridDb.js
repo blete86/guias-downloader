@@ -348,32 +348,78 @@ export async function searchOfficialStoreCovers(query) {
   if (!clean) return [];
 
   const results = [];
-  try {
-    const searchUrl = `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(
-      clean,
-    )}&l=spanish&cc=ES`;
-    const raw = await fetchExternalResource(searchUrl, { timeoutMs: 7000, allowShort: true });
-    const data = JSON.parse(raw);
-    for (const it of (data?.items || []).slice(0, 8)) {
-      if (!it?.id) continue;
-      const appId = String(it.id);
-      const full2x = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900_2x.jpg`;
-      const thumb1x = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900.jpg`;
-      results.push({
-        id: `steam-${appId}`,
-        url: full2x,
-        rawUrl: full2x,
-        thumb: thumb1x,
-        rawThumb: thumb1x,
-        width: 600,
-        height: 900,
-        style: "Steam Oficial",
-        author: it.name,
-      });
+  const seenUrls = new Set();
+
+  const steamTask = (async () => {
+    try {
+      const searchUrl = `https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(
+        clean,
+      )}&l=spanish&cc=ES`;
+      const raw = await fetchExternalResource(searchUrl, { timeoutMs: 7000, allowShort: true });
+      const data = JSON.parse(raw);
+      for (const it of (data?.items || []).slice(0, 8)) {
+        if (!it?.id) continue;
+        const appId = String(it.id);
+        const full2x = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900_2x.jpg`;
+        const thumb1x = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900.jpg`;
+        if (seenUrls.has(full2x)) continue;
+        seenUrls.add(full2x);
+        results.push({
+          id: `steam-${appId}`,
+          url: full2x,
+          rawUrl: full2x,
+          thumb: thumb1x,
+          rawThumb: thumb1x,
+          width: 600,
+          height: 900,
+          style: "Steam Oficial",
+          author: it.name,
+        });
+      }
+    } catch {
+      // opcional
     }
-  } catch {
-    // opcional
-  }
+  })();
+
+  const wikiTask = (async () => {
+    try {
+      const searchApi = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        `${clean} video game`,
+      )}&srlimit=3&format=json&origin=*`;
+      const res = await fetch(searchApi, { signal: AbortSignal.timeout(4500) });
+      if (!res.ok) return;
+      const data = await res.json();
+      for (const h of data?.query?.search || []) {
+        if (!h?.title) continue;
+        const sumRes = await fetch(
+          `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(h.title.replace(/ /g, "_"))}`,
+          { signal: AbortSignal.timeout(4500) },
+        );
+        if (!sumRes.ok) continue;
+        const sumData = await sumRes.json();
+        const orig = sumData?.originalimage?.source;
+        const thumb = sumData?.thumbnail?.source;
+        const best = thumb ? thumb.replace(/\/\d+px-/, "/600px-") : orig;
+        if (!best || /\.svg$/i.test(best) || seenUrls.has(best)) continue;
+        seenUrls.add(best);
+        results.push({
+          id: `wiki-${h.pageid || h.title}`,
+          url: best,
+          rawUrl: best,
+          thumb: best,
+          rawThumb: best,
+          width: sumData?.originalimage?.width || 600,
+          height: sumData?.originalimage?.height || 800,
+          style: "Box Art",
+          author: sumData?.title || h.title,
+        });
+      }
+    } catch {
+      // opcional
+    }
+  })();
+
+  await Promise.allSettled([steamTask, wikiTask]);
   return results;
 }
 

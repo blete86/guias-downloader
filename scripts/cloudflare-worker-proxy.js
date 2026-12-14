@@ -1,7 +1,3 @@
-/**
- * Proxy CORS privado y gratuito opcional en Cloudflare Workers (100.000 peticiones/día gratis, ~30 ms).
- * Compatible al 100% con SteamGridDB API (soporta parámetro _bearer sin preflight OPTIONS y cabecera Authorization explícita).
- */
 export default {
   async fetch(request) {
     const reqHeadersList =
@@ -20,9 +16,21 @@ export default {
     }
 
     const reqUrl = new URL(request.url);
-    const target = reqUrl.searchParams.get("url");
+    let target = reqUrl.searchParams.get("url");
+
+    // Soportar también formato /https://... por si se invoca como ruta
+    if (!target && /^\/https?:\/\//i.test(reqUrl.pathname)) {
+      target = reqUrl.pathname.slice(1) + reqUrl.search;
+    }
+
     if (!target || !/^https?:\/\//i.test(target)) {
-      return new Response("OK - Uso: ?url=https://...", { status: 200, headers: corsHeaders });
+      return new Response(
+        JSON.stringify({ ok: true, service: "guias-downloader-worker", usage: "?url=https://..." }),
+        {
+          status: 200,
+          headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" },
+        },
+      );
     }
 
     const upstreamHeaders = {
@@ -31,11 +39,10 @@ export default {
       "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
     };
 
-    // Permitir token por parámetro _bearer (evita preflight OPTIONS en todos los navegadores) o por cabecera Authorization
     const bearerParam = reqUrl.searchParams.get("_bearer");
     const authHeader = request.headers.get("Authorization");
     if (bearerParam) {
-      upstreamHeaders["Authorization"] = `Bearer ${bearerParam}`;
+      upstreamHeaders["Authorization"] = "Bearer " + bearerParam;
     } else if (authHeader) {
       upstreamHeaders["Authorization"] = authHeader;
     }
@@ -43,22 +50,35 @@ export default {
     const accept = request.headers.get("Accept");
     if (accept) upstreamHeaders["Accept"] = accept;
 
-    const upstream = await fetch(target, {
-      headers: upstreamHeaders,
-      redirect: "follow",
-    });
+    try {
+      const upstream = await fetch(target, {
+        method: request.method === "HEAD" ? "HEAD" : "GET",
+        headers: upstreamHeaders,
+        redirect: "follow",
+      });
 
-    const headers = new Headers(upstream.headers);
-    headers.set("Access-Control-Allow-Origin", "*");
-    headers.set("Access-Control-Allow-Headers", reqHeadersList);
-    headers.set("Access-Control-Expose-Headers", "*");
-    headers.delete("Content-Security-Policy");
-    headers.delete("X-Frame-Options");
-    headers.delete("Cross-Origin-Resource-Policy");
+      const headers = new Headers(upstream.headers);
+      headers.set("Access-Control-Allow-Origin", "*");
+      headers.set("Access-Control-Allow-Headers", reqHeadersList);
+      headers.set("Access-Control-Expose-Headers", "*");
+      headers.delete("Content-Security-Policy");
+      headers.delete("Content-Security-Policy-Report-Only");
+      headers.delete("X-Frame-Options");
+      headers.delete("Cross-Origin-Resource-Policy");
+      headers.delete("Set-Cookie");
 
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers,
-    });
+      return new Response(upstream.body, {
+        status: upstream.status,
+        headers,
+      });
+    } catch (err) {
+      return new Response(
+        JSON.stringify({ ok: false, error: String(err && err.message ? err.message : err) }),
+        {
+          status: 502,
+          headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" },
+        },
+      );
+    }
   },
 };

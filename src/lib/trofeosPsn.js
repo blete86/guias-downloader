@@ -36,25 +36,36 @@ export function buildTrofeosSlugVariants(rawTitle) {
   const clean = repairMojibake(rawTitle || "")
     .replace(/^\s*gu[ií]a\s+/i, "")
     .replace(/\s*\((?:19|20)\d{2}\)\s*/g, " ")
-    .replace(/\s*\((?:PS5|PS4|PlayStation[^)]*|PC|Xbox[^)]*|Switch)\)\s*/gi, " ")
+    .replace(/\s*\((?:PS5|PS4|PlayStation[^)]*|PC|Xbox[^)]*|Switch[^)]*)\)\s*/gi, " ")
     .replace(/\s+/g, " ")
     .trim();
 
-  const toSlug = (str) =>
+  const makeSlug = (str, ampReplacement = "") =>
     (str || "")
       .normalize("NFKD")
       .replace(/[\u0300-\u036f]/g, "")
       .toLowerCase()
-      .replace(/&/g, "and")
+      .replace(/&/g, ampReplacement)
       .replace(/['’`]/g, "")
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "");
 
-  const s1 = toSlug(clean);
-  const noRemake = toSlug(clean.replace(/\s+[-–:]?\s*remake$/i, ""));
-  const noColons = toSlug(clean.split(/[:–-]/)[0] || "");
+  // WordPress (trofeospsn.com) elimina '&' al crear el slug (ej. "I & II" -> "i-ii"), probamos también "y" y "and"
+  const variants = [
+    makeSlug(clean, " "),
+    makeSlug(clean, " y "),
+    makeSlug(clean, " and "),
+  ];
 
-  return Array.from(new Set([s1, noRemake, noColons].filter((s) => s && s.length >= 2)));
+  // Solo probar sin subtítulo tras ":" si el subtítulo NO contiene indicadores de remake/reimagined/hd-2d
+  if (clean.includes(":")) {
+    const [head, tail] = clean.split(":");
+    if (tail && !/\b(?:remake|reimagined|remaster|hd-2d|hd|rebirth|reload)\b/i.test(tail)) {
+      variants.push(makeSlug(head, " "));
+    }
+  }
+
+  return Array.from(new Set(variants.filter((s) => s && s.length >= 2)));
 }
 
 function cleanText(str) {

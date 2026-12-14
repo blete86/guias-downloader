@@ -63,7 +63,15 @@ import {
   parseLetterPage,
   parseSectionImages,
 } from "./scrapers";
-import { normalize, safeFilename } from "./utils";
+import {
+  EDITION_KEYWORDS,
+  extractEditionTokens,
+  extractNumeralTokens,
+  isNumeralToken,
+  normalize,
+  safeFilename,
+  tokenizeGameTitle,
+} from "./utils";
 
 const INDEX_TTL_MS = 168 * 3600 * 1000;
 const SEARCH_LIMIT = 30;
@@ -115,6 +123,49 @@ async function fetchStaticPrebuiltIndex() {
   return null;
 }
 
+function synthesizeBundlesInMemory() {
+  const part1Map = new Map();
+  const part2Map = new Map();
+  const editionRe = /\b(?:hd-2d|hd\s+2d|remake|remaster|remastered|reimagined|hd|pixel|definitive|collection)\b/i;
+
+  for (const item of memoryIndex.values()) {
+    if (item.url.startsWith("bundle://")) continue;
+    const m1 = item.name.match(/^(.+?)\s+(I|1)\s+(.+)$/i);
+    if (m1 && editionRe.test(m1[3])) {
+      const key = `${normalize(m1[1])}::${normalize(m1[3])}`;
+      part1Map.set(key, { item, prefix: m1[1].trim(), isRoman: /^i$/i.test(m1[2]), suffix: m1[3].trim() });
+    }
+    const m2 = item.name.match(/^(.+?)\s+(II|2)\s+(.+)$/i);
+    if (m2 && editionRe.test(m2[3])) {
+      const key = `${normalize(m2[1])}::${normalize(m2[3])}`;
+      part2Map.set(key, { item });
+    }
+  }
+
+  for (const [key, p1] of part1Map.entries()) {
+    const p2 = part2Map.get(key);
+    if (!p2) continue;
+    const combinedLabel = p1.isRoman
+      ? `${p1.prefix} I & II ${p1.suffix}`
+      : `${p1.prefix} 1 & 2 ${p1.suffix}`;
+    const normCombined = normalize(combinedLabel);
+    const rel1 = p1.item.url.replace(/^https?:\/\/(?:www\.)?eliteguias\.com\/guias\//i, "");
+    const rel2 = p2.item.url.replace(/^https?:\/\/(?:www\.)?eliteguias\.com\/guias\//i, "");
+    const bundleUrl = `bundle://eliteguias/${rel1}|${rel2}`;
+
+    if (!memoryIndex.has(bundleUrl)) {
+      memoryIndex.set(bundleUrl, {
+        name: combinedLabel,
+        url: bundleUrl,
+        slug: normCombined.replace(/\s+/g, "-"),
+        norm: normCombined,
+        tokens: tokenizeGameTitle(combinedLabel, { dropConnectors: true }),
+        editions: extractEditionTokens(combinedLabel),
+      });
+    }
+  }
+}
+
 function populateMemory(entries) {
   for (const e of entries) {
     if (e && e.url && e.name) {
@@ -123,9 +174,12 @@ function populateMemory(entries) {
         url: e.url,
         slug: e.slug,
         norm: e.norm || normalize(e.name),
+        tokens: tokenizeGameTitle(e.name, { dropConnectors: true }),
+        editions: extractEditionTokens(e.name),
       });
     }
   }
+  synthesizeBundlesInMemory();
 }
 
 async function ensureLetterFetched(letter) {
@@ -277,30 +331,99 @@ export async function buildLiveGuidesIndex(onProgress) {
   return all;
 }
 
-function queryMatches(words, term, doc) {
-  const norm = doc.norm || normalize(doc.name);
-  if (!words.every((w) => norm.includes(w))) return null;
+function tokenMatchesDoc(qTok, isLastToken, totalQueryTokens, docTokens, docNorm) {
+  // Si es número o romano ("1".."20"): exigir coincidencia de token entero (evita que "i" coincida con "vii" o "reimagined")
+  if (isNumeralToken(qTok)) {
+    if (docTokens.includes(qTok)) return true;
+    // Solo si es una búsqueda de 1 única letra "i" o "v" que el usuario acaba de empezar a teclear
+    if (isLastToken && totalQueryTokens === 1 && /^[ivx]$/.test(qTok)) {
+      return docNorm.startsWith(qTok);
+    }
+    return false;
+  }
 
-  let rank = 3;
-  if (norm === term) rank = 0;
-  else if (norm.startsWith(term)) rank = 1;
-  else if (norm.split(" ").some((tok) => tok.startsWith(words[0]))) rank = 2;
+  // Palabra normal o marcador de edición ("hd2d", "remake", "reimag", "dragon")
+  if (docTokens.some((dt) => dt === qTok || dt.startsWith(qTok))) return true;
+  if (qTok.length >= 4 && docTokens.some((dt) => dt.includes(qTok))) return true;
 
-  return { rank, len: norm.length, name: doc.name, url: doc.url, slug: doc.slug };
+  // Palabras compuestas unidas o separadas (ej. "spiderman" vs "spider man", "hd2d" vs "hd 2d")
+  if (qTok.length >= 4 && docTokens.join("").includes(qTok)) return true;
+
+  return false;
 }
 
-function filterMemoryIndex(term) {
-  const words = term.split(/\s+/).filter(Boolean);
-  if (!words.length) return [];
+function scoreGuideMatch(qTokens, queryEditions, queryNumerals, rawNorm, doc) {
+  const docTokens = doc.tokens || tokenizeGameTitle(doc.name, { dropConnectors: true });
+  const docNorm = doc.norm || normalize(doc.name);
+
+  for (let i = 0; i < qTokens.length; i += 1) {
+    const qt = qTokens[i];
+    const isLast = i === qTokens.length - 1;
+    if (!tokenMatchesDoc(qt, isLast, qTokens.length, docTokens, docNorm)) {
+      return null;
+    }
+  }
+
+  const docEditions = doc.editions || extractEditionTokens(doc.name);
+  const docNumerals = extractNumeralTokens(doc.name);
+  let score = 100;
+
+  // Coincidencia exacta canónica (ej. "dragon quest 1 2 hd2d remake" == "Dragon Quest I & II HD-2D Remake")
+  if (docTokens.join(" ") === qTokens.join(" ") || docNorm === rawNorm) {
+    score += 120;
+  } else if (docTokens.slice(0, qTokens.length).join(" ") === qTokens.join(" ") || docNorm.startsWith(rawNorm)) {
+    score += 75;
+  } else if (docTokens[0] === qTokens[0] || docTokens[0]?.startsWith(qTokens[0])) {
+    score += 40;
+  }
+
+  // Coincidencia exacta en cantidad de números de entrega ("I & II" tiene ["1","2"], mientras "I" solo ["1"])
+  if (queryNumerals.length > 0) {
+    if (docNumerals.length === queryNumerals.length && queryNumerals.every((n) => docNumerals.includes(n))) {
+      score += 55;
+    } else {
+      score -= 20;
+    }
+  }
+
+  // Prioridad a ediciones modernas Remake / Reimagined / HD-2D cuando el usuario las escribe o busca sagas actuales
+  if (queryEditions.length > 0) {
+    const matchedEd = queryEditions.filter((e) => docEditions.includes(e)).length;
+    score += matchedEd * 45;
+  } else if (docEditions.some((e) => EDITION_KEYWORDS.has(e))) {
+    // Pequeño impulso para que los remakes recientes no queden enterrados debajo de originales de hace 25 años por tener el nombre más largo
+    score += 8;
+  }
+
+  // Penalizar exceso de tokens irrelevantes sin penalizar palabras de edición modernas
+  const nonEditionExtraTokens = Math.max(0, docTokens.filter((t) => !EDITION_KEYWORDS.has(t)).length - qTokens.length);
+  score -= nonEditionExtraTokens * 4;
+
+  return {
+    score,
+    name: doc.name,
+    url: doc.url,
+    slug: doc.slug,
+    tokensSig: docTokens.join(" "),
+  };
+}
+
+function filterMemoryIndex(rawQuery) {
+  const rawNorm = normalize(rawQuery);
+  const qTokens = tokenizeGameTitle(rawQuery, { dropConnectors: true });
+  if (!qTokens.length) return [];
+
+  const queryEditions = extractEditionTokens(rawQuery);
+  const queryNumerals = extractNumeralTokens(rawQuery);
 
   const matches = [];
   for (const doc of memoryIndex.values()) {
-    const m = queryMatches(words, term, doc);
+    const m = scoreGuideMatch(qTokens, queryEditions, queryNumerals, rawNorm, doc);
     if (m) matches.push(m);
   }
 
-  matches.sort((a, b) => a.rank - b.rank || a.len - b.len || a.name.localeCompare(b.name, "es"));
-  return matches.slice(0, SEARCH_LIMIT).map(({ name, url, slug }) => ({ name, url, slug }));
+  matches.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, "es"));
+  return matches.slice(0, SEARCH_LIMIT);
 }
 
 export async function searchGames(q) {
@@ -325,17 +448,26 @@ export async function searchGames(q) {
     startBackgroundIndexSync();
   }
 
-  const guideMatches = filterMemoryIndex(term).map((item) => ({
-    ...item,
+  const rawGuideMatches = filterMemoryIndex(q);
+  const guideMatches = rawGuideMatches.map(({ name, url, slug }) => ({
+    name,
+    url,
+    slug,
     hasGuide: true,
   }));
 
-  // Si la consulta tiene >= 3 letras y no hay coincidencia exacta o hay pocos resultados en la web de guías,
-  // buscar también en el catálogo universal de videojuegos para que aparezcan juegos aunque no tengan guía escrita.
-  const hasExactGuide = guideMatches.some((g) => normalize(g.name) === term);
-  if (term.length >= 3 && (!hasExactGuide || guideMatches.length < 6)) {
-    const existingNames = new Set(guideMatches.map((g) => normalize(g.name)));
-    const catalogMatches = await searchUniversalGamesCatalog(q, existingNames);
+  const qTokensSig = tokenizeGameTitle(q, { dropConnectors: true }).join(" ");
+  const hasExactCanonicalGuide = rawGuideMatches.some((g) => g.tokensSig === qTokensSig);
+
+  // Si la consulta tiene >= 3 letras y no hay coincidencia canónica exacta o hay pocos resultados en Eliteguías,
+  // consultar también el catálogo universal (Steam Store + Wikidata Full-Text) para títulos recientes o sin guía.
+  if (term.length >= 3 && (!hasExactCanonicalGuide || guideMatches.length < 6)) {
+    const existingSigs = new Set();
+    for (const g of rawGuideMatches) {
+      existingSigs.add(g.tokensSig);
+      existingSigs.add(normalize(g.name));
+    }
+    const catalogMatches = await searchUniversalGamesCatalog(q, existingSigs);
     return [...guideMatches, ...catalogMatches].slice(0, SEARCH_LIMIT);
   }
 
@@ -361,11 +493,87 @@ async function fetchScreenshotsFromFirstSection(sections) {
  * Carga ultrarrápida de la ficha base (portada, info y todas las secciones de la guía en < 0.8s)
  * sin bloquear la pantalla esperando a Metacritic, HLTB o YouTube.
  */
+async function buildBundledEliteguiasGame(bundleUrl, fallbackName = "") {
+  const payload = bundleUrl.replace(/^bundle:\/\/eliteguias\//i, "");
+  const relParts = payload.split("|").map((s) => s.trim()).filter(Boolean);
+  if (relParts.length < 2) {
+    throw new Error("Bundle de guías no válido.");
+  }
+
+  const fullUrls = relParts.map((rel) =>
+    /^https?:\/\//i.test(rel) ? rel : `${ELITEGUIAS_BASE}/guias/${rel.replace(/^\/+/, "")}`,
+  );
+
+  const htmlPages = await Promise.all(fullUrls.map((u) => fetchText(u, { timeoutMs: 9000 })));
+  const parsedGames = htmlPages.map((html, idx) => parseGamePage(html, fullUrls[idx]));
+
+  const first = parsedGames[0];
+  let combinedTitle = fallbackName;
+  if (!combinedTitle) {
+    const m1 = first.title.match(/^(.+?)\s+(I|1)\s+(.+)$/i);
+    combinedTitle = m1
+      ? `${m1[1].trim()} ${/^i$/i.test(m1[2]) ? "I & II" : "1 & 2"} ${m1[3].trim()}`
+      : parsedGames.map((g) => g.title).join(" & ");
+  }
+
+  // Unificar todas las secciones de Parte I y Parte II con numeración continua 1..N
+  const mergedSections = [];
+  let globalIdx = 0;
+  parsedGames.forEach((pg, partIdx) => {
+    const shortPartTag = parsedGames.length === 2 ? (partIdx === 0 ? "Parte I" : "Parte II") : `Parte ${partIdx + 1}`;
+    const partHeader = pg.title || shortPartTag;
+    for (const grp of pg.sections || []) {
+      const groupLabel =
+        grp.group && grp.group.toLowerCase() !== "guía"
+          ? `${partHeader} · ${grp.group}`
+          : partHeader;
+      const renumberedItems = (grp.items || []).map((it) => {
+        globalIdx += 1;
+        return {
+          ...it,
+          index: globalIdx,
+          filename: safeFilename(`${globalIdx} - [${shortPartTag}] ${it.name}`),
+        };
+      });
+      if (renumberedItems.length > 0) {
+        mergedSections.push({ group: groupLabel, items: renumberedItems });
+      }
+    }
+  });
+
+  const slug = normalize(combinedTitle).replace(/\s+/g, "-") || first.slug;
+  return {
+    url: bundleUrl,
+    source_url: fullUrls[0],
+    slug,
+    title: combinedTitle,
+    platform: first.platform || parsedGames[1]?.platform || null,
+    developer: first.developer || parsedGames[1]?.developer || null,
+    publisher: first.publisher || parsedGames[1]?.publisher || null,
+    release: first.release || parsedGames[1]?.release || null,
+    banner: first.banner || parsedGames[1]?.banner || null,
+    cover: null, // Forzar resolución de la carátula oficial del título conjunto ("I & II")
+    cover_art: null,
+    sections: mergedSections,
+    has_text_guide: mergedSections.some((g) => g.items.some((it) => it.kind === "guide")),
+    is_catalog_only: false,
+    metacritic_score: null,
+    metacritic_link: null,
+    youtube_embed: null,
+    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${combinedTitle} trailer español`)}`,
+    hltb: null,
+    screenshots: [],
+    extras_loaded: false,
+    cached_at: new Date().toISOString(),
+  };
+}
+
 export async function getGame(url, refresh = false, fallbackName = "") {
   const cleanUrl = (url || "").trim();
-  const isCatalogUrl = cleanUrl.startsWith("catalog://wikidata/");
+  const isCatalogUrl = cleanUrl.startsWith("catalog://wikidata/") || cleanUrl.startsWith("catalog://steam/");
+  const isBundleUrl = cleanUrl.startsWith("bundle://eliteguias/");
 
-  if (!isCatalogUrl && !isGuideUrl(cleanUrl)) {
+  if (!isCatalogUrl && !isBundleUrl && !isGuideUrl(cleanUrl)) {
     throw new Error("La URL debe pertenecer a una guía válida o ficha del catálogo");
   }
 
@@ -380,6 +588,8 @@ export async function getGame(url, refresh = false, fallbackName = "") {
   let baseGame;
   if (isCatalogUrl) {
     baseGame = await buildCatalogOnlyGame(cleanUrl, fallbackName);
+  } else if (isBundleUrl) {
+    baseGame = await buildBundledEliteguiasGame(cleanUrl, fallbackName);
   } else {
     const html = await fetchText(cleanUrl, { timeoutMs: 8000 });
     const game = parseGamePage(html, cleanUrl);
@@ -451,7 +661,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
   current = {
     ...current,
     extras_loaded: true,
-    extras_version: 3,
+    extras_version: 4,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);

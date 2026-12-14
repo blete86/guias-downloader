@@ -23,7 +23,7 @@ function GameLibraryCard({ item, isFavorite, progressInfo, onOpen, onRemove }) {
         onClick={() => onOpen({ name: item.name, url: item.url, slug: item.slug })}
         className="flex min-w-0 flex-1 items-center gap-3.5 text-left"
       >
-        <div className="relative h-16 w-12 shrink-0 overflow-hidden rounded-lg border border-cyan-500/20 bg-[#070a10] flex items-center justify-center">
+        <div className="relative h-16 w-12 shrink-0 overflow-hidden rounded-md flex items-center justify-center">
           {item.cover ? (
             <img
               src={item.cover}

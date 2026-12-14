@@ -83,7 +83,7 @@ export default function GameDetail({ game: picked, onBack }) {
     const missingAnyMetric = game.metacritic_score == null || !game.hltb || !game.cover_art;
     const needsEnrich =
       !game.extras_loaded ||
-      game.extras_version !== 3 ||
+      game.extras_version !== 4 ||
       (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
 
     if (!needsEnrich) return;
@@ -218,42 +218,32 @@ export default function GameDetail({ game: picked, onBack }) {
     <div className="space-y-8" data-testid="game-detail">
       <div>
         {back}
-        <div className="grid gap-6 md:grid-cols-3 md:items-stretch">
-          <div className="panel relative flex items-center justify-center overflow-hidden bg-[#070a10] p-3 aspect-[3/4] max-w-[300px] mx-auto w-full md:max-w-none md:aspect-auto md:min-h-[380px] md:h-full">
+        <div className="grid gap-7 md:grid-cols-[1.08fr_1.92fr] md:items-center">
+          <div className="flex items-center justify-center w-full max-w-[340px] mx-auto md:max-w-none md:h-full">
             {activeCoverSrc ? (
-              <>
-                <img
-                  src={activeCoverSrc}
-                  alt=""
-                  aria-hidden="true"
-                  referrerPolicy="no-referrer"
-                  className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-25 blur-2xl saturate-150 select-none"
-                />
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#070a10]/30 via-transparent to-[#070a10]/55" />
-                <img
-                  key={activeCoverSrc}
-                  src={activeCoverSrc}
-                  referrerPolicy="no-referrer"
-                  onError={() => {
-                    setCoverFailedUrls((prev) => {
-                      const next = new Set(prev);
-                      next.add(activeCoverSrc);
-                      return next;
-                    });
-                  }}
-                  alt={`Carátula de ${game.title}`}
-                  data-testid="game-cover"
-                  className="relative z-10 max-h-full max-w-full w-auto h-auto md:max-h-[430px] object-contain rounded-lg drop-shadow-[0_10px_28px_rgba(0,0,0,0.75)] transition-opacity duration-300"
-                />
-              </>
+              <img
+                key={activeCoverSrc}
+                src={activeCoverSrc}
+                referrerPolicy="no-referrer"
+                onError={() => {
+                  setCoverFailedUrls((prev) => {
+                    const next = new Set(prev);
+                    next.add(activeCoverSrc);
+                    return next;
+                  });
+                }}
+                alt={`Carátula de ${game.title}`}
+                data-testid="game-cover"
+                className="w-full h-auto max-h-[460px] md:max-h-[510px] object-contain rounded-2xl drop-shadow-[0_18px_42px_rgba(0,0,0,0.82)] transition-opacity duration-300"
+              />
             ) : (
-              <div className="flex h-full w-full items-center justify-center p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-500">
+              <div className="flex min-h-[320px] w-full items-center justify-center p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-500">
                 {game.title}
               </div>
             )}
           </div>
 
-          <div className="md:col-span-2 flex flex-col justify-between gap-4">
+          <div className="flex flex-col justify-between gap-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <p className="text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
@@ -402,7 +392,7 @@ export default function GameDetail({ game: picked, onBack }) {
             </div>
             {!game.is_catalog_only && (
               <a
-                href={game.url}
+                href={game.source_url || game.url}
                 target="_blank"
                 rel="noreferrer"
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-500/15 px-4 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500/25 transition-colors"

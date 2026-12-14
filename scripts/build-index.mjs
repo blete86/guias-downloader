@@ -189,7 +189,55 @@ async function main() {
     // opcional
   }
 
-  const list = Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, "es"));
+
+function synthesizeCombinedBundles(list) {
+  // Detecta pares modernos "<Saga> I <Edición Remake/HD-2D/Remaster>" + "<Saga> II <Edición>" que comercialmente son un único título "I & II"
+  const part1Map = new Map();
+  const part2Map = new Map();
+  const editionRe = /\b(?:hd-2d|remake|remaster|remastered|reimagined|hd|pixel|definitive|collection)\b/i;
+
+  for (const item of list) {
+    const m1 = item.name.match(/^(.+?)\s+(I|1)\s+(.+)$/i);
+    if (m1 && editionRe.test(m1[3])) {
+      const key = `${normalize(m1[1])}::${normalize(m1[3])}`;
+      part1Map.set(key, { item, prefix: m1[1].trim(), isRoman: /^i$/i.test(m1[2]), suffix: m1[3].trim() });
+    }
+    const m2 = item.name.match(/^(.+?)\s+(II|2)\s+(.+)$/i);
+    if (m2 && editionRe.test(m2[3])) {
+      const key = `${normalize(m2[1])}::${normalize(m2[3])}`;
+      part2Map.set(key, { item });
+    }
+  }
+
+  const out = [...list];
+  const existingNorms = new Set(list.map((x) => x.norm));
+
+  for (const [key, p1] of part1Map.entries()) {
+    const p2 = part2Map.get(key);
+    if (!p2) continue;
+    const combinedLabel = p1.isRoman
+      ? `${p1.prefix} I & II ${p1.suffix}`
+      : `${p1.prefix} 1 & 2 ${p1.suffix}`;
+    const normCombined = normalize(combinedLabel);
+    if (existingNorms.has(normCombined)) continue;
+
+    const rel1 = p1.item.url.replace(/^https?:\/\/(?:www\.)?eliteguias\.com\/guias\//i, "");
+    const rel2 = p2.item.url.replace(/^https?:\/\/(?:www\.)?eliteguias\.com\/guias\//i, "");
+    const slug = normCombined.replace(/\s+/g, "-");
+
+    out.push({
+      name: combinedLabel,
+      url: `bundle://eliteguias/${rel1}|${rel2}`,
+      slug,
+      norm: normCombined,
+    });
+    existingNorms.add(normCombined);
+  }
+
+  return out.sort((a, b) => a.name.localeCompare(b.name, "es"));
+}
+
+  const list = synthesizeCombinedBundles(Array.from(map.values()));
   if (list.length > 0) {
     await fs.writeFile(OUT_FILE, JSON.stringify(list), "utf-8");
     console.log(`[build-index] ÉXITO TOTAL: ${list.length} guías guardadas en public/guides-index.json`);

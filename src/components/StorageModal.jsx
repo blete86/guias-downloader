@@ -28,32 +28,41 @@ import {
 
 const WORKER_SNIPPET = `export default {
   async fetch(request) {
+    const reqHeadersList =
+      request.headers.get("Access-Control-Request-Headers") ||
+      "Authorization, Content-Type, Accept, X-Requested-With, x-corsfix-headers";
+    const corsHeaders = {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": reqHeadersList,
+      "Access-Control-Max-Age": "86400",
+    };
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-          "Access-Control-Allow-Headers": "*",
-        },
-      });
+      return new Response(null, { status: 204, headers: corsHeaders });
     }
-    const target = new URL(request.url).searchParams.get("url");
-    if (!target || !/^https?:\/\//i.test(target)) {
-      return new Response("OK - Uso: ?url=https://...", { status: 200 });
+    const reqUrl = new URL(request.url);
+    const target = reqUrl.searchParams.get("url");
+    if (!target || !/^https?:\\/\\//i.test(target)) {
+      return new Response("OK - Uso: ?url=https://...", { status: 200, headers: corsHeaders });
     }
     const reqHeaders = {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
       "Accept-Language": "es-ES,es;q=0.9",
     };
+    const bearerParam = reqUrl.searchParams.get("_bearer");
     const auth = request.headers.get("Authorization");
-    if (auth) reqHeaders["Authorization"] = auth;
+    if (bearerParam) reqHeaders["Authorization"] = "Bearer " + bearerParam;
+    else if (auth) reqHeaders["Authorization"] = auth;
     const accept = request.headers.get("Accept");
     if (accept) reqHeaders["Accept"] = accept;
     const upstream = await fetch(target, { headers: reqHeaders, redirect: "follow" });
     const headers = new Headers(upstream.headers);
     headers.set("Access-Control-Allow-Origin", "*");
+    headers.set("Access-Control-Allow-Headers", reqHeadersList);
+    headers.set("Access-Control-Expose-Headers", "*");
     headers.delete("Content-Security-Policy");
     headers.delete("X-Frame-Options");
+    headers.delete("Cross-Origin-Resource-Policy");
     return new Response(upstream.body, { status: upstream.status, headers });
   },
 };`;
@@ -381,3 +390,5 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
     </Dialog>
   );
 }
+
+export { WORKER_SNIPPET };

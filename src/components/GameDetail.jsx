@@ -33,6 +33,7 @@ import PdfSections from "./PdfSections";
 import GuideSearchBox from "./GuideSearchBox";
 import TrophiesSection from "./TrophiesSection";
 import CoverPickerModal from "./CoverPickerModal";
+import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { cn } from "../lib/utils";
 
@@ -260,14 +261,13 @@ export default function GameDetail({ game: picked, onBack }) {
             >
               {activeCoverSrc ? (
                 <>
-                  <img
+                  <SafeCoverImage
                     key={activeCoverSrc}
                     src={activeCoverSrc}
-                    referrerPolicy="no-referrer"
-                    onError={() => {
+                    onAllFailed={(failedUrl) => {
                       setCoverFailedUrls((prev) => {
                         const next = new Set(prev);
-                        next.add(activeCoverSrc);
+                        next.add(failedUrl);
                         return next;
                       });
                     }}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2, Clock, Gamepad2, Heart, Trash2 } from "lucide-react";
+import SafeCoverImage from "./SafeCoverImage";
 import {
   getAllFavorites,
   getAllProgressMap,
@@ -25,10 +26,10 @@ function GameLibraryCard({ item, isFavorite, progressInfo, onOpen, onRemove }) {
       >
         <div className="relative h-16 w-12 shrink-0 overflow-hidden rounded-md flex items-center justify-center">
           {item.cover ? (
-            <img
+            <SafeCoverImage
               src={item.cover}
+              width={160}
               alt=""
-              referrerPolicy="no-referrer"
               className="h-full w-full object-contain"
             />
           ) : (

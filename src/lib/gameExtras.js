@@ -3,6 +3,7 @@
  * Carátulas Oficiales HD y Catálogo Universal (con protección estricta para Remakes / Reimagined / HD-2D).
  */
 import { fetchExternalResource, repairMojibake } from "./http";
+import { autoResolveCoverViaSteamGridDb } from "./steamGridDb";
 import {
   EDITION_KEYWORDS,
   extractEditionTokens,
@@ -955,6 +956,17 @@ export async function resolveGameCoverArt(baseGame, wdInfo = null) {
   const variants = cleanGameTitleVariants(rawTitle);
   const preferredEn = wdInfo?.englishTitle || variants[0] || rawTitle;
 
+  // 0) Si el usuario configuró su API Key local de SteamGridDB, priorizar sus portadas verticales 600x900 verificadas
+  const sgdbCover = await autoResolveCoverViaSteamGridDb(
+    preferredEn,
+    targetYear,
+    wdInfo?.steamAppId || baseGame?.steamAppId || null,
+  );
+  if (sgdbCover) {
+    const probedSgdb = await probeImageDimensions(sgdbCover, 3800);
+    if (probedSgdb) return probedSgdb.url;
+  }
+
   // 1) Portada vertical propia de Eliteguías (/img/portada/<slug>.jpg) si existe para este slug exacto
   if (baseGame?.cover) {
     const eliteCover = await probeImageDimensions(baseGame.cover, 3200);
@@ -1214,7 +1226,7 @@ export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
       metacritic_score: typeof data.metacritic?.score === "number" ? Math.round(data.metacritic.score) : null,
       metacritic_link: data.metacritic?.url ? data.metacritic.url.split("?")[0] : null,
       youtube_embed: null,
-      youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} trailer español`)}`,
+      youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} gameplay español`)}`,
       hltb: null,
       screenshots,
       extras_loaded: false,
@@ -1293,10 +1305,118 @@ export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
     metacritic_score: null,
     metacritic_link: null,
     youtube_embed: null,
-    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} trailer español`)}`,
+    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} gameplay español`)}`,
     hltb: null,
     screenshots,
     extras_loaded: false,
     cached_at: new Date().toISOString(),
+  };
+}
+
+
+// =================== BÚSQUEDA MANUAL POR NOMBRE O URL (METACRITIC / HLTB)
+
+/**
+ * Permite al usuario indicar manualmente un nombre alternativo (ej. "Dragon Quest I & II HD-2D Remake")
+ * o pegar directamente la URL de Metacritic (ej. "https://www.metacritic.com/game/dragon-quest-i-and-ii-hd-2d-remake/").
+ */
+export async function resolveMetacriticByCustomInput(customInput) {
+  const input = (customInput || "").trim();
+  if (!input) throw new Error("Escribe un nombre de juego o pega una URL de Metacritic.");
+
+  // Caso A: El usuario pegó directamente una URL de Metacritic
+  if (/^https?:\/\//i.test(input) || /metacritic\.com\/game\//i.test(input)) {
+    const normalizedUrl = /^https?:\/\//i.test(input) ? input : `https://${input}`;
+    const slugMatch = normalizedUrl.match(/metacritic\.com\/game\/([a-z0-9-]+)\/?/i);
+    const cleanUrl = slugMatch
+      ? `https://www.metacritic.com/game/${slugMatch[1].toLowerCase()}/`
+      : normalizedUrl.split("?")[0];
+
+    let score = null;
+    try {
+      const html = await fetchExternalResource(cleanUrl, { timeoutMs: 11000, allowShort: false });
+      score = parseMetacriticScoreFromPayload(html);
+    } catch {
+      // probar vía Jina Reader
+    }
+    if (score === null) {
+      try {
+        const txt = await fetchExternalResource(cleanUrl, {
+          timeoutMs: 11000,
+          allowShort: false,
+          preferJinaReader: true,
+        });
+        score = parseMetacriticScoreFromPayload(txt);
+      } catch {
+        // ignore
+      }
+    }
+
+    return {
+      metacritic_score: score,
+      metacritic_link: cleanUrl,
+      custom_metacritic_query: input,
+    };
+  }
+
+  // Caso B: El usuario indicó el nombre con el que figura en Metacritic (ej. "Dragon Quest I & II HD-2D Remake")
+  const wdInfo = await resolveWikidataGameIds(input, "");
+  const resolved = await resolveMetacriticData(input, "", wdInfo);
+  if (resolved?.metacritic_score != null) {
+    return {
+      ...resolved,
+      custom_metacritic_query: input,
+    };
+  }
+
+  // Último intento directo con el slug construido sin restricción de año
+  const directSlug = buildMetacriticSlug(input);
+  if (directSlug) {
+    const direct = await fetchMetacriticFromPageSlug(directSlug, null);
+    if (direct?.metacritic_score != null) {
+      return {
+        ...direct,
+        custom_metacritic_query: input,
+      };
+    }
+  }
+
+  return {
+    metacritic_score: resolved?.metacritic_score ?? null,
+    metacritic_link:
+      resolved?.metacritic_link ||
+      (directSlug ? `https://www.metacritic.com/game/${directSlug}/` : null),
+    custom_metacritic_query: input,
+  };
+}
+
+/**
+ * Permite al usuario indicar manualmente un nombre alternativo (ej. "Dragon Quest I & II HD-2D Remake"),
+ * un ID numérico o directamente la URL de HowLongToBeat (ej. "https://howlongtobeat.com/game/152384").
+ */
+export async function resolveHltbByCustomInput(customInput) {
+  const input = (customInput || "").trim();
+  if (!input) throw new Error("Escribe un nombre de juego o pega una URL de HowLongToBeat.");
+
+  // Caso A: URL directa de HowLongToBeat o ID numérico directo
+  const idFromUrl = input.match(/howlongtobeat\.com\/game\/(\d{1,8})\b/i)?.[1];
+  const pureId = /^\d{2,8}$/.test(input) ? input : null;
+  const directId = idFromUrl || pureId;
+
+  if (directId) {
+    const data = await fetchHltbById(directId, `HLTB #${directId}`);
+    return {
+      hltb: data,
+      hltb_url: `https://howlongtobeat.com/game/${directId}`,
+      custom_hltb_query: input,
+    };
+  }
+
+  // Caso B: Nombre personalizado indicado por el usuario
+  const wdInfo = await resolveWikidataGameIds(input, "");
+  const data = await resolveHltbData(input, "", wdInfo);
+  return {
+    hltb: data,
+    custom_hltb_query: input,
   };
 }

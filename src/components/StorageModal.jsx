@@ -1,9 +1,30 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Database, HardDrive, Heart, Loader2, RefreshCw, Save, Sparkles, Trash2, Zap } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Database,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  HardDrive,
+  Heart,
+  KeyRound,
+  Loader2,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import { cleanNonFavoriteCache, clearCacheStores, getStorageStats } from "../lib/db";
 import { fetchText, getCustomProxy, setCustomProxy } from "../lib/http";
 import { buildLiveGuidesIndex } from "../lib/api";
+import {
+  getSteamGridDbApiKey,
+  searchSteamGridDbGames,
+  setSteamGridDbApiKey,
+} from "../lib/steamGridDb";
 
 const WORKER_SNIPPET = `export default {
   async fetch(request) {
@@ -20,13 +41,15 @@ const WORKER_SNIPPET = `export default {
     if (!target || !/^https?:\/\//i.test(target)) {
       return new Response("OK - Uso: ?url=https://...", { status: 200 });
     }
-    const upstream = await fetch(target, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        "Accept-Language": "es-ES,es;q=0.9",
-      },
-      redirect: "follow",
-    });
+    const reqHeaders = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+      "Accept-Language": "es-ES,es;q=0.9",
+    };
+    const auth = request.headers.get("Authorization");
+    if (auth) reqHeaders["Authorization"] = auth;
+    const accept = request.headers.get("Accept");
+    if (accept) reqHeaders["Accept"] = accept;
+    const upstream = await fetch(target, { headers: reqHeaders, redirect: "follow" });
     const headers = new Headers(upstream.headers);
     headers.set("Access-Control-Allow-Origin", "*");
     headers.delete("Content-Security-Policy");
@@ -38,6 +61,8 @@ const WORKER_SNIPPET = `export default {
 export default function StorageModal({ open, onClose, onMemoryChanged }) {
   const [stats, setStats] = useState(null);
   const [proxyUrl, setProxyUrl] = useState("");
+  const [sgdbKey, setSgdbKey] = useState("");
+  const [showSgdbKey, setShowSgdbKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
@@ -47,6 +72,7 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
     const s = await getStorageStats();
     setStats(s);
     setProxyUrl(getCustomProxy());
+    setSgdbKey(getSteamGridDbApiKey());
   };
 
   useEffect(() => {
@@ -57,6 +83,33 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
       load();
     }
   }, [open]);
+
+  const handleSaveSgdbKey = async () => {
+    const clean = (sgdbKey || "").trim();
+    setSteamGridDbApiKey(clean);
+    if (!clean) {
+      setMsg("API Key de SteamGridDB eliminada del almacenamiento local.");
+      return;
+    }
+    setBusy(true);
+    setMsg("Guardando en local y verificando API Key de SteamGridDB…");
+    try {
+      const test = await searchSteamGridDbGames("Elden Ring", clean);
+      setMsg(
+        `API Key de SteamGridDB guardada solo en este navegador y verificada (${test.length} coincidencias de prueba).`,
+      );
+    } catch (err) {
+      setMsg(`Clave guardada en local, pero la prueba devolvió aviso: ${err?.message || "error"}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearSgdbKey = () => {
+    setSteamGridDbApiKey("");
+    setSgdbKey("");
+    setMsg("API Key de SteamGridDB borrada de este navegador.");
+  };
 
   const handleSaveAndTestProxy = async () => {
     let clean = (proxyUrl || "").trim();
@@ -146,12 +199,11 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
         <div className="flex items-center gap-2.5 text-cyan-400">
           <Database className="h-5 w-5" />
           <DialogTitle className="font-heading text-xl font-black uppercase tracking-tight text-white">
-            Memoria Local (IndexedDB)
+            Memoria Local y Claves API
           </DialogTitle>
         </div>
         <DialogDescription className="mt-1 text-xs text-slate-400">
-          Libera espacio cuando lo necesites para no saturar IndexedDB. La limpieza inteligente borra solo los datos
-          temporales y conserva intactos tus <strong>Favoritos</strong> y sus PDFs.
+          Gestiona el espacio de IndexedDB y tus claves locales. Ninguna clave se guarda en el código del repositorio.
         </DialogDescription>
 
         <div className="mt-4 grid grid-cols-4 gap-2.5 text-center">
@@ -173,7 +225,6 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
           </div>
         </div>
 
-        {/* Desglose de espacio ocupado en IndexedDB */}
         <div className="mt-3 rounded-xl border border-cyan-500/20 bg-[#070a10]/85 p-3.5 text-xs space-y-1.5">
           <div className="flex items-center justify-between text-slate-300">
             <span className="flex items-center gap-1.5">
@@ -230,7 +281,69 @@ export default function StorageModal({ open, onClose, onMemoryChanged }) {
           </div>
         </div>
 
+        {/* SteamGridDB API Key — 100% en localStorage del navegador, nunca en el código */}
         <div className="mt-5 border-t border-cyan-500/15 pt-4">
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-1.5 text-[10px] font-mono2 uppercase tracking-widest text-cyan-400">
+              <KeyRound className="h-3.5 w-3.5" /> API Key de SteamGridDB (Solo en local)
+            </label>
+            <a
+              href="https://www.steamgriddb.com/profile/preferences/api"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+            >
+              Mi clave en SteamGridDB <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+          <p className="mt-1 text-[11px] text-slate-400">
+            Se usa para cargar y elegir portadas al pulsar sobre la carátula de cualquier juego. Se guarda únicamente en
+            tu navegador (<code className="text-cyan-300">localStorage</code>).
+          </p>
+          <div className="mt-2 flex gap-2">
+            <div className="relative min-w-0 flex-1">
+              <input
+                type={showSgdbKey ? "text" : "password"}
+                data-testid="storage-sgdb-key-input"
+                value={sgdbKey}
+                onChange={(e) => setSgdbKey(e.target.value)}
+                placeholder="Pega tu API Key de SteamGridDB…"
+                autoComplete="off"
+                className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] pl-3 pr-9 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+              />
+              <button
+                type="button"
+                onClick={() => setShowSgdbKey((s) => !s)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                aria-label={showSgdbKey ? "Ocultar clave" : "Mostrar clave"}
+              >
+                {showSgdbKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleSaveSgdbKey}
+              className="flex items-center gap-1.5 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" /> Guardar
+            </button>
+            {sgdbKey && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleClearSgdbKey}
+                title="Borrar API Key local"
+                className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Proxy CORS opcional */}
+        <div className="mt-4 border-t border-cyan-500/15 pt-4">
           <div className="flex items-center justify-between gap-2">
             <label className="flex items-center gap-1.5 text-[10px] font-mono2 uppercase tracking-widest text-cyan-400">
               <Zap className="h-3.5 w-3.5" /> Modo Turbo opcional (Cloudflare Worker gratis)

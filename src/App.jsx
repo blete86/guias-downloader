@@ -118,7 +118,7 @@ export default function App() {
                 <span className="block text-cyan-400">Descárgala en PDF.</span>
               </h1>
               <p className="mt-5 text-slate-400 max-w-xl mx-auto">
-                Busca cualquier juego (con o sin guía), consulta Metacritic, duración, trofeos de PS5/PS4, trailer e
+                Busca cualquier juego (con o sin guía), consulta Metacritic, duración, trofeos de PS5/PS4, gameplay e
                 imágenes, guarda tus favoritos en memoria local y descarga sus secciones en PDF.
               </p>
               <div className="mt-10">

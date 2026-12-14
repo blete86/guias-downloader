@@ -1,5 +1,5 @@
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 8;
+const DB_VERSION = 9;
 
 let dbPromise = null;
 
@@ -16,7 +16,7 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("games")) {
         db.createObjectStore("games", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 8) {
+      } else if (event.oldVersion > 0 && event.oldVersion < 9) {
         // Forzar refresco de carátulas de remakes/reimagined (ej. 2025/2026) conservando intactos Favoritos, PDFs y Progreso
         const gStore = req.transaction.objectStore("games");
         gStore.openCursor().onsuccess = (ev) => {
@@ -24,7 +24,7 @@ export function openDb() {
           if (cursor) {
             const val = cursor.value;
             if (val && typeof val === "object") {
-              cursor.update({ ...val, cover_art: null, extras_loaded: false, extras_version: 0 });
+              cursor.update({ ...val, youtube_embed: null, extras_loaded: false, extras_version: 0 });
             }
             cursor.continue();
           }

@@ -6,12 +6,16 @@ import {
   ExternalLink,
   Globe,
   Heart,
+  ImagePlus,
   Loader2,
   RefreshCw,
   SquarePlay,
 } from "lucide-react";
 import {
   apiErrorMessage,
+  applyCustomCoverArt,
+  applyCustomHltb,
+  applyCustomMetacritic,
   detectPlayStationPlatform,
   enrichGameExtras,
   getFavorite,
@@ -28,6 +32,7 @@ import DownloadAll from "./DownloadAll";
 import PdfSections from "./PdfSections";
 import GuideSearchBox from "./GuideSearchBox";
 import TrophiesSection from "./TrophiesSection";
+import CoverPickerModal from "./CoverPickerModal";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { cn } from "../lib/utils";
 
@@ -41,10 +46,10 @@ export default function GameDetail({ game: picked, onBack }) {
   const [refreshError, setRefreshError] = useState(null);
   const [viewing, setViewing] = useState(null);
   const [viewingVideo, setViewingVideo] = useState(null);
+  const [coverPickerOpen, setCoverPickerOpen] = useState(false);
   const [selected, setSelected] = useState(new Set());
   const [coverFailedUrls, setCoverFailedUrls] = useState(new Set());
 
-  // Favoritos y progreso persistente en IndexedDB
   const [favoriteRecord, setFavoriteRecord] = useState(null);
   const [pinningProgress, setPinningProgress] = useState(null);
   const [completedSections, setCompletedSections] = useState([]);
@@ -59,6 +64,7 @@ export default function GameDetail({ game: picked, onBack }) {
   useEffect(() => {
     setCoverFailedUrls(new Set());
     setPinningProgress(null);
+    setCoverPickerOpen(false);
     getFavorite(picked.url)
       .then((fav) => setFavoriteRecord(fav || null))
       .catch(() => setFavoriteRecord(null));
@@ -83,7 +89,7 @@ export default function GameDetail({ game: picked, onBack }) {
     const missingAnyMetric = game.metacritic_score == null || !game.hltb || !game.cover_art;
     const needsEnrich =
       !game.extras_loaded ||
-      game.extras_version !== 4 ||
+      game.extras_version !== 5 ||
       (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
 
     if (!needsEnrich) return;
@@ -118,7 +124,10 @@ export default function GameDetail({ game: picked, onBack }) {
       return;
     }
 
-    setPinningProgress({ done: 0, total: allItems.filter((i) => i.kind !== "video" && i.kind !== "external_web").length });
+    setPinningProgress({
+      done: 0,
+      total: allItems.filter((i) => i.kind !== "video" && i.kind !== "external_web").length,
+    });
     try {
       const savedFav = await pinGameToFavorites(game, (p) => {
         setPinningProgress({ done: p.done, total: p.total, current: p.current });
@@ -129,6 +138,27 @@ export default function GameDetail({ game: picked, onBack }) {
     } finally {
       setPinningProgress(null);
     }
+  };
+
+  const handleApplyCustomCover = async (newCoverUrl) => {
+    if (!game) return;
+    setCoverFailedUrls(new Set());
+    const updated = await applyCustomCoverArt(game, newCoverUrl);
+    qc.setQueryData(["game", picked.url], updated);
+  };
+
+  const handleApplyCustomMetacritic = async (customInput) => {
+    if (!game) return null;
+    const updated = await applyCustomMetacritic(game, customInput);
+    qc.setQueryData(["game", picked.url], updated);
+    return updated;
+  };
+
+  const handleApplyCustomHltb = async (customInput) => {
+    if (!game) return null;
+    const updated = await applyCustomHltb(game, customInput);
+    qc.setQueryData(["game", picked.url], updated);
+    return updated;
   };
 
   const handleToggleSectionCompleted = async (sectionIndex) => {
@@ -209,7 +239,7 @@ export default function GameDetail({ game: picked, onBack }) {
   const psConsole = detectPlayStationPlatform(game.platform || "");
   const extrasBusy = loadingExtras || refreshing;
 
-  const coverCandidates = [game.cover_art, game.cover, game.banner].filter(
+  const coverCandidates = [game.custom_cover_art, game.cover_art, game.cover, game.banner].filter(
     (u) => u && !coverFailedUrls.has(u),
   );
   const activeCoverSrc = coverCandidates[0] || game.banner || game.cover;
@@ -219,28 +249,43 @@ export default function GameDetail({ game: picked, onBack }) {
       <div>
         {back}
         <div className="grid gap-7 md:grid-cols-[1.08fr_1.92fr] md:items-center">
+          {/* Portada sin recuadro alrededor: clicable para elegir carátula en SteamGridDB o por URL */}
           <div className="flex items-center justify-center w-full max-w-[340px] mx-auto md:max-w-none md:h-full">
-            {activeCoverSrc ? (
-              <img
-                key={activeCoverSrc}
-                src={activeCoverSrc}
-                referrerPolicy="no-referrer"
-                onError={() => {
-                  setCoverFailedUrls((prev) => {
-                    const next = new Set(prev);
-                    next.add(activeCoverSrc);
-                    return next;
-                  });
-                }}
-                alt={`Carátula de ${game.title}`}
-                data-testid="game-cover"
-                className="w-full h-auto max-h-[460px] md:max-h-[510px] object-contain rounded-2xl drop-shadow-[0_18px_42px_rgba(0,0,0,0.82)] transition-opacity duration-300"
-              />
-            ) : (
-              <div className="flex min-h-[320px] w-full items-center justify-center p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-500">
-                {game.title}
-              </div>
-            )}
+            <button
+              type="button"
+              data-testid="cover-picker-trigger"
+              onClick={() => setCoverPickerOpen(true)}
+              title="Pulsa para elegir otra portada desde SteamGridDB o URL"
+              className="group relative flex w-full items-center justify-center focus:outline-none cursor-pointer"
+            >
+              {activeCoverSrc ? (
+                <>
+                  <img
+                    key={activeCoverSrc}
+                    src={activeCoverSrc}
+                    referrerPolicy="no-referrer"
+                    onError={() => {
+                      setCoverFailedUrls((prev) => {
+                        const next = new Set(prev);
+                        next.add(activeCoverSrc);
+                        return next;
+                      });
+                    }}
+                    alt={`Carátula de ${game.title}`}
+                    data-testid="game-cover"
+                    className="w-full h-auto max-h-[460px] md:max-h-[510px] object-contain rounded-2xl drop-shadow-[0_18px_42px_rgba(0,0,0,0.82)] transition-transform duration-300 group-hover:scale-[1.015]"
+                  />
+                  <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/50 bg-[#070a10]/85 px-3 py-1.5 text-xs font-semibold text-cyan-300 opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100">
+                    <ImagePlus className="h-3.5 w-3.5" /> Elegir portada
+                  </span>
+                </>
+              ) : (
+                <div className="flex min-h-[320px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-cyan-500/30 p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-400 hover:border-cyan-400 hover:text-cyan-300 transition-colors">
+                  <ImagePlus className="h-6 w-6 text-cyan-400" />
+                  <span>Elegir portada (SteamGridDB)</span>
+                </div>
+              )}
+            </button>
           </div>
 
           <div className="flex flex-col justify-between gap-4">
@@ -295,8 +340,8 @@ export default function GameDetail({ game: picked, onBack }) {
                   onClick={refresh}
                   disabled={refreshing}
                   data-testid="refresh-button"
-                  aria-label="Actualizar carátula, Metacritic, duración, trailer e imágenes"
-                  title="Actualizar carátula, Metacritic, duración, trailer e imágenes"
+                  aria-label="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
+                  title="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
                   className="flex items-center gap-2 rounded-full border border-cyan-500/40 px-4 py-2 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
                 >
                   <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
@@ -323,23 +368,30 @@ export default function GameDetail({ game: picked, onBack }) {
                 score={game.metacritic_score}
                 link={game.metacritic_link}
                 loading={extrasBusy}
+                customQuery={game.custom_metacritic_query || null}
+                onApplyCustom={handleApplyCustomMetacritic}
               />
             </div>
           </div>
         </div>
       </div>
 
-      <HltbDeck hltb={game.hltb} loading={extrasBusy} />
+      <HltbDeck
+        hltb={game.hltb}
+        loading={extrasBusy}
+        customQuery={game.custom_hltb_query || null}
+        onApplyCustom={handleApplyCustomHltb}
+      />
 
       <div className="grid gap-6 lg:grid-cols-[1.42fr_1fr]">
         <section>
           <h3 className="mb-3 flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
-            <SquarePlay className="h-3.5 w-3.5" /> Trailer / Gameplay en español
+            <SquarePlay className="h-3.5 w-3.5" /> Gameplay en español
           </h3>
           <div className="panel scanlines relative overflow-hidden aspect-video" data-testid="youtube-embed">
             {game.youtube_embed ? (
               <iframe
-                title="trailer"
+                title="gameplay"
                 src={game.youtube_embed}
                 className="absolute inset-0 h-full w-full"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
@@ -352,7 +404,7 @@ export default function GameDetail({ game: picked, onBack }) {
                 rel="noreferrer"
                 className="absolute inset-0 flex items-center justify-center text-sm text-cyan-300 hover:text-cyan-200"
               >
-                Buscar tráiler en YouTube →
+                Buscar gameplay en YouTube →
               </a>
             )}
           </div>
@@ -360,7 +412,6 @@ export default function GameDetail({ game: picked, onBack }) {
         <Gallery images={game.screenshots} title={game.title} />
       </div>
 
-      {/* Apartado de Trofeos PlayStation (PS5, o en su defecto PS4) con datos de trofeospsn.com */}
       {psConsole && (
         <TrophiesSection
           game={game}
@@ -383,7 +434,7 @@ export default function GameDetail({ game: picked, onBack }) {
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-300">
                   {game.is_catalog_only
-                    ? "Este título no figura todavía con guía escrita en Eliteguías, pero puedes consultar aquí su carátula, datos técnicos, Metacritic, duración HowLongToBeat, tráiler y trofeos PlayStation."
+                    ? "Este título no figura todavía con guía escrita en Eliteguías, pero puedes consultar aquí su carátula, datos técnicos, Metacritic, duración HowLongToBeat, gameplay y trofeos PlayStation."
                     : allItems.length > 0
                       ? "Esta entrada no dispone de capítulos propios redactados en texto, sino enlaces directos a una web externa o videoguía."
                       : "Esta ficha todavía no tiene secciones de guía redactadas."}
@@ -404,7 +455,6 @@ export default function GameDetail({ game: picked, onBack }) {
         </div>
       )}
 
-      {/* Buscador interno de texto dentro de toda la guía (Idea 5) */}
       {hasAnyTextSection && <GuideSearchBox game={game} onViewSection={setViewing} />}
 
       {(hasAnyTextSection || chosen.length > 0) && (
@@ -430,6 +480,13 @@ export default function GameDetail({ game: picked, onBack }) {
           <PdfViewer item={viewing} gameTitle={game.title} gameUrl={game.url} onClose={() => setViewing(null)} />
         </Suspense>
       )}
+
+      <CoverPickerModal
+        open={coverPickerOpen}
+        onClose={() => setCoverPickerOpen(false)}
+        game={game}
+        onSelectCover={handleApplyCustomCover}
+      />
 
       <Dialog open={!!viewingVideo} onOpenChange={(o) => !o && setViewingVideo(null)}>
         <DialogContent className="max-w-4xl p-0 overflow-hidden bg-black">

@@ -1,6 +1,6 @@
 # Guías Downloader
 
-Aplicación web progresiva (**PWA**) 100 % serverless alojada en **GitHub Pages** (`guias-downloader`) con almacenamiento local en **IndexedDB**. Permite buscar guías de videojuegos (+1300 títulos) en tiempo real, consultar puntuación de Metacritic, duración en HowLongToBeat, tráiler y galería, y descargar las secciones como **PDFs individuales en ZIP** o **unidas en un único PDF A4 continuo y vectorial** listo para imprimir.
+Aplicación web progresiva (**PWA**) 100 % serverless alojada en **GitHub Pages** (`guias-downloader`) con almacenamiento local en **IndexedDB**. Permite buscar guías de videojuegos (+1300 títulos) en tiempo real, consultar puntuación de Metacritic, duración en HowLongToBeat, gameplay y galería, y descargar las secciones como **PDFs individuales en ZIP** o **unidas en un único PDF A4 continuo y vectorial** listo para imprimir.
 
 ## Características principales
 

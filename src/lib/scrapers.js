@@ -419,37 +419,84 @@ export async function fetchMetacritic(title) {
   }
 }
 
+// Palabras excluidas para descartar trailers, teasers, anuncios comerciales o vídeos promocionales
+const PROMO_VIDEO_EXCLUDE_RE =
+  /\b(?:tr[aá]iler|trailers|teaser|promo|promocional|promotional|announcement|anuncio|reveal|commercial|tv\s*spot|spot\s+tv|launch\s+trailer|story\s+trailer|cinematic\s+trailer|accolades|pre-order|preorder|reserva|unboxing|soundtrack|\bost\b| Direct\b|State\s+of\s+Play|Showcase)\b/i;
+
+const GAMEPLAY_POSITIVE_RE =
+  /\b(?:gameplay|walkthrough|playthrough|longplay|let'?s\s+play|parte\s*1|part\s*1|gu[ií]a|sin\s+comentarios|no\s+commentary|primeros\s+minutos|first\s+minutes)\b/i;
+
 export function youtubeSearchUrl(title) {
-  return `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} trailer español`)}`;
+  return `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} gameplay español`)}`;
+}
+
+function isAcceptableGameplayVideo(videoTitle = "", durationSec = null) {
+  if (!videoTitle) return false;
+  if (PROMO_VIDEO_EXCLUDE_RE.test(videoTitle)) return false;
+  // Evitar Shorts / micro-teasers promocionales de menos de 2 minutos cuando conocemos la duración
+  if (typeof durationSec === "number" && durationSec > 0 && durationSec < 120) return false;
+  return true;
 }
 
 export async function fetchYoutube(title) {
   const link = youtubeSearchUrl(title);
-  // Piped API tiene CORS directo sin proxy (~150-300 ms)
-  try {
-    const q = encodeURIComponent(`${title} trailer español`);
-    const res = await fetch(`https://pipedapi.kavin.rocks/search?q=${q}&filter=videos`, {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const first = (data?.items || []).find((it) => it?.url?.includes("v="));
-      if (first) {
-        const vid = new URL(first.url, "https://www.youtube.com").searchParams.get("v");
-        if (vid) return { youtube_embed: `https://www.youtube.com/embed/${vid}`, youtube_link: link };
+  const searchQueries = [
+    `${title} gameplay español`,
+    `${title} gameplay walkthrough no commentary`,
+  ];
+
+  // 1) Piped API (CORS directo, incluye título y duración exacta de cada vídeo para filtrar trailers al 100%)
+  for (const sq of searchQueries) {
+    try {
+      const q = encodeURIComponent(sq);
+      const res = await fetch(`https://pipedapi.kavin.rocks/search?q=${q}&filter=videos`, {
+        signal: AbortSignal.timeout(4200),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const items = (data?.items || []).filter((it) => it?.url?.includes("v="));
+        const valid = items.filter((it) => isAcceptableGameplayVideo(it.title || "", it.duration));
+        // Priorizar los que además incluyan explícitamente "gameplay" / "walkthrough" en su título y duren >= 3 min
+        valid.sort((a, b) => {
+          const sa = (GAMEPLAY_POSITIVE_RE.test(a.title || "") ? 20 : 0) + ((a.duration || 0) >= 180 ? 10 : 0);
+          const sb = (GAMEPLAY_POSITIVE_RE.test(b.title || "") ? 20 : 0) + ((b.duration || 0) >= 180 ? 10 : 0);
+          return sb - sa;
+        });
+        const chosen = valid[0];
+        if (chosen) {
+          const vid = new URL(chosen.url, "https://www.youtube.com").searchParams.get("v");
+          if (vid) return { youtube_embed: `https://www.youtube.com/embed/${vid}`, youtube_link: link };
+        }
       }
+    } catch {
+      // continuar con respaldo HTML
     }
-  } catch {
-    // fallback a búsqueda HTML de YouTube
   }
 
+  // 2) Búsqueda HTML de YouTube analizando cada videoRenderer (id + título) para descartar trailers/promos
   try {
-    const html = await fetchText(link, { timeoutMs: 5500 });
-    const m = html.match(/"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"/);
-    if (m && m[1]) return { youtube_embed: `https://www.youtube.com/embed/${m[1]}`, youtube_link: link };
+    const html = await fetchText(link, { timeoutMs: 6500 });
+    const rendererRe = /"videoRenderer"\s*:\s*\{"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"[\s\S]{0,650}?"title"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"]+)"/g;
+    const candidates = [];
+    let m;
+    while ((m = rendererRe.exec(html)) !== null) {
+      const vid = m[1];
+      const vTitle = m[2] || "";
+      if (!isAcceptableGameplayVideo(vTitle, null)) continue;
+      const bonus = GAMEPLAY_POSITIVE_RE.test(vTitle) ? 1 : 0;
+      candidates.push({ vid, bonus });
+    }
+    candidates.sort((a, b) => b.bonus - a.bonus);
+    if (candidates.length > 0) {
+      return {
+        youtube_embed: `https://www.youtube.com/embed/${candidates[0].vid}`,
+        youtube_link: link,
+      };
+    }
   } catch {
     // ignore
   }
+
   return { youtube_embed: null, youtube_link: link };
 }
 

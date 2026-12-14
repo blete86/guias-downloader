@@ -1,4 +1,5 @@
-import { Building2, Calendar, Code2, Loader2, Monitor, Star } from "lucide-react";
+import { useState } from "react";
+import { Building2, Calendar, Code2, Edit3, Loader2, Monitor, RotateCcw, Search, Star, X } from "lucide-react";
 import { cn } from "../lib/utils";
 
 function InfoItem({ icon: Icon, label, value }) {
@@ -30,45 +31,162 @@ function scoreTone(score) {
   return "border-rose-500 text-rose-400 shadow-[0_0_18px_rgba(244,63,94,0.35)]";
 }
 
-export function MetacriticBadge({ score, link, loading = false }) {
+export function MetacriticBadge({ score, link, loading = false, customQuery = null, onApplyCustom }) {
   const has = typeof score === "number";
+  const [editing, setEditing] = useState(false);
+  const [inputVal, setInputVal] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+
+  const openEditor = () => {
+    setInputVal(customQuery || "");
+    setFeedback(null);
+    setEditing(true);
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!inputVal.trim() || saving || !onApplyCustom) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const updated = await onApplyCustom(inputVal.trim());
+      if (typeof updated?.metacritic_score === "number") {
+        setEditing(false);
+      } else {
+        setFeedback("No se encontró nota con ese nombre o URL. Prueba pegando la URL exacta de Metacritic.");
+      }
+    } catch (err) {
+      setFeedback(err?.message || "No se pudo consultar Metacritic.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleResetAuto = async () => {
+    if (saving || !onApplyCustom) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      await onApplyCustom("");
+      setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const busy = loading || saving;
+
   return (
-    <div className="panel p-5 flex items-center gap-4" data-testid="metacritic-badge">
-      <div
-        className={cn(
-          "flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border-2 font-heading text-2xl font-black",
-          has
-            ? scoreTone(score)
-            : loading
-              ? "border-cyan-500/40 text-cyan-400"
-              : "border-slate-600 text-slate-500",
-        )}
-      >
-        {has ? score : loading ? <Loader2 className="h-6 w-6 animate-spin" /> : "—"}
-      </div>
-      <div>
-        <p className="flex items-center gap-1.5 text-[11px] font-mono2 uppercase tracking-[0.25em] text-cyan-400">
-          <Star className="h-3 w-3" /> Metacritic
-        </p>
-        <p className="mt-1 text-sm text-slate-300">
-          {has
-            ? "Puntuación de la crítica"
-            : loading
-              ? "Consultando puntuación…"
-              : "Puntuación no disponible"}
-        </p>
-        {link && (
-          <a
-            href={link}
-            target="_blank"
-            rel="noreferrer"
-            data-testid="metacritic-link"
-            className="text-xs text-cyan-400 hover:text-cyan-300 underline underline-offset-2 mt-1 inline-block"
+    <div className="panel p-5 space-y-3" data-testid="metacritic-badge">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center gap-4 min-w-0">
+          <div
+            className={cn(
+              "flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border-2 font-heading text-2xl font-black",
+              has
+                ? scoreTone(score)
+                : busy
+                  ? "border-cyan-500/40 text-cyan-400"
+                  : "border-slate-600 text-slate-500",
+            )}
           >
-            Ver en Metacritic →
-          </a>
-        )}
+            {has ? score : busy ? <Loader2 className="h-6 w-6 animate-spin" /> : "—"}
+          </div>
+          <div className="min-w-0">
+            <p className="flex items-center gap-1.5 text-[11px] font-mono2 uppercase tracking-[0.25em] text-cyan-400">
+              <Star className="h-3 w-3" /> Metacritic
+              {customQuery && (
+                <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] tracking-normal text-cyan-300">
+                  Manual
+                </span>
+              )}
+            </p>
+            <p className="mt-1 text-sm text-slate-300">
+              {has
+                ? "Puntuación de la crítica"
+                : busy
+                  ? "Consultando puntuación…"
+                  : "Puntuación no disponible"}
+            </p>
+            <div className="mt-1 flex flex-wrap items-center gap-3">
+              {link && (
+                <a
+                  href={link}
+                  target="_blank"
+                  rel="noreferrer"
+                  data-testid="metacritic-link"
+                  className="text-xs text-cyan-400 hover:text-cyan-300 underline underline-offset-2"
+                >
+                  Ver en Metacritic →
+                </a>
+              )}
+              {onApplyCustom && !editing && !busy && (
+                <button
+                  type="button"
+                  data-testid="metacritic-custom-trigger"
+                  onClick={openEditor}
+                  className={cn(
+                    "inline-flex items-center gap-1 text-xs transition-colors",
+                    has
+                      ? "text-slate-400 hover:text-cyan-300"
+                      : "rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-0.5 font-semibold text-cyan-300 hover:bg-cyan-500/20",
+                  )}
+                >
+                  <Edit3 className="h-3 w-3" />
+                  {has ? "Cambiar nombre / URL" : "Indicar nombre o URL"}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       </div>
+
+      {editing && (
+        <form onSubmit={handleSubmit} className="border-t border-cyan-500/15 pt-3 space-y-2">
+          <label className="block text-[11px] text-slate-400">
+            Nombre en Metacritic (ej. <span className="text-slate-200">Dragon Quest I &amp; II HD-2D Remake</span>) o URL directa:
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              data-testid="metacritic-custom-input"
+              value={inputVal}
+              onChange={(e) => setInputVal(e.target.value)}
+              placeholder="Nombre del juego o https://www.metacritic.com/game/..."
+              className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+            />
+            <button
+              type="submit"
+              disabled={!inputVal.trim() || saving}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+            >
+              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+              Buscar
+            </button>
+            {customQuery && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleResetAuto}
+                title="Volver a detección automática"
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-2.5 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Auto
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="rounded-xl border border-slate-700 px-2.5 py-2 text-xs text-slate-400 hover:text-white"
+              aria-label="Cerrar"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {feedback && <p className="text-xs text-amber-300">{feedback}</p>}
+        </form>
+      )}
     </div>
   );
 }
@@ -79,23 +197,99 @@ const HLTB_ROWS = [
   { key: "completionist", label: "100%", color: "text-purple-500", bar: "bg-purple-600" },
 ];
 
-export function HltbDeck({ hltb, loading = false }) {
+export function HltbDeck({ hltb, loading = false, customQuery = null, onApplyCustom }) {
   const values = HLTB_ROWS.map((r) => hltb?.[r.key]).filter((v) => typeof v === "number");
   const max = values.length ? Math.max(...values) : 0;
+
+  const [editing, setEditing] = useState(false);
+  const [inputVal, setInputVal] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+
+  const openEditor = () => {
+    setInputVal(customQuery || "");
+    setFeedback(null);
+    setEditing(true);
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!inputVal.trim() || saving || !onApplyCustom) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const updated = await onApplyCustom(inputVal.trim());
+      const hasAny = HLTB_ROWS.some((r) => typeof updated?.hltb?.[r.key] === "number");
+      if (hasAny) {
+        setEditing(false);
+      } else {
+        setFeedback("No se encontraron tiempos con ese nombre. Prueba pegando la URL directa (howlongtobeat.com/game/ID).");
+      }
+    } catch (err) {
+      setFeedback(err?.message || "No se pudo consultar HowLongToBeat.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleResetAuto = async () => {
+    if (saving || !onApplyCustom) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      await onApplyCustom("");
+      setEditing(false);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const busy = loading || saving;
+
   return (
     <section>
-      <h3 className="mb-3 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
-        Duración · HowLongToBeat
-      </h3>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
+          <span>Duración · HowLongToBeat</span>
+          {customQuery && (
+            <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] tracking-normal text-cyan-300">
+              Manual
+            </span>
+          )}
+        </h3>
+        {onApplyCustom && values.length > 0 && !editing && !busy && (
+          <button
+            type="button"
+            data-testid="hltb-custom-trigger"
+            onClick={openEditor}
+            className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-cyan-300 transition-colors"
+          >
+            <Edit3 className="h-3 w-3" /> Cambiar nombre / URL
+          </button>
+        )}
+      </div>
+
       {values.length === 0 ? (
-        <div className="panel p-4 flex items-center gap-2.5 text-sm text-slate-400" data-testid="hltb-deck">
-          {loading ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
-              <span>Consultando duraciones en HowLongToBeat…</span>
-            </>
-          ) : (
-            <span className="text-slate-500">Duraciones no disponibles para este juego.</span>
+        <div className="panel p-4 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-400" data-testid="hltb-deck">
+          <div className="flex items-center gap-2.5">
+            {busy ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
+                <span>Consultando duraciones en HowLongToBeat…</span>
+              </>
+            ) : (
+              <span className="text-slate-500">Duraciones no disponibles para este juego.</span>
+            )}
+          </div>
+          {onApplyCustom && !editing && !busy && (
+            <button
+              type="button"
+              data-testid="hltb-custom-trigger"
+              onClick={openEditor}
+              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+            >
+              <Edit3 className="h-3 w-3" /> Indicar nombre o URL
+            </button>
           )}
         </div>
       ) : (
@@ -116,6 +310,50 @@ export function HltbDeck({ hltb, loading = false }) {
             );
           })}
         </div>
+      )}
+
+      {editing && (
+        <form onSubmit={handleSubmit} className="panel mt-3 p-4 space-y-2">
+          <label className="block text-xs text-slate-400">
+            Nombre en HowLongToBeat (ej. <span className="text-slate-200">Dragon Quest I &amp; II HD-2D Remake</span>) o URL directa (<code className="text-cyan-300">https://howlongtobeat.com/game/...</code>):
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              data-testid="hltb-custom-input"
+              value={inputVal}
+              onChange={(e) => setInputVal(e.target.value)}
+              placeholder="Nombre en inglés/oficial o https://howlongtobeat.com/game/12345"
+              className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+            />
+            <button
+              type="submit"
+              disabled={!inputVal.trim() || saving}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+            >
+              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+              Buscar
+            </button>
+            {customQuery && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleResetAuto}
+                className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Auto
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEditing(false)}
+              className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
+            >
+              Cancelar
+            </button>
+          </div>
+          {feedback && <p className="text-xs text-amber-300">{feedback}</p>}
+        </form>
       )}
     </section>
   );

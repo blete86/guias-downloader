@@ -42,7 +42,9 @@ export { preloadPdfFonts };
 import {
   buildCatalogOnlyGame,
   resolveGameCoverArt,
+  resolveHltbByCustomInput,
   resolveHltbData,
+  resolveMetacriticByCustomInput,
   resolveMetacriticData,
   resolveWikidataGameIds,
   searchUniversalGamesCatalog,
@@ -560,7 +562,7 @@ async function buildBundledEliteguiasGame(bundleUrl, fallbackName = "") {
     metacritic_score: null,
     metacritic_link: null,
     youtube_embed: null,
-    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${combinedTitle} trailer español`)}`,
+    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${combinedTitle} gameplay español`)}`,
     hltb: null,
     screenshots: [],
     extras_loaded: false,
@@ -577,12 +579,10 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     throw new Error("La URL debe pertenecer a una guía válida o ficha del catálogo");
   }
 
-  if (!refresh) {
-    const cached = await getCachedGame(cleanUrl);
-    if (cached && !hasMojibake(cached.title)) {
-      recordRecentGame(cached).catch(() => {});
-      return cached;
-    }
+  const previousCached = await getCachedGame(cleanUrl).catch(() => null);
+  if (!refresh && previousCached && !hasMojibake(previousCached.title)) {
+    recordRecentGame(previousCached).catch(() => {});
+    return previousCached;
   }
 
   let baseGame;
@@ -599,7 +599,7 @@ export async function getGame(url, refresh = false, fallbackName = "") {
       metacritic_score: null,
       metacritic_link: null,
       youtube_embed: null,
-      youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${game.title} trailer español`)}`,
+      youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${game.title} gameplay español`)}`,
       hltb: null,
       screenshots: [],
       extras_loaded: false,
@@ -607,6 +607,18 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     };
   }
 
+  if (previousCached) {
+    if (previousCached.custom_cover_art) {
+      baseGame.custom_cover_art = previousCached.custom_cover_art;
+      baseGame.cover_art = previousCached.custom_cover_art;
+    }
+    if (previousCached.custom_metacritic_query) {
+      baseGame.custom_metacritic_query = previousCached.custom_metacritic_query;
+    }
+    if (previousCached.custom_hltb_query) {
+      baseGame.custom_hltb_query = previousCached.custom_hltb_query;
+    }
+  }
   await saveCachedGame(baseGame);
   recordRecentGame(baseGame).catch(() => {});
   return baseGame;
@@ -639,17 +651,26 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     }),
     wdPromise.then(async (wdInfo) => {
       await Promise.allSettled([
-        resolveGameCoverArt(baseGame, wdInfo).then((coverArt) => {
+        (baseGame.custom_cover_art
+          ? Promise.resolve(baseGame.custom_cover_art)
+          : resolveGameCoverArt(baseGame, wdInfo)
+        ).then((coverArt) => {
           if (coverArt) {
             applyPatch({ cover_art: coverArt });
           }
         }),
-        resolveMetacriticData(title, releaseText, wdInfo).then((meta) => {
+        (baseGame.custom_metacritic_query
+          ? resolveMetacriticByCustomInput(baseGame.custom_metacritic_query)
+          : resolveMetacriticData(title, releaseText, wdInfo)
+        ).then((meta) => {
           if (meta && (meta.metacritic_score != null || meta.metacritic_link)) {
             applyPatch(meta);
           }
         }),
-        resolveHltbData(title, releaseText, wdInfo).then((hltb) => {
+        (baseGame.custom_hltb_query
+          ? resolveHltbByCustomInput(baseGame.custom_hltb_query).then((r) => r?.hltb || null)
+          : resolveHltbData(title, releaseText, wdInfo)
+        ).then((hltb) => {
           if (hltb) {
             applyPatch({ hltb });
           }
@@ -661,7 +682,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
   current = {
     ...current,
     extras_loaded: true,
-    extras_version: 4,
+    extras_version: 5,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
@@ -1061,4 +1082,93 @@ export async function searchInsideGameGuide(game, rawQuery, onProgress) {
 
   matches.sort((a, b) => (b.inTitle ? 1 : 0) - (a.inTitle ? 1 : 0) || b.occurrences - a.occurrences || a.item.index - b.item.index);
   return matches;
+}
+
+
+// ---------------- Sobrescrituras manuales (Metacritic, HLTB y Portada)
+async function persistUpdatedGameEverywhere(updatedGame) {
+  await saveCachedGame(updatedGame);
+  recordRecentGame(updatedGame).catch(() => {});
+  const fav = await getFavorite(updatedGame.url).catch(() => null);
+  if (fav) {
+    await saveFavorite({
+      ...fav,
+      name: updatedGame.title || fav.name,
+      cover: updatedGame.custom_cover_art || updatedGame.cover_art || updatedGame.cover || updatedGame.banner || fav.cover,
+      platform: updatedGame.platform || fav.platform,
+      metacritic_score: updatedGame.metacritic_score ?? fav.metacritic_score,
+      hltb_main: updatedGame.hltb?.main ?? fav.hltb_main,
+    }).catch(() => {});
+  }
+  return updatedGame;
+}
+
+export async function applyCustomMetacritic(game, customInput) {
+  if (!game?.url) throw new Error("Juego no válido");
+  const clean = (customInput || "").trim();
+  let updated;
+  if (!clean) {
+    const wdInfo = await resolveWikidataGameIds(game.title, game.release || "");
+    const autoMeta = await resolveMetacriticData(game.title, game.release || "", wdInfo);
+    updated = {
+      ...game,
+      metacritic_score: autoMeta?.metacritic_score ?? null,
+      metacritic_link: autoMeta?.metacritic_link ?? null,
+      custom_metacritic_query: null,
+    };
+  } else {
+    const res = await resolveMetacriticByCustomInput(clean);
+    updated = {
+      ...game,
+      metacritic_score: res.metacritic_score,
+      metacritic_link: res.metacritic_link,
+      custom_metacritic_query: clean,
+    };
+  }
+  return persistUpdatedGameEverywhere(updated);
+}
+
+export async function applyCustomHltb(game, customInput) {
+  if (!game?.url) throw new Error("Juego no válido");
+  const clean = (customInput || "").trim();
+  let updated;
+  if (!clean) {
+    const wdInfo = await resolveWikidataGameIds(game.title, game.release || "");
+    const autoHltb = await resolveHltbData(game.title, game.release || "", wdInfo);
+    updated = {
+      ...game,
+      hltb: autoHltb,
+      custom_hltb_query: null,
+    };
+  } else {
+    const res = await resolveHltbByCustomInput(clean);
+    updated = {
+      ...game,
+      hltb: res.hltb,
+      custom_hltb_query: clean,
+    };
+  }
+  return persistUpdatedGameEverywhere(updated);
+}
+
+export async function applyCustomCoverArt(game, coverUrl) {
+  if (!game?.url) throw new Error("Juego no válido");
+  const clean = (coverUrl || "").trim();
+  let updated;
+  if (!clean) {
+    const wdInfo = await resolveWikidataGameIds(game.title, game.release || "");
+    const autoCover = await resolveGameCoverArt(game, wdInfo);
+    updated = {
+      ...game,
+      custom_cover_art: null,
+      cover_art: autoCover || null,
+    };
+  } else {
+    updated = {
+      ...game,
+      custom_cover_art: clean,
+      cover_art: clean,
+    };
+  }
+  return persistUpdatedGameEverywhere(updated);
 }

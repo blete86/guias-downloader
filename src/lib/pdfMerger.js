@@ -78,12 +78,24 @@ export async function validateSectionPdfs(rawEntries, onProgress) {
       const wordList = text.match(/[\p{L}\p{N}_]+/gu) || [];
       f._text = text;
       f._numPages = numPages;
+      const isVideoOrWeb =
+        f.item?.kind === "video" ||
+        text.includes("RECURSO EN VÍDEO") ||
+        text.includes("RECURSO WEB EXTERNO") ||
+        (wordList.length < 60 && (text.includes("VÍDEO ENLAZADO:") || f.item?.kind === "external_web"));
+
       if (numPages === 0) {
-        problems.push({ filename: f.filename, reason: "0 páginas" });
+        problems.push({ filename: f.filename, reason: "0 páginas", nonText: false });
+      } else if (isVideoOrWeb) {
+        problems.push({
+          filename: f.filename,
+          reason: "Enlace a vídeo o web externa (sin guía de texto para imprimir)",
+          nonText: true,
+        });
       } else if (text.includes("Contenido no disponible") && wordList.length < 60) {
-        problems.push({ filename: f.filename, reason: "«Contenido no disponible.»" });
+        problems.push({ filename: f.filename, reason: "«Contenido no disponible.»", nonText: false });
       } else if (wordList.length < 60) {
-        problems.push({ filename: f.filename, reason: `casi sin texto (${wordList.length} palabras)` });
+        problems.push({ filename: f.filename, reason: `casi sin texto (${wordList.length} palabras)`, nonText: false });
       }
     } catch (err) {
       problems.push({ filename: f.filename, reason: `PDF ilegible: ${err?.message || "error"}` });

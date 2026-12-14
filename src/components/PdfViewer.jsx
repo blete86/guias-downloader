@@ -7,7 +7,7 @@ import { apiErrorMessage, fetchPdfBlob, triggerDownload } from "../lib/api";
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerSrc;
 
-export default function PdfViewer({ item, gameTitle, onClose }) {
+export default function PdfViewer({ item, gameTitle, gameUrl = "", onClose }) {
   const containerRef = useRef(null);
   const [blobUrl, setBlobUrl] = useState(null);
   const [error, setError] = useState(null);
@@ -25,7 +25,7 @@ export default function PdfViewer({ item, gameTitle, onClose }) {
 
     (async () => {
       try {
-        const blob = await fetchPdfBlob(item.url, item.filename, true, gameTitle);
+        const blob = await fetchPdfBlob(item.url, item.filename, true, gameTitle, gameUrl);
         if (cancelled) return;
         url = URL.createObjectURL(blob);
         setBlobUrl(url);
@@ -66,7 +66,7 @@ export default function PdfViewer({ item, gameTitle, onClose }) {
       if (task && typeof task.destroy === "function") task.destroy().catch(() => {});
       if (url) URL.revokeObjectURL(url);
     };
-  }, [item, gameTitle, attempt]);
+  }, [item, gameTitle, gameUrl, attempt]);
 
   return (
     <Dialog open={!!item} onOpenChange={(o) => !o && onClose()}>

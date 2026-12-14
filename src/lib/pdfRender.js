@@ -1,7 +1,7 @@
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import { fetchImageForPdf, fetchText, repairMojibake } from "./http";
-import { parseHtml } from "./scrapers";
+import { classifySectionLink, extractYoutubeIdFromUrl, parseHtml } from "./scrapers";
 
 export const PW = 595.276;
 export const PH = 841.89;
@@ -118,6 +118,44 @@ export function cleanAndExtractRoot(pageHtml, url) {
     : doc.querySelector("article") || doc.querySelector("main") || doc.querySelector("#content") || doc.querySelector(".content");
   if (!root) root = doc.body || doc.documentElement;
 
+  // Antes de limpiar etiquetas, transformar iframes de vídeo (YouTube/Vimeo/Twitch) en miniatura + enlace visible en el PDF
+  let embeddedVideosCount = 0;
+  for (const ifr of Array.from(root.querySelectorAll("iframe[src]"))) {
+    let rawSrc = (ifr.getAttribute("src") || "").trim();
+    if (rawSrc.startsWith("//")) rawSrc = `https:${rawSrc}`;
+    const ytId = extractYoutubeIdFromUrl(rawSrc);
+    if (ytId) {
+      embeddedVideosCount += 1;
+      const box = doc.createElement("div");
+      box.className = "quote";
+      const pTitle = doc.createElement("div");
+      pTitle.textContent = "VÍDEO ENLAZADO:";
+      const pUrl = doc.createElement("div");
+      pUrl.textContent = `https://www.youtube.com/watch?v=${ytId}`;
+      box.appendChild(pTitle);
+      box.appendChild(pUrl);
+
+      const pImg = doc.createElement("p");
+      const thumb = doc.createElement("img");
+      thumb.setAttribute("src", `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
+      thumb.setAttribute("width", "360");
+      pImg.appendChild(thumb);
+
+      ifr.replaceWith(pImg, box);
+    } else if (/twitch\.tv|vimeo\.com|dailymotion\.com/i.test(rawSrc)) {
+      embeddedVideosCount += 1;
+      const box = doc.createElement("div");
+      box.className = "quote";
+      const pTitle = doc.createElement("div");
+      pTitle.textContent = "VÍDEO EXTERNO:";
+      const pUrl = doc.createElement("div");
+      pUrl.textContent = rawSrc;
+      box.appendChild(pTitle);
+      box.appendChild(pUrl);
+      ifr.replaceWith(box);
+    }
+  }
+
   for (const sel of REMOVE_TAGS) {
     for (const el of Array.from(root.querySelectorAll(sel))) el.remove();
   }
@@ -148,7 +186,7 @@ export function cleanAndExtractRoot(pageHtml, url) {
     h1.textContent = pageTitle;
     root.prepend(h1);
   }
-  return { root, pageTitle };
+  return { root, pageTitle, embeddedVideosCount };
 }
 
 function collectInlineRuns(node, style = { bold: false, italic: false, link: false }, out = []) {
@@ -331,14 +369,70 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
 }
 
 export async function renderSectionPdfBytes(url, sectionFilename = "seccion", gameTitle = "", forceRefresh = false) {
-  if (forceRefresh) evictSectionHtmlCache(url);
-  const [html] = await Promise.all([fetchSectionHtmlCached(url, forceRefresh), preloadPdfFonts()]);
-  const { root } = cleanAndExtractRoot(html, url);
-  const blocks = parseDomBlocks(root);
+  const linkMeta = classifySectionLink(url, sectionFilename);
+  let blocks = [];
+  let wordCount = 0;
+  let extractedPlainText = "";
+  let hasUnavailableText = false;
+  let isNonTextResource = false;
 
-  const plainText = (root.textContent || "").replace(/\s+/g, " ").trim();
-  const wordCount = (plainText.match(/[\p{L}\p{N}_]+/gu) || []).length;
-  const hasUnavailableText = plainText.includes("Contenido no disponible");
+  if (linkMeta.kind === "video") {
+    await preloadPdfFonts();
+    isNonTextResource = true;
+    blocks = [
+      { type: "h1", text: gameTitle ? `Guía ${gameTitle}` : sectionFilename },
+      { type: "h2", text: sectionFilename.replace(/^\d+\s*-\s*/, "") },
+      ...(linkMeta.youtubeId
+        ? [{ type: "img", src: `https://i.ytimg.com/vi/${linkMeta.youtubeId}/hqdefault.jpg`, attrW: 360 }]
+        : []),
+      {
+        type: "quote",
+        paragraphs: [
+          [{ text: "RECURSO EN VÍDEO (SIN GUÍA DE TEXTO):", bold: true, italic: false, link: false }],
+          [{ text: `Este apartado enlaza directamente a un vídeo en ${linkMeta.host}: `, bold: false, italic: false, link: false }, { text: url, bold: false, italic: false, link: true }],
+        ],
+      },
+    ];
+    wordCount = 25;
+  } else {
+    if (forceRefresh) evictSectionHtmlCache(url);
+    let html = "";
+    try {
+      [html] = await Promise.all([fetchSectionHtmlCached(url, forceRefresh), preloadPdfFonts()]);
+    } catch (err) {
+      // Si es una web externa que bloquea scraping (ej. SPA con Cloudflare/JS), generar ficha de referencia con su enlace en vez de romper
+      if (linkMeta.kind === "external_web") {
+        await preloadPdfFonts();
+        isNonTextResource = true;
+        blocks = [
+          { type: "h1", text: gameTitle ? `Guía ${gameTitle}` : sectionFilename },
+          { type: "h2", text: sectionFilename.replace(/^\d+\s*-\s*/, "") },
+          {
+            type: "quote",
+            paragraphs: [
+              [{ text: "RECURSO WEB EXTERNO:", bold: true, italic: false, link: false }],
+              [{ text: `Este apartado enlaza a una web externa (${linkMeta.host}) que debe consultarse en el navegador: `, bold: false, italic: false, link: false }, { text: url, bold: false, italic: false, link: true }],
+            ],
+          },
+        ];
+        wordCount = 25;
+      } else {
+        throw err;
+      }
+    }
+
+    if (html) {
+      const { root, embeddedVideosCount } = cleanAndExtractRoot(html, url);
+      blocks = parseDomBlocks(root);
+      const plainText = (root.textContent || "").replace(/\s+/g, " ").trim();
+      extractedPlainText = plainText;
+      wordCount = (plainText.match(/[\p{L}\p{N}_]+/gu) || []).length;
+      hasUnavailableText = plainText.includes("Contenido no disponible");
+      if (wordCount < 60 && (embeddedVideosCount > 0 || linkMeta.kind === "external_web")) {
+        isNonTextResource = true;
+      }
+    }
+  }
 
   if (!blocks.length || blocks[0].type !== "h1") {
     const headerTitle = gameTitle ? `Guía ${gameTitle}` : sectionFilename.replace(/^\d+\s*-\s*/, "");
@@ -581,5 +675,16 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
   }
 
   const pdfBytes = await pdfDoc.save({ useObjectStreams: true });
-  return { pdfBytes, pageCount: pdfDoc.getPageCount(), wordCount, hasUnavailableText };
+  return { pdfBytes, plainText: extractedPlainText, pageCount: pdfDoc.getPageCount(), wordCount, hasUnavailableText, isNonTextResource };
+}
+
+
+/**
+ * Extrae únicamente el texto limpio de un capítulo (sin descargar imágenes ni renderizar PDF)
+ * para que el buscador interno dentro de la guía pueda indexar 30-50 capítulos en pocos segundos.
+ */
+export async function fetchSectionPlainTextOnly(url) {
+  const html = await fetchSectionHtmlCached(url, false);
+  const { root } = cleanAndExtractRoot(html, url);
+  return (root.textContent || "").replace(/\s+/g, " ").trim();
 }

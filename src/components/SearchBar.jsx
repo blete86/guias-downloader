@@ -150,10 +150,25 @@ export default function SearchBar({ onSelect }) {
                           : "text-slate-300 hover:bg-cyan-500/10",
                       )}
                     >
-                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-400">
+                      <span
+                        className={cn(
+                          "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
+                          r.hasGuide === false
+                            ? "bg-amber-500/15 text-amber-400"
+                            : "bg-cyan-500/10 text-cyan-400",
+                        )}
+                      >
                         <Gamepad2 className="h-4 w-4" />
                       </span>
-                      <span className="truncate">{r.name}</span>
+                      <span className="min-w-0 flex-1 truncate">
+                        {r.name}
+                        {r.year ? <span className="ml-1.5 text-xs text-slate-500">({r.year})</span> : null}
+                      </span>
+                      {r.hasGuide === false && (
+                        <span className="shrink-0 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
+                          Sin guía · Ficha
+                        </span>
+                      )}
                     </button>
                   </li>
                 ))}

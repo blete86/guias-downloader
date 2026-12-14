@@ -15,7 +15,7 @@ import { safeFilename } from "../lib/utils";
 
 const PDF_AUTO_ZIP_THRESHOLD_MB = 30; // Si el PDF único supera 30 MB, se comprime dentro de un .zip
 
-export default function DownloadAll({ items, title }) {
+export default function DownloadAll({ items, title, gameUrl = "" }) {
   const count = items.length;
   const [choiceOpen, setChoiceOpen] = useState(false);
   const [zipPartMaxMb, setZipPartMaxMb] = useState(50); // Tamaño máx. por parte del ZIP (MB); 0 = sin dividir
@@ -56,6 +56,7 @@ export default function DownloadAll({ items, title }) {
       if (f.url) problemUrls.add(f.url);
     }
     for (const p of contentProblems) {
+      if (p.nonText) continue; // No regenerar si es un enlace a vídeo o web externa sin texto
       const match = currentPdfs.find((x) => x.filename === p.filename);
       if (match?.url) problemUrls.add(match.url);
     }
@@ -80,6 +81,7 @@ export default function DownloadAll({ items, title }) {
       try {
         const fresh = await getOrCreateSectionPdf(it.url, name, {
           gameTitle: title,
+          gameUrl,
           forceRefresh: true,
         });
         byUrl.set(it.url, {
@@ -110,8 +112,11 @@ export default function DownloadAll({ items, title }) {
     setDownloadParts([]);
     setState({ phase: "running", current: "Generando apartados en PDF…", done: 0, total: count });
     try {
-      let { pdfs, failed } = await generateSelectedSectionPdfs(items, title, (p) =>
-        setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+      let { pdfs, failed } = await generateSelectedSectionPdfs(
+        items,
+        title,
+        (p) => setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+        { gameUrl },
       );
 
       if (failed.length > 0) {
@@ -189,15 +194,18 @@ export default function DownloadAll({ items, title }) {
     setDownloadParts([]);
     setState({ phase: "running", current: "Generando apartados seleccionados…", done: 0, total: count });
     try {
-      let { pdfs, failed } = await generateSelectedSectionPdfs(items, title, (p) =>
-        setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+      let { pdfs, failed } = await generateSelectedSectionPdfs(
+        items,
+        title,
+        (p) => setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
+        { gameUrl },
       );
 
       let check = await validateSectionPdfs(pdfs, (p) =>
         setState({ phase: "running", current: p.current, done: p.done, total: p.total }),
       );
 
-      if (failed.length > 0 || check.problems.length > 0) {
+      if (failed.length > 0 || check.problems.some((p) => !p.nonText)) {
         const healed = await healProblematicPdfs(check.files, failed, check.problems);
         pdfs = healed.pdfs;
         failed = healed.stillFailed;

@@ -783,3 +783,162 @@ export async function resolveGameCoverArt(baseGame, wdInfo = null) {
 
   return null;
 }
+
+
+// ============================================ CATÁLOGO UNIVERSAL (SIN GUÍA)
+
+function claimAllLabelsFromIds(entitiesMap, ids) {
+  const out = [];
+  for (const id of ids) {
+    const ent = entitiesMap?.[id];
+    const lbl = ent?.labels?.es?.value || ent?.labels?.en?.value;
+    if (lbl && !out.includes(lbl)) out.push(lbl);
+  }
+  return out;
+}
+
+/**
+ * Busca videojuegos en el catálogo universal (Wikidata API directa con CORS nativo origin=*, ~150 ms)
+ * para mostrar resultados en el buscador de inicio incluso cuando el juego NO tiene guía en Eliteguías
+ * (ej. lanzamientos nuevos, indies o juegos con trofeos en trofeospsn.com pero sin guía escrita).
+ */
+export async function searchUniversalGamesCatalog(queryText, existingNamesSet = new Set()) {
+  const q = (queryText || "").trim();
+  if (q.length < 2) return [];
+
+  try {
+    const searchEndpoint = (lang) =>
+      `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(
+        q,
+      )}&language=${lang}&uselang=${lang}&limit=8&format=json&origin=*`;
+
+    const [esRes, enRes] = await Promise.allSettled([
+      fetch(searchEndpoint("es"), { signal: AbortSignal.timeout(4500) }).then((r) => r.json()),
+      fetch(searchEndpoint("en"), { signal: AbortSignal.timeout(4500) }).then((r) => r.json()),
+    ]);
+
+    const qids = [];
+    for (const r of [esRes, enRes]) {
+      if (r.status === "fulfilled" && Array.isArray(r.value?.search)) {
+        for (const it of r.value.search) {
+          if (it?.id && !qids.includes(it.id)) qids.push(it.id);
+        }
+      }
+    }
+    if (!qids.length) return [];
+
+    const entUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qids
+      .slice(0, 10)
+      .join("|")}&props=labels|descriptions|claims&languages=es|en&format=json&origin=*`;
+    const entData = await fetch(entUrl, { signal: AbortSignal.timeout(5000) }).then((r) => r.json());
+    const entities = Object.values(entData?.entities || {}).filter(isVideoGameEntity);
+
+    const results = [];
+    for (const ent of entities) {
+      const name = ent?.labels?.es?.value || ent?.labels?.en?.value;
+      if (!name) continue;
+      const normName = normalize(name);
+      if (existingNamesSet.has(normName)) continue;
+      existingNamesSet.add(normName);
+
+      const years = claimPublicationYears(ent);
+      const year = years.length ? Math.min(...years) : null;
+      results.push({
+        name,
+        url: `catalog://wikidata/${ent.id}`,
+        slug: buildMetacriticSlug(name) || ent.id.toLowerCase(),
+        qid: ent.id,
+        year,
+        hasGuide: false,
+      });
+    }
+    return results.slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Construye la ficha base completa de un juego del catálogo universal que no está en Eliteguías,
+ * resolviendo plataforma, desarrollador, distribuidor y fecha de lanzamiento desde Wikidata.
+ */
+export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
+  const qidMatch = String(catalogUrl || "").match(/wikidata\/(Q\d+)/i);
+  const qid = qidMatch ? qidMatch[1].toUpperCase() : null;
+  if (!qid) {
+    throw new Error("Identificador de juego no válido.");
+  }
+
+  const entUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=labels|descriptions|claims|sitelinks&sitefilter=enwiki|eswiki&languages=es|en&format=json&origin=*`;
+  const entData = await fetch(entUrl, { signal: AbortSignal.timeout(6000) }).then((r) => r.json());
+  const ent = entData?.entities?.[qid];
+  if (!ent) throw new Error("No se pudo cargar la ficha del juego.");
+
+  const title = ent?.labels?.es?.value || ent?.labels?.en?.value || fallbackName || qid;
+  const platformIds = claimAllEntityIds(ent, "P400");
+  const devIds = claimAllEntityIds(ent, "P178");
+  const pubIds = claimAllEntityIds(ent, "P123");
+  const linkedIds = Array.from(new Set([...platformIds, ...devIds, ...pubIds])).slice(0, 35);
+
+  let linkedEntities = {};
+  if (linkedIds.length > 0) {
+    try {
+      const lblUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${linkedIds.join(
+        "|",
+      )}&props=labels&languages=es|en&format=json&origin=*`;
+      const lblData = await fetch(lblUrl, { signal: AbortSignal.timeout(5000) }).then((r) => r.json());
+      linkedEntities = lblData?.entities || {};
+    } catch {
+      // opcional
+    }
+  }
+
+  const platforms = claimAllLabelsFromIds(linkedEntities, platformIds);
+  const developers = claimAllLabelsFromIds(linkedEntities, devIds);
+  const publishers = claimAllLabelsFromIds(linkedEntities, pubIds);
+  const years = claimPublicationYears(ent);
+  const releaseYear = years.length ? String(Math.min(...years)) : null;
+
+  // Buscar capturas en Steam si tiene Steam App ID (P1733)
+  let screenshots = [];
+  const steamAppId = claimFirstString(ent, "P1733");
+  if (steamAppId) {
+    try {
+      const stRaw = await fetchExternalResource(
+        `https://store.steampowered.com/api/appdetails?appids=${steamAppId}&filters=screenshots`,
+        { timeoutMs: 7000, allowShort: true },
+      );
+      const stJson = JSON.parse(stRaw);
+      const shots = stJson?.[steamAppId]?.data?.screenshots || [];
+      screenshots = shots.slice(0, 6).map((s) => s.path_thumbnail || s.path_full).filter(Boolean);
+    } catch {
+      // opcional
+    }
+  }
+
+  const slug = buildMetacriticSlug(title) || qid.toLowerCase();
+  return {
+    url: `catalog://wikidata/${qid}`,
+    qid,
+    slug,
+    title,
+    platform: platforms.join(", ") || null,
+    developer: developers.join(", ") || null,
+    publisher: publishers.join(", ") || null,
+    release: releaseYear,
+    banner: null,
+    cover: null,
+    cover_art: null,
+    sections: [],
+    has_text_guide: false,
+    is_catalog_only: true,
+    metacritic_score: null,
+    metacritic_link: null,
+    youtube_embed: null,
+    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${title} trailer español`)}`,
+    hltb: null,
+    screenshots,
+    extras_loaded: false,
+    cached_at: new Date().toISOString(),
+  };
+}

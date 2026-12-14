@@ -1,24 +1,58 @@
 import JSZip from "jszip";
 import {
+  countCachedPdfsForGame,
+  deleteCachedPdf,
+  getAllFavorites,
   getAllGuidesIndex,
+  getAllProgressMap,
+  getAllRecentGames,
   getCachedGame,
   getCachedPdf,
+  getCachedTrophies,
+  getFavorite,
+  getGameProgress,
   getMeta,
+  getSectionText,
+  recordRecentGame,
+  removeFavorite,
+  removeRecentGame,
   saveCachedGame,
-  deleteCachedPdf,
   saveCachedPdf,
+  saveCachedTrophies,
+  saveFavorite,
+  saveGameProgress,
   saveGuidesIndex,
+  saveSectionText,
   upsertGuidesEntries,
 } from "./db";
+export {
+  countCachedPdfsForGame,
+  getAllFavorites,
+  getAllProgressMap,
+  getAllRecentGames,
+  getFavorite,
+  getGameProgress,
+  removeFavorite,
+  removeRecentGame,
+  saveGameProgress,
+};
 import { fetchText, hasMojibake, resetProxyCooldowns } from "./http";
-import { fetchSectionHtmlCached, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
+import { fetchSectionHtmlCached, fetchSectionPlainTextOnly, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
 import {
+  buildCatalogOnlyGame,
   resolveGameCoverArt,
   resolveHltbData,
   resolveMetacriticData,
   resolveWikidataGameIds,
+  searchUniversalGamesCatalog,
 } from "./gameExtras";
+import {
+  detectPlayStationPlatform,
+  fetchSingleTrophyHowTo,
+  fetchTrofeosPsnGuide,
+} from "./trofeosPsn";
+export { detectPlayStationPlatform, fetchSingleTrophyHowTo };
 import {
   ELITEGUIAS_BASE,
   fetchYoutube,
@@ -275,37 +309,37 @@ export async function searchGames(q) {
 
   await initMemoryIndex();
 
-  // Si el índice completo aún no está descargado, descargar AL INSTANTE la letra exacta que busca el usuario (1 petición en <0.5s)
   if (!isIndexComplete) {
     const firstChar = term[0];
     const primaryLetter = /^[a-z]$/.test(firstChar) ? firstChar : "0";
     const needed = [];
 
-    if (!fetchedLetters.has(primaryLetter)) {
-      needed.push(primaryLetter);
-    }
-    // Muchos juegos se listan bajo "The ..." (ej. "zelda" -> "The Legend of Zelda", "witcher" -> "The Witcher")
-    if (
-      term.length >= 3 &&
-      !term.startsWith("the ") &&
-      primaryLetter !== "t" &&
-      !fetchedLetters.has("t")
-    ) {
+    if (!fetchedLetters.has(primaryLetter)) needed.push(primaryLetter);
+    if (term.length >= 3 && !term.startsWith("the ") && primaryLetter !== "t" && !fetchedLetters.has("t")) {
       needed.push("t");
     }
 
     if (needed.length > 0) {
-      const settled = await Promise.allSettled(needed.map((l) => ensureLetterFetched(l)));
-      // Si fallaron todas las letras pedidas y no tenemos nada en memoria, propagar el error para mostrarlo en la UI
-      if (memoryIndex.size === 0 && settled.every((r) => r.status === "rejected")) {
-        throw settled[0].reason || new Error("No se pudo consultar el catálogo de guías.");
-      }
+      await Promise.allSettled(needed.map((l) => ensureLetterFetched(l)));
     }
-
     startBackgroundIndexSync();
   }
 
-  return filterMemoryIndex(term);
+  const guideMatches = filterMemoryIndex(term).map((item) => ({
+    ...item,
+    hasGuide: true,
+  }));
+
+  // Si la consulta tiene >= 3 letras y no hay coincidencia exacta o hay pocos resultados en la web de guías,
+  // buscar también en el catálogo universal de videojuegos para que aparezcan juegos aunque no tengan guía escrita.
+  const hasExactGuide = guideMatches.some((g) => normalize(g.name) === term);
+  if (term.length >= 3 && (!hasExactGuide || guideMatches.length < 6)) {
+    const existingNames = new Set(guideMatches.map((g) => normalize(g.name)));
+    const catalogMatches = await searchUniversalGamesCatalog(q, existingNames);
+    return [...guideMatches, ...catalogMatches].slice(0, SEARCH_LIMIT);
+  }
+
+  return guideMatches;
 }
 
 async function fetchScreenshotsFromFirstSection(sections) {
@@ -327,30 +361,44 @@ async function fetchScreenshotsFromFirstSection(sections) {
  * Carga ultrarrápida de la ficha base (portada, info y todas las secciones de la guía en < 0.8s)
  * sin bloquear la pantalla esperando a Metacritic, HLTB o YouTube.
  */
-export async function getGame(url, refresh = false) {
+export async function getGame(url, refresh = false, fallbackName = "") {
   const cleanUrl = (url || "").trim();
-  if (!isGuideUrl(cleanUrl)) throw new Error("La URL debe pertenecer a una guía válida de eliteguias.com");
+  const isCatalogUrl = cleanUrl.startsWith("catalog://wikidata/");
+
+  if (!isCatalogUrl && !isGuideUrl(cleanUrl)) {
+    throw new Error("La URL debe pertenecer a una guía válida o ficha del catálogo");
+  }
 
   if (!refresh) {
     const cached = await getCachedGame(cleanUrl);
-    if (cached && !hasMojibake(cached.title)) return cached;
+    if (cached && !hasMojibake(cached.title)) {
+      recordRecentGame(cached).catch(() => {});
+      return cached;
+    }
   }
 
-  const html = await fetchText(cleanUrl, { timeoutMs: 8000 });
-  const game = parseGamePage(html, cleanUrl);
-  const baseGame = {
-    ...game,
-    metacritic_score: null,
-    metacritic_link: null,
-    youtube_embed: null,
-    youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${game.title} trailer español`)}`,
-    hltb: null,
-    screenshots: [],
-    extras_loaded: false,
-    cached_at: new Date().toISOString(),
-  };
+  let baseGame;
+  if (isCatalogUrl) {
+    baseGame = await buildCatalogOnlyGame(cleanUrl, fallbackName);
+  } else {
+    const html = await fetchText(cleanUrl, { timeoutMs: 8000 });
+    const game = parseGamePage(html, cleanUrl);
+    baseGame = {
+      ...game,
+      is_catalog_only: false,
+      metacritic_score: null,
+      metacritic_link: null,
+      youtube_embed: null,
+      youtube_link: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${game.title} trailer español`)}`,
+      hltb: null,
+      screenshots: [],
+      extras_loaded: false,
+      cached_at: new Date().toISOString(),
+    };
+  }
 
   await saveCachedGame(baseGame);
+  recordRecentGame(baseGame).catch(() => {});
   return baseGame;
 }
 
@@ -407,11 +455,27 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
+  recordRecentGame(current).catch(() => {});
+  getFavorite(current.url)
+    .then((fav) => {
+      if (fav) {
+        return saveFavorite({
+          ...fav,
+          name: current.title || fav.name,
+          cover: current.cover_art || current.cover || current.banner || fav.cover,
+          platform: current.platform || fav.platform,
+          metacritic_score: current.metacritic_score ?? fav.metacritic_score,
+          hltb_main: current.hltb?.main ?? fav.hltb_main,
+        });
+      }
+      return null;
+    })
+    .catch(() => {});
   onPartialUpdate?.(current);
   return current;
 }
 
-export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", forceRefresh = false } = {}) {
+export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", gameUrl = "", forceRefresh = false } = {}) {
   if (!forceRefresh) {
     const cached = await getCachedPdf(url);
     if (cached?.pdfBytes) {
@@ -421,6 +485,7 @@ export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", for
         pageCount: cached.pageCount || 1,
         wordCount: cached.wordCount || 0,
         hasUnavailableText: !!cached.hasUnavailableText,
+        isNonTextResource: !!cached.isNonTextResource,
       };
     }
   }
@@ -429,11 +494,14 @@ export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", for
   if (forceRefresh) await deleteCachedPdf(url).catch(() => {});
   const rendered = await renderSectionPdfBytes(url, cleanName, gameTitle, forceRefresh);
   await saveCachedPdf(url, {
+    gameUrl,
     filename: cleanName,
     pdfBytes: rendered.pdfBytes,
+    plainText: rendered.plainText || "",
     pageCount: rendered.pageCount,
     wordCount: rendered.wordCount,
     hasUnavailableText: rendered.hasUnavailableText,
+    isNonTextResource: !!rendered.isNonTextResource,
   });
 
   return {
@@ -442,15 +510,16 @@ export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", for
     pageCount: rendered.pageCount,
     wordCount: rendered.wordCount,
     hasUnavailableText: rendered.hasUnavailableText,
+    isNonTextResource: !!rendered.isNonTextResource,
   };
 }
 
-export async function fetchPdfBlob(url, name, _inline = false, gameTitle = "") {
-  const { bytes } = await getOrCreateSectionPdf(url, name, { gameTitle });
+export async function fetchPdfBlob(url, name, _inline = false, gameTitle = "", gameUrl = "") {
+  const { bytes } = await getOrCreateSectionPdf(url, name, { gameTitle, gameUrl });
   return new Blob([bytes], { type: "application/pdf" });
 }
 
-export async function generateSelectedSectionPdfs(items, gameTitle, onProgress, { forceRefreshUrls = null } = {}) {
+export async function generateSelectedSectionPdfs(items, gameTitle, onProgress, { forceRefreshUrls = null, gameUrl = "" } = {}) {
   const results = new Array(items.length);
   const failedMap = new Map();
   let done = 0;
@@ -465,11 +534,11 @@ export async function generateSelectedSectionPdfs(items, gameTitle, onProgress, 
       const mustForce = forceRefreshUrls ? forceRefreshUrls.has(item.url) : false;
       onProgress?.({ phase: "generating", current: name, done, total: items.length });
       try {
-        let res = await getOrCreateSectionPdf(item.url, name, { gameTitle, forceRefresh: mustForce });
+        let res = await getOrCreateSectionPdf(item.url, name, { gameTitle, gameUrl, forceRefresh: mustForce });
         // Si el PDF venía de caché o salió con incidencia (< 60 palabras / "Contenido no disponible" / 0 págs), regenerarlo automáticamente desde cero
-        if (!mustForce && (res.pageCount === 0 || res.hasUnavailableText || (res.wordCount > 0 && res.wordCount < 60))) {
+        if (!mustForce && !res.isNonTextResource && (res.pageCount === 0 || res.hasUnavailableText || (res.wordCount > 0 && res.wordCount < 60))) {
           onProgress?.({ phase: "healing", current: `Regenerando ${name}…`, done, total: items.length });
-          res = await getOrCreateSectionPdf(item.url, name, { gameTitle, forceRefresh: true });
+          res = await getOrCreateSectionPdf(item.url, name, { gameTitle, gameUrl, forceRefresh: true });
         }
         results[idx] = { index: item.index, url: item.url, filename: `${name}.pdf`, bytes: res.bytes, item };
       } catch (err) {
@@ -499,7 +568,7 @@ export async function generateSelectedSectionPdfs(items, gameTitle, onProgress, 
         total: items.length,
       });
       try {
-        const res = await getOrCreateSectionPdf(item.url, name, { gameTitle, forceRefresh: true });
+        const res = await getOrCreateSectionPdf(item.url, name, { gameTitle, gameUrl, forceRefresh: true });
         results[idx] = { index: item.index, url: item.url, filename: `${name}.pdf`, bytes: res.bytes, item };
         failedMap.delete(idx);
         fixedInPass += 1;
@@ -619,4 +688,167 @@ export function splitZipBlobIntoParts(zipBlob, baseZipName, maxPartMb = 50) {
     partNum += 1;
   }
   return parts;
+}
+
+
+// ------------------------------------------------ Trofeos PS5 / PS4 (trofeospsn.com)
+export async function getOrFetchGameTrophies(game, forceRefresh = false) {
+  if (!game?.url) return null;
+  const psConsole = detectPlayStationPlatform(game.platform || "");
+  if (!psConsole) return null;
+
+  if (!forceRefresh) {
+    const cached = await getCachedTrophies(game.url);
+    if (cached?.data) return cached.data;
+  }
+
+  const data = await fetchTrofeosPsnGuide(game.title || game.name || "", game.platform || "");
+  if (data) {
+    await saveCachedTrophies(game.url, data);
+  }
+  return data;
+}
+
+// ------------------------------------------------ Favoritos con acceso Offline sin regenerar
+export async function pinGameToFavorites(game, onProgress) {
+  if (!game?.url) throw new Error("Juego no válido");
+
+  const textSections = (game.sections || [])
+    .flatMap((g) => g.items || [])
+    .filter((i) => i.kind !== "video" && i.kind !== "external_web");
+
+  // 1) Guardar inmediatamente en Favoritos
+  const baseFav = {
+    url: game.url,
+    name: game.title || "Juego",
+    slug: game.slug || "",
+    cover: game.cover_art || game.cover || game.banner || null,
+    platform: game.platform || null,
+    metacritic_score: game.metacritic_score ?? null,
+    hltb_main: game.hltb?.main ?? null,
+    has_guide: !game.is_catalog_only && textSections.length > 0,
+    total_sections: textSections.length,
+    cached_pdfs: await countCachedPdfsForGame(game),
+    offline_ready: textSections.length === 0,
+  };
+  await saveFavorite(baseFav);
+  await saveCachedGame(game);
+
+  // 2) Si es de PS5/PS4, asegurar que sus trofeos también queden guardados en local
+  if (detectPlayStationPlatform(game.platform || "")) {
+    getOrFetchGameTrophies(game, false).catch(() => {});
+  }
+
+  // 3) Pre-generar y fijar en IndexedDB todos los PDFs que aún no estén guardados para acceso inmediato sin volver a generar
+  if (textSections.length > 0) {
+    await generateSelectedSectionPdfs(
+      textSections,
+      game.title || "",
+      (p) => {
+        onProgress?.({
+          done: p.done,
+          total: p.total,
+          current: p.current,
+        });
+      },
+      { gameUrl: game.url },
+    );
+
+    const finalCached = await countCachedPdfsForGame(game);
+    const updatedFav = {
+      ...baseFav,
+      cached_pdfs: finalCached,
+      offline_ready: finalCached >= textSections.length,
+    };
+    await saveFavorite(updatedFav);
+    return updatedFav;
+  }
+
+  return baseFav;
+}
+
+// ------------------------------------------------ Buscador interno en toda la guía (Idea 5)
+function buildSnippetAroundMatch(text, normText, firstWord, maxLen = 175) {
+  const idx = normText.indexOf(firstWord);
+  if (idx === -1) return text.slice(0, maxLen) + (text.length > maxLen ? "…" : "");
+  const start = Math.max(0, idx - 55);
+  const end = Math.min(text.length, idx + maxLen - 55);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < text.length ? "…" : "";
+  return `${prefix}${text.slice(start, end).trim()}${suffix}`;
+}
+
+export async function searchInsideGameGuide(game, rawQuery, onProgress) {
+  const term = normalize(rawQuery);
+  if (!term || term.length < 2 || !game?.sections?.length) return [];
+
+  const words = term.split(/\s+/).filter(Boolean);
+  const allItems = game.sections
+    .flatMap((g) => (g.items || []).map((it) => ({ ...it, groupName: g.group })))
+    .filter((it) => it.kind !== "video");
+
+  const total = allItems.length;
+  let done = 0;
+  let cursor = 0;
+  const matches = [];
+
+  async function worker() {
+    while (cursor < allItems.length) {
+      const i = cursor++;
+      const item = allItems[i];
+      try {
+        let plain = "";
+        // 1) Mirar primero si el texto ya está indexado en section_texts o dentro del PDF cacheado
+        const cachedTxt = await getSectionText(item.url);
+        if (cachedTxt?.text) {
+          plain = cachedTxt.text;
+        } else {
+          const cachedPdf = await getCachedPdf(item.url);
+          if (cachedPdf?.plainText) {
+            plain = cachedPdf.plainText;
+          } else if (item.kind !== "external_web") {
+            plain = await fetchSectionPlainTextOnly(item.url);
+            if (plain) {
+              await saveSectionText({
+                url: item.url,
+                gameUrl: game.url,
+                filename: item.filename,
+                text: plain,
+              });
+            }
+          }
+        }
+
+        const combinedText = `${item.filename} ${plain}`;
+        const normCombined = normalize(combinedText);
+
+        if (words.every((w) => normCombined.includes(w))) {
+          const inTitle = words.every((w) => normalize(item.filename).includes(w));
+          let occurrences = 0;
+          let pos = 0;
+          while ((pos = normCombined.indexOf(words[0], pos)) !== -1) {
+            occurrences += 1;
+            pos += words[0].length;
+          }
+          matches.push({
+            item,
+            groupName: item.groupName,
+            inTitle,
+            occurrences,
+            snippet: plain ? buildSnippetAroundMatch(plain, normalize(plain), words[0]) : "Coincidencia en el título del apartado.",
+          });
+        }
+      } catch {
+        // continuar con el resto de capítulos
+      } finally {
+        done += 1;
+        onProgress?.({ done, total, current: item.filename });
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(3, allItems.length) }, () => worker()));
+
+  matches.sort((a, b) => (b.inTitle ? 1 : 0) - (a.inTitle ? 1 : 0) || b.occurrences - a.occurrences || a.item.index - b.item.index);
+  return matches;
 }

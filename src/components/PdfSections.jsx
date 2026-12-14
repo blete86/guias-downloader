@@ -1,18 +1,42 @@
 import { useState } from "react";
-import { Download, Eye, FileText, Loader2 } from "lucide-react";
+import {
+  CheckCircle2,
+  Circle,
+  Download,
+  ExternalLink,
+  Eye,
+  FileText,
+  Globe,
+  Loader2,
+  Play,
+  Video,
+} from "lucide-react";
 import { Checkbox } from "./ui/checkbox";
 import { apiErrorMessage, fetchPdfBlob, triggerDownload } from "../lib/api";
 import { cn } from "../lib/utils";
 
-function SectionRow({ item, gameTitle, checked, onToggle, onView }) {
+function SectionRow({
+  item,
+  gameTitle,
+  gameUrl,
+  checked,
+  completed,
+  onToggle,
+  onToggleCompleted,
+  onView,
+  onPlayVideo,
+}) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+
+  const isVideo = item.kind === "video";
+  const isExternalWeb = item.kind === "external_web";
 
   const download = async () => {
     setLoading(true);
     setError(null);
     try {
-      const blob = await fetchPdfBlob(item.url, item.filename, false, gameTitle);
+      const blob = await fetchPdfBlob(item.url, item.filename, false, gameTitle, gameUrl);
       const url = URL.createObjectURL(blob);
       triggerDownload(url, `${item.filename}.pdf`);
       setTimeout(() => URL.revokeObjectURL(url), 30000);
@@ -28,50 +52,179 @@ function SectionRow({ item, gameTitle, checked, onToggle, onView }) {
       data-testid="section-row"
       className={cn(
         "flex items-center justify-between gap-3 rounded-xl border px-4 py-3 transition-colors",
-        checked ? "border-cyan-400/50 bg-cyan-500/5" : "border-cyan-500/10 bg-[#0b111c]/60",
+        completed
+          ? "border-emerald-500/40 bg-emerald-500/5"
+          : checked && !isVideo
+            ? "border-cyan-400/50 bg-cyan-500/5"
+            : isVideo
+              ? "border-fuchsia-500/25 bg-[#0b111c]/70"
+              : isExternalWeb
+                ? "border-amber-500/25 bg-[#0b111c]/70"
+                : "border-cyan-500/10 bg-[#0b111c]/60",
       )}
     >
       <div className="flex min-w-0 items-center gap-3">
-        <Checkbox
-          checked={checked}
-          onCheckedChange={() => onToggle(item.index)}
-          data-testid="section-checkbox"
-          aria-label={`Marcar ${item.filename}`}
-        />
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-cyan-500/10 text-cyan-400">
-          <FileText className="h-3.5 w-3.5" />
+        {isVideo ? (
+          <span
+            className="h-4 w-4 shrink-0 rounded-full border border-slate-700 bg-slate-800/60 opacity-40"
+            title="Los enlaces de vídeo no se convierten a PDF"
+          />
+        ) : (
+          <Checkbox
+            checked={checked}
+            onCheckedChange={() => onToggle(item.index)}
+            data-testid="section-checkbox"
+            aria-label={`Marcar ${item.filename} para descarga`}
+          />
+        )}
+
+        <button
+          type="button"
+          data-testid="section-complete-toggle"
+          onClick={() => onToggleCompleted(item.index)}
+          title={completed ? "Capítulo completado (clic para desmarcar)" : "Marcar capítulo como leído / completado"}
+          className="shrink-0 text-slate-500 hover:text-emerald-400 transition-colors"
+        >
+          {completed ? (
+            <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+          ) : (
+            <Circle className="h-5 w-5" />
+          )}
+        </button>
+
+        <span
+          className={cn(
+            "flex h-7 w-7 shrink-0 items-center justify-center rounded-md",
+            isVideo
+              ? "bg-fuchsia-500/15 text-fuchsia-400"
+              : isExternalWeb
+                ? "bg-amber-500/15 text-amber-400"
+                : "bg-cyan-500/10 text-cyan-400",
+          )}
+        >
+          {isVideo ? (
+            <Video className="h-3.5 w-3.5" />
+          ) : isExternalWeb ? (
+            <Globe className="h-3.5 w-3.5" />
+          ) : (
+            <FileText className="h-3.5 w-3.5" />
+          )}
         </span>
+
         <div className="min-w-0">
-          <p className="truncate text-sm text-slate-200">{item.filename}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className={cn("truncate text-sm", completed ? "line-through text-slate-400" : "text-slate-200")}>
+              {item.filename}
+            </p>
+            {completed && (
+              <span className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-emerald-300">
+                Completado
+              </span>
+            )}
+            {isVideo && (
+              <span className="shrink-0 rounded-md border border-fuchsia-500/35 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-fuchsia-300">
+                Vídeo · {item.host || "Externo"}
+              </span>
+            )}
+            {isExternalWeb && (
+              <span className="shrink-0 rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
+                Web · {item.host || "Externa"}
+              </span>
+            )}
+          </div>
           {error && <p className="truncate text-xs text-rose-400">{error}</p>}
         </div>
       </div>
+
       <div className="flex shrink-0 items-center gap-2">
-        <button
-          type="button"
-          data-testid="view-pdf-button"
-          onClick={() => onView(item)}
-          className="flex items-center gap-1.5 rounded-full border border-cyan-500/50 px-3 py-1.5 text-sm text-cyan-300 hover:bg-cyan-500/20 transition-colors"
-        >
-          <Eye className="h-3.5 w-3.5" /> Ver
-        </button>
-        <button
-          type="button"
-          data-testid="download-pdf-button"
-          onClick={download}
-          disabled={loading}
-          className="flex items-center gap-1.5 rounded-full bg-cyan-500 px-3 py-1.5 text-sm font-bold text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-60"
-        >
-          {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} PDF
-        </button>
+        {isVideo ? (
+          <>
+            {item.embedUrl && onPlayVideo && (
+              <button
+                type="button"
+                onClick={() => onPlayVideo(item)}
+                className="flex items-center gap-1.5 rounded-full border border-fuchsia-500/50 px-3 py-1.5 text-sm text-fuchsia-300 hover:bg-fuchsia-500/20 transition-colors"
+              >
+                <Play className="h-3.5 w-3.5" /> Ver vídeo
+              </button>
+            )}
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1.5 rounded-full bg-fuchsia-500 px-3 py-1.5 text-sm font-bold text-slate-950 hover:bg-fuchsia-400 transition-colors"
+            >
+              <ExternalLink className="h-3.5 w-3.5" /> Abrir
+            </a>
+          </>
+        ) : isExternalWeb ? (
+          <>
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noreferrer"
+              className="flex items-center gap-1.5 rounded-full bg-amber-400 px-3 py-1.5 text-sm font-bold text-slate-950 hover:bg-amber-300 transition-colors"
+            >
+              <ExternalLink className="h-3.5 w-3.5" /> Abrir web
+            </a>
+            <button
+              type="button"
+              data-testid="download-pdf-button"
+              onClick={download}
+              disabled={loading}
+              title="Intentar extraer texto de la web externa a PDF"
+              className="flex items-center gap-1.5 rounded-full border border-cyan-500/40 px-3 py-1.5 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
+            >
+              {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} PDF
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              data-testid="view-pdf-button"
+              onClick={() => onView(item)}
+              className="flex items-center gap-1.5 rounded-full border border-cyan-500/50 px-3 py-1.5 text-sm text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+            >
+              <Eye className="h-3.5 w-3.5" /> Ver
+            </button>
+            <button
+              type="button"
+              data-testid="download-pdf-button"
+              onClick={download}
+              disabled={loading}
+              className="flex items-center gap-1.5 rounded-full bg-cyan-500 px-3 py-1.5 text-sm font-bold text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-60"
+            >
+              {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} PDF
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
 }
 
-export default function PdfSections({ sections, gameTitle, selected, setSelected, onView }) {
+export default function PdfSections({
+  sections,
+  gameTitle,
+  gameUrl,
+  selected,
+  setSelected,
+  completedSections = [],
+  onToggleCompleted,
+  onView,
+  onPlayVideo,
+}) {
+  const [hideCompleted, setHideCompleted] = useState(false);
+
   const all = sections.flatMap((g) => g.items);
-  const allSelected = all.length > 0 && all.every((i) => selected.has(i.index));
+  const completedSet = new Set(completedSections);
+  const completedCount = all.filter((i) => completedSet.has(i.index)).length;
+  const progressPct = all.length > 0 ? Math.round((completedCount / all.length) * 100) : 0;
+
+  const selectableTextItems = all.filter((i) => i.kind !== "video" && i.kind !== "external_web");
+  const togglePool = selectableTextItems.length > 0 ? selectableTextItems : all.filter((i) => i.kind !== "video");
+  const allSelected = togglePool.length > 0 && togglePool.every((i) => selected.has(i.index));
 
   const toggle = (index) =>
     setSelected((prev) => {
@@ -84,58 +237,110 @@ export default function PdfSections({ sections, gameTitle, selected, setSelected
   const setMany = (items, on) =>
     setSelected((prev) => {
       const next = new Set(prev);
-      items.forEach((i) => (on ? next.add(i.index) : next.delete(i.index)));
+      items
+        .filter((i) => i.kind !== "video")
+        .forEach((i) => (on ? next.add(i.index) : next.delete(i.index)));
       return next;
     });
 
   return (
-    <section>
-      <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
+    <section className="space-y-5">
+      {/* Barra de progreso de lectura por capítulos (Idea 3) */}
+      {all.length > 0 && (
+        <div className="panel p-4" data-testid="reading-progress-panel">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-[10px] font-mono2 uppercase tracking-widest text-emerald-400">
+                Progreso de lectura · Checklist de capítulos
+              </p>
+              <p className="mt-0.5 text-sm text-slate-200">
+                Has completado <strong className="text-emerald-400">{completedCount}</strong> de{" "}
+                <strong>{all.length}</strong> capítulos ({progressPct}%)
+              </p>
+            </div>
+            {completedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setHideCompleted((h) => !h)}
+                className="rounded-full border border-emerald-500/40 px-3 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/15 transition-colors"
+              >
+                {hideCompleted ? "Mostrar completados" : "Ocultar completados"}
+              </button>
+            )}
+          </div>
+          <div className="mt-2.5 h-2 rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-300"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <h2 className="font-heading text-2xl sm:text-3xl font-black uppercase tracking-tight text-white">
           Secciones de la guía
         </h2>
-        <div className="flex items-center gap-3 text-sm">
-          <span className="font-mono2 text-cyan-400" data-testid="selection-count">
-            {all.filter((i) => selected.has(i.index)).length}/{all.length} seleccionadas
-          </span>
-          <button
-            type="button"
-            data-testid="select-all-toggle"
-            onClick={() => setMany(all, !allSelected)}
-            className="rounded-full border border-cyan-500/40 px-3 py-1.5 text-cyan-300 hover:bg-cyan-500/15 transition-colors"
-          >
-            {allSelected ? "Quitar todo" : "Seleccionar todo"}
-          </button>
-        </div>
+        {togglePool.length > 0 && (
+          <div className="flex items-center gap-3 text-sm">
+            <span className="font-mono2 text-cyan-400" data-testid="selection-count">
+              {all.filter((i) => selected.has(i.index) && i.kind !== "video").length}/{togglePool.length} seleccionadas
+            </span>
+            <button
+              type="button"
+              data-testid="select-all-toggle"
+              onClick={() => setMany(togglePool, !allSelected)}
+              className="rounded-full border border-cyan-500/40 px-3 py-1.5 text-cyan-300 hover:bg-cyan-500/15 transition-colors"
+            >
+              {allSelected ? "Quitar todo" : "Seleccionar todo"}
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="space-y-7" data-testid="pdf-sections">
         {sections.map((group) => {
-          const groupAll = group.items.every((i) => selected.has(i.index));
+          const visibleItems = hideCompleted
+            ? group.items.filter((i) => !completedSet.has(i.index))
+            : group.items;
+          if (visibleItems.length === 0) return null;
+
+          const groupToggleable = group.items.filter((i) => i.kind !== "video" && i.kind !== "external_web");
+          const effectiveGroupItems =
+            groupToggleable.length > 0 ? groupToggleable : group.items.filter((i) => i.kind !== "video");
+          const groupAll =
+            effectiveGroupItems.length > 0 && effectiveGroupItems.every((i) => selected.has(i.index));
+
           return (
             <div key={group.group}>
               <div className="mb-3 flex items-center justify-between">
                 <h3 className="border-l-4 border-cyan-400 pl-3 font-heading text-lg font-black uppercase tracking-tight text-white">
                   {group.group}
                 </h3>
-                <button
-                  type="button"
-                  data-testid="group-select-toggle"
-                  onClick={() => setMany(group.items, !groupAll)}
-                  className="text-xs font-mono2 uppercase tracking-wider text-cyan-400 hover:text-cyan-300"
-                >
-                  {groupAll ? "Quitar grupo" : "Marcar grupo"}
-                </button>
+                {effectiveGroupItems.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="group-select-toggle"
+                    onClick={() => setMany(effectiveGroupItems, !groupAll)}
+                    className="text-xs font-mono2 uppercase tracking-wider text-cyan-400 hover:text-cyan-300"
+                  >
+                    {groupAll ? "Quitar grupo" : "Marcar grupo"}
+                  </button>
+                )}
               </div>
               <div className="space-y-2">
-                {group.items.map((item) => (
+                {visibleItems.map((item) => (
                   <SectionRow
                     key={item.index}
                     item={item}
                     gameTitle={gameTitle}
+                    gameUrl={gameUrl}
                     checked={selected.has(item.index)}
+                    completed={completedSet.has(item.index)}
                     onToggle={toggle}
+                    onToggleCompleted={onToggleCompleted}
                     onView={onView}
+                    onPlayVideo={onPlayVideo}
                   />
                 ))}
               </div>

@@ -4,11 +4,13 @@ import { Database, Download, Gamepad2, Zap } from "lucide-react";
 import SearchBar from "./components/SearchBar";
 import GameDetail from "./components/GameDetail";
 import StorageModal from "./components/StorageModal";
+import PersonalLibrary from "./components/PersonalLibrary";
 
 export default function App() {
   const [selected, setSelected] = useState(null);
   const [storageOpen, setStorageOpen] = useState(false);
   const [installPrompt, setInstallPrompt] = useState(null);
+  const [libraryRev, setLibraryRev] = useState(0);
 
   useEffect(() => {
     const handler = (e) => {
@@ -28,6 +30,7 @@ export default function App() {
 
   const goHome = () => {
     setSelected(null);
+    setLibraryRev((r) => r + 1);
     window.scrollTo({ top: 0 });
   };
 
@@ -70,11 +73,11 @@ export default function App() {
               type="button"
               onClick={() => setStorageOpen(true)}
               data-testid="local-storage-button"
-              title="Almacenamiento local IndexedDB y proxy CORS"
+              title="Limpiar memoria local IndexedDB y proxy CORS"
               className="flex items-center gap-1.5 rounded-full border border-cyan-500/25 px-3 py-1.5 text-xs text-slate-300 hover:border-cyan-400/60 hover:text-cyan-300 transition-colors"
             >
               <Database className="h-3.5 w-3.5 text-cyan-400" />
-              <span className="hidden md:inline">Local DB</span>
+              <span className="hidden md:inline">Memoria / DB</span>
             </button>
             <span className="hidden sm:flex items-center gap-1.5 text-[10px] font-mono2 uppercase tracking-widest text-cyan-500/70">
               <Zap className="h-3 w-3" /> PDF Engine
@@ -115,15 +118,17 @@ export default function App() {
                 <span className="block text-cyan-400">Descárgala en PDF.</span>
               </h1>
               <p className="mt-5 text-slate-400 max-w-xl mx-auto">
-                Busca cualquier juego, consulta su puntuación de Metacritic, duración, trailer e imágenes, y
-                descarga cada sección como PDF individual o unida en un único documento listo para imprimir.
+                Busca cualquier juego (con o sin guía), consulta Metacritic, duración, trofeos de PS5/PS4, trailer e
+                imágenes, guarda tus favoritos en memoria local y descarga sus secciones en PDF.
               </p>
               <div className="mt-10">
                 <SearchBar onSelect={openGame} />
               </div>
               <p className="mt-6 text-[11px] font-mono2 uppercase tracking-[0.25em] text-slate-500">
-                + 1300 guías · escribe para ver sugerencias en tiempo real
+                + 1300 guías + catálogo universal · escribe para ver sugerencias en tiempo real
               </p>
+
+              <PersonalLibrary key={libraryRev} onSelectGame={openGame} />
             </motion.section>
           )}
         </AnimatePresence>
@@ -131,11 +136,15 @@ export default function App() {
 
       <footer className="border-t border-cyan-500/10 py-6 text-center text-xs text-slate-600">
         <span data-testid="creator-credit">
-          Datos y guías: eliteguias.com · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete
+          Datos y guías: eliteguias.com · Trofeos: trofeospsn.com · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete
         </span>
       </footer>
 
-      <StorageModal open={storageOpen} onClose={() => setStorageOpen(false)} />
+      <StorageModal
+        open={storageOpen}
+        onClose={() => setStorageOpen(false)}
+        onMemoryChanged={() => setLibraryRev((r) => r + 1)}
+      />
     </div>
   );
 }

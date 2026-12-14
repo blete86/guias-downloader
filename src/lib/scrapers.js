@@ -98,6 +98,68 @@ function extractLabelValues(root) {
   return values;
 }
 
+const VIDEO_HOSTS_RE = /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com|twitch\.tv|vimeo\.com|dailymotion\.com|tiktok\.com)$/i;
+
+export function extractYoutubeIdFromUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.replace(/^www\./i, "").toLowerCase();
+    if (host === "youtu.be") {
+      const id = u.pathname.split("/").filter(Boolean)[0];
+      return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host.includes("youtube.com") || host.includes("youtube-nocookie.com")) {
+      const v = u.searchParams.get("v");
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+      const parts = u.pathname.split("/").filter(Boolean);
+      const idx = parts.findIndex((p) => ["embed", "shorts", "v", "live"].includes(p));
+      if (idx !== -1 && parts[idx + 1] && /^[A-Za-z0-9_-]{11}$/.test(parts[idx + 1])) {
+        return parts[idx + 1];
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function classifySectionLink(url, label = "") {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+    const ytId = extractYoutubeIdFromUrl(url);
+    if (ytId || VIDEO_HOSTS_RE.test(host)) {
+      return {
+        kind: "video",
+        host,
+        youtubeId: ytId,
+        embedUrl: ytId ? `https://www.youtube.com/embed/${ytId}` : null,
+      };
+    }
+    if (!host.endsWith("eliteguias.com")) {
+      return {
+        kind: "external_web",
+        host,
+        youtubeId: null,
+        embedUrl: null,
+      };
+    }
+    return {
+      kind: "guide",
+      host: "eliteguias.com",
+      youtubeId: null,
+      embedUrl: null,
+    };
+  } catch {
+    return {
+      kind: "guide",
+      host: "eliteguias.com",
+      youtubeId: null,
+      embedUrl: null,
+    };
+  }
+}
+
 export function parseSections(doc, pageUrl) {
   const menu = doc.querySelector("#derg") || doc;
   const groups = [];
@@ -112,7 +174,7 @@ export function parseSections(doc, pageUrl) {
       groups.push(current);
     } else if (el.tagName.toLowerCase() === "a" && el.classList.contains("gmenu_sub")) {
       const rawHref = (el.getAttribute("href") || "").trim();
-      if (!rawHref) continue;
+      if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:")) continue;
       let url;
       try {
         url = new URL(rawHref, pageUrl).href;
@@ -129,19 +191,131 @@ export function parseSections(doc, pageUrl) {
       }
       index += 1;
       const cleanName = name || `Sección ${index}`;
+      const meta = classifySectionLink(url, cleanName);
       current.items.push({
         index,
         name: cleanName,
         url,
         filename: safeFilename(`${index} - ${cleanName}`),
+        ...meta,
       });
     }
   }
   return groups.filter((g) => g.items.length > 0);
 }
 
+function extractBodyFallbackItems(root, pageUrl, gameTitle) {
+  const items = [];
+  const seen = new Set([pageUrl]);
+  let index = 0;
+
+  // 1) Buscar iframes de vídeo incrustados directamente en el cuerpo de la guía (videoguías)
+  for (const ifr of root.querySelectorAll("iframe[src]")) {
+    let src = (ifr.getAttribute("src") || "").trim();
+    if (!src) continue;
+    if (src.startsWith("//")) src = `https:${src}`;
+    try {
+      const full = new URL(src, pageUrl).href;
+      const ytId = extractYoutubeIdFromUrl(full);
+      const watchUrl = ytId ? `https://www.youtube.com/watch?v=${ytId}` : full;
+      if (seen.has(watchUrl)) continue;
+      seen.add(watchUrl);
+      index += 1;
+      const name = `Videoguía ${index}`;
+      items.push({
+        index,
+        name,
+        url: watchUrl,
+        filename: safeFilename(`${index} - ${name}`),
+        kind: "video",
+        host: ytId ? "youtube.com" : new URL(full).hostname.replace(/^www\./i, ""),
+        youtubeId: ytId,
+        embedUrl: ytId ? `https://www.youtube.com/embed/${ytId}` : full,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // 2) Buscar enlaces en el cuerpo principal (webs externas como Guiasnintendo, IGN, GameFAQs o vídeos de YouTube)
+  const SKIP_HOSTS = /(?:facebook\.com|twitter\.com|x\.com|instagram\.com|discord|google\.com|amazon\.|instant-gaming|eneh|g2a)/i;
+  for (const a of root.querySelectorAll("p a[href], li a[href], div a[href]")) {
+    if (a.classList.contains("gtit")) continue;
+    const rawHref = (a.getAttribute("href") || "").trim();
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("javascript:") || rawHref.startsWith("mailto:")) continue;
+    let full;
+    try {
+      full = new URL(rawHref, pageUrl).href;
+    } catch {
+      continue;
+    }
+    if (seen.has(full)) continue;
+    if (SKIP_HOSTS.test(full)) continue;
+
+    // Ignorar enlaces internos genéricos de navegación o fichas de autor/foro
+    const meta = classifySectionLink(full, a.textContent || "");
+    if (meta.kind === "guide") {
+      // Si enlaza a otra subpágina de la misma guía en eliteguias, incluirla; si es índice general, saltar
+      if (/\/(?:guias|trucos|logros|foro)\//i.test(full) && !full.includes(slugFromUrl(pageUrl))) {
+        continue;
+      }
+      if (full.endsWith("/guias.php") || /\/guias_[a-z0-9]\.php$/i.test(full)) continue;
+    }
+
+    seen.add(full);
+    const rawText = repairMojibake(a.textContent || "").replace(/\s+/g, " ").trim();
+    index += 1;
+    const label =
+      rawText && rawText.length >= 3 && !/^https?:\/\//i.test(rawText)
+        ? rawText
+        : meta.kind === "video"
+          ? `Vídeo (${meta.host})`
+          : `Guía externa (${meta.host})`;
+
+    items.push({
+      index,
+      name: label,
+      url: full,
+      filename: safeFilename(`${index} - ${label}`),
+      ...meta,
+    });
+  }
+
+  // 3) Comprobar si la propia página principal tiene texto real de guía (guía de página única sin menú lateral)
+  const clone = root.cloneNode(true);
+  for (const el of clone.querySelectorAll("h1, script, style, nav")) el.remove();
+  const paragraphs = Array.from(clone.querySelectorAll("p.gtext, p"))
+    .map((p) => repairMojibake(p.textContent || "").replace(/\s+/g, " ").trim())
+    .filter((t) => t && !/^(?:Autor|Plataforma|Desarrollador|Distribuidor|Lanzamiento|Tambi[eé]n conocido)/i.test(t));
+  const bodyWords = (paragraphs.join(" ").match(/[\p{L}\p{N}_]+/gu) || []).length;
+
+  if (bodyWords >= 90) {
+    const mainItem = {
+      index: 1,
+      name: `Guía ${gameTitle || "principal"}`,
+      url: pageUrl,
+      filename: safeFilename(`1 - Guía ${gameTitle || "principal"}`),
+      kind: "guide",
+      host: "eliteguias.com",
+      youtubeId: null,
+      embedUrl: null,
+    };
+    const reindexed = [mainItem, ...items.map((it, idx) => ({
+      ...it,
+      index: idx + 2,
+      filename: safeFilename(`${idx + 2} - ${it.name}`),
+    }))];
+    return [{ group: "Guía", items: reindexed }];
+  }
+
+  if (items.length > 0) {
+    return [{ group: "Recursos externos / Vídeo", items }];
+  }
+  return [];
+}
+
 export function parseGamePage(html, url) {
-  const doc = parseHtml(html);
+  const doc = parseHtml(repairMojibake(html));
   const root = doc.querySelector("#guias") || doc.body || doc;
   const h1 = root.querySelector("h1");
   let title = cleanTitle(h1 ? h1.textContent : "");
@@ -151,6 +325,7 @@ export function parseGamePage(html, url) {
   const slug = slugFromUrl(url);
   const parsedUrl = new URL(url);
   const base = `${parsedUrl.protocol}//${parsedUrl.host}`;
+  const finalTitle = title || slug.replace(/-/g, " ");
 
   let banner = null;
   const firstImg = root.querySelector("img[src]");
@@ -162,17 +337,26 @@ export function parseGamePage(html, url) {
     }
   }
 
+  let sections = parseSections(doc, url);
+  if (sections.length === 0) {
+    sections = extractBodyFallbackItems(root, url, finalTitle);
+  }
+
+  const flatItems = sections.flatMap((g) => g.items);
+  const hasTextGuide = flatItems.some((it) => it.kind === "guide");
+
   return {
     url,
     slug,
-    title: title || slug.replace(/-/g, " "),
+    title: finalTitle,
     platform: labels.plataforma || null,
     developer: labels.desarrollador || null,
     publisher: labels.distribuidor || null,
     release: labels.lanzamiento || null,
     banner,
     cover: `${base}/img/portada/${slug}.jpg`,
-    sections: parseSections(doc, url),
+    sections,
+    has_text_guide: hasTextGuide,
   };
 }
 

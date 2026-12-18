@@ -6,7 +6,9 @@ import {
   Cloud,
   Copy,
   Database,
+  Download,
   ExternalLink,
+  FileJson,
   Eye,
   EyeOff,
   HardDrive,
@@ -20,20 +22,24 @@ import {
   Sparkles,
   Stethoscope,
   Trash2,
+  Upload,
   Zap,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import {
+  buildFullAppBackupJson,
   cleanNonFavoriteCache,
   clearCacheStores,
+  clearSelectiveCache,
   getInfoRetentionDays,
   getStorageStats,
   purgeExpiredPlayingCaches,
+  restoreFullAppBackupJson,
   RETENTION_OPTIONS_DAYS,
   setInfoRetentionDays,
 } from "../lib/db";
 import { fetchText, getCustomProxy, normalizeWorkerProxyUrl, setCustomProxy } from "../lib/http";
-import { buildLiveGuidesIndex } from "../lib/api";
+import { buildLiveGuidesIndex, pinGameToPlaying } from "../lib/api";
 import {
   getSteamGridDbApiKey,
   searchSteamGridDbGames,
@@ -647,8 +653,22 @@ export default function StorageModal({
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [msg, setMsg] = useState(null);
 
+  // Estado de Limpieza Selectiva por Categorías
+  const [cleanOpts, setCleanOpts] = useState({
+    trophies: false,
+    guidesPdfs: true,
+    coversAndFichas: true,
+    recents: false,
+  });
+
+  // Estado de Backup JSON Local (Exportar / Importar)
+  const [backupIncludeKeys, setBackupIncludeKeys] = useState(false);
+  const [backupReplaceMode, setBackupReplaceMode] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState(null);
+
   const syncSectionRef = useRef(null);
   const tokenInputRef = useRef(null);
+  const fileImportRef = useRef(null);
 
   const refreshLocalInputs = () => {
     setProxyUrl(getCustomProxy());
@@ -685,6 +705,7 @@ export default function StorageModal({
       setMsg(null);
       setGeminiFeedback(null);
       setSyncFeedback(null);
+      setBackupFeedback(null);
       setCopied(false);
       setConfirmResetAll(false);
       setShowCloudSecrets(false);
@@ -933,6 +954,100 @@ export default function StorageModal({
     }
   };
 
+  const handleRunSelectiveClean = async () => {
+    if (!cleanOpts.trophies && !cleanOpts.guidesPdfs && !cleanOpts.coversAndFichas && !cleanOpts.recents) {
+      setMsg("Marca al menos un elemento de la lista de limpieza selectiva.");
+      return;
+    }
+    setBusy(true);
+    setConfirmResetAll(false);
+    try {
+      const removed = await clearSelectiveCache({
+        clearTrophies: cleanOpts.trophies,
+        clearGuidesPdfs: cleanOpts.guidesPdfs,
+        clearCoversAndFichas: cleanOpts.coversAndFichas,
+        clearRecents: cleanOpts.recents,
+        protectPlayingAndFavorites: true,
+      });
+      await loadAll();
+      onMemoryChanged?.();
+      setMsg(
+        `✅ Limpieza selectiva completada (${removed} elementos en desuso eliminados). Los juegos en Jugando se han protegido.`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportJsonBackup = async () => {
+    setBusy(true);
+    setBackupFeedback(null);
+    try {
+      const backupObj = await buildFullAppBackupJson({ includeLocalKeys: backupIncludeKeys });
+      const blob = new Blob([JSON.stringify(backupObj, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `guias-downloader-backup-${dateTag}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
+
+      setBackupFeedback({
+        tone: "ok",
+        text: `✅ Backup JSON exportado (${backupObj.data.playing.length} jugando · ${backupObj.data.favorites.length} favoritos · ${backupObj.data.trophies.length} listas de trofeos).`,
+      });
+    } catch (err) {
+      setBackupFeedback({ tone: "err", text: err?.message || "No se pudo generar el archivo JSON de backup." });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportJsonFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setBusy(true);
+    setBackupFeedback({ tone: "info", text: "Leyendo e importando backup JSON…" });
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText);
+      const res = await restoreFullAppBackupJson(parsed, { replaceExisting: backupReplaceMode });
+      await loadAll();
+      onMemoryChanged?.();
+
+      // Si había juegos en Jugando cuyos PDFs aún no estaban descargados en este navegador, descargarlos en 2.º plano
+      if (res.missingPlayingGames?.length > 0) {
+        (async () => {
+          for (const g of res.missingPlayingGames.slice(0, 5)) {
+            try {
+              await pinGameToPlaying(g);
+              onMemoryChanged?.();
+            } catch {
+              // silencioso
+            }
+          }
+        })();
+      }
+
+      setBackupFeedback({
+        tone: "ok",
+        text: `✅ Backup restaurado con éxito (${res.playingCount} jugando · ${res.favoritesCount} favoritos · ${res.trophiesCount} listas de trofeos · ${res.progressCount} progresos).`,
+      });
+    } catch (err) {
+      setBackupFeedback({
+        tone: "err",
+        text: err?.message || "El archivo JSON no es válido o está dañado.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-2xl p-6 max-h-[92vh] overflow-y-auto" data-testid="storage-settings-modal">
@@ -1023,38 +1138,173 @@ export default function StorageModal({
             </p>
           </div>
 
-          <div className="space-y-2">
-            <button
-              type="button"
-              data-testid="smart-clean-memory-button"
-              disabled={busy}
-              onClick={handleSmartCleanMemory}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-50"
-            >
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              Limpiar memoria temporal (Conserva Jugando y Favoritos)
-            </button>
+          {/* Sub-sección de Limpieza Selectiva de elementos en desuso */}
+          <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c]/90 p-3 space-y-2.5" data-testid="selective-cleanup-panel">
+            <p className="text-[11px] font-mono2 font-bold uppercase tracking-wider text-cyan-300">
+              Limpieza selectiva de datos en desuso (protege Jugando):
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={cleanOpts.guidesPdfs}
+                  onChange={(e) => setCleanOpts((o) => ({ ...o, guidesPdfs: e.target.checked }))}
+                  className="h-4 w-4 rounded accent-cyan-400"
+                />
+                <span>Guías PDF temporales ({stats?.nonFavPdfsCount ?? 0})</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={cleanOpts.coversAndFichas}
+                  onChange={(e) => setCleanOpts((o) => ({ ...o, coversAndFichas: e.target.checked }))}
+                  className="h-4 w-4 rounded accent-cyan-400"
+                />
+                <span>Fichas y carátulas en desuso ({stats?.nonFavGamesCount ?? 0})</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={cleanOpts.trophies}
+                  onChange={(e) => setCleanOpts((o) => ({ ...o, trophies: e.target.checked }))}
+                  className="h-4 w-4 rounded accent-cyan-400"
+                />
+                <span>Trofeos fuera de Jugando ({stats?.trophiesCount ?? 0} total)</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={cleanOpts.recents}
+                  onChange={(e) => setCleanOpts((o) => ({ ...o, recents: e.target.checked }))}
+                  className="h-4 w-4 rounded accent-cyan-400"
+                />
+                <span>Historial recientes ({stats?.recentCount ?? 0})</span>
+              </label>
+            </div>
 
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2 pt-0.5">
               <button
                 type="button"
+                data-testid="selective-clean-button"
                 disabled={busy}
-                onClick={handleRebuildIndex}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15 disabled:opacity-50"
+                onClick={handleRunSelectiveClean}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/50 bg-cyan-500/15 px-3 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-500/25 transition-colors disabled:opacity-50"
               >
-                <RefreshCw className="h-3.5 w-3.5" /> Actualizar índice
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5 text-cyan-300" />}
+                Limpiar seleccionados
               </button>
+
               <button
                 type="button"
+                data-testid="smart-clean-memory-button"
                 disabled={busy}
-                onClick={handleClearEverything}
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/15 disabled:opacity-50"
+                onClick={handleSmartCleanMemory}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-cyan-500 px-3 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-50"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-                {confirmResetAll ? "Confirmar borrado total" : "Borrar todo (incl. Favoritos)"}
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                Limpieza rápida
               </button>
             </div>
           </div>
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleRebuildIndex}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15 disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Actualizar índice
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleClearEverything}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/15 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {confirmResetAll ? "Confirmar borrado total" : "Borrar todo (incl. Favoritos)"}
+            </button>
+          </div>
+        </div>
+
+        {/* BLOQUE DE COPIA DE SEGURIDAD JSON LOCAL (EXPORTAR / IMPORTAR) */}
+        <div className="mt-4 rounded-2xl border border-emerald-500/25 bg-[#070a10]/80 p-4 space-y-3" data-testid="json-backup-panel">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-xs font-mono2 font-bold uppercase tracking-wider text-emerald-400">
+              <FileJson className="h-3.5 w-3.5" /> Copia de Seguridad Local (Exportar / Importar JSON)
+            </h3>
+          </div>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            Guarda o restaura en un archivo <code className="text-emerald-300">.json</code> tus juegos en{" "}
+            <strong>Jugando</strong>, <strong>Favoritos</strong>, progreso de capítulos y trofeos, carátulas
+            personalizadas, listas de trofeos en caché y ajustes de retención.
+          </p>
+
+          <div className="space-y-1.5 text-xs text-slate-300">
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={backupIncludeKeys}
+                onChange={(e) => setBackupIncludeKeys(e.target.checked)}
+                className="h-4 w-4 rounded accent-emerald-400"
+              />
+              <span>Incluir mis claves API locales (Google AI Studio y SteamGridDB) al exportar</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={backupReplaceMode}
+                onChange={(e) => setBackupReplaceMode(e.target.checked)}
+                className="h-4 w-4 rounded accent-amber-400"
+              />
+              <span>Al importar: reemplazar mis listas actuales en lugar de fusionarlas</span>
+            </label>
+          </div>
+
+          <div className="flex flex-wrap gap-2.5 pt-0.5">
+            <button
+              type="button"
+              data-testid="export-json-backup-button"
+              disabled={busy}
+              onClick={handleExportJsonBackup}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-emerald-400 transition-colors disabled:opacity-50"
+            >
+              <Download className="h-4 w-4" /> Exportar Backup JSON
+            </button>
+
+            <input
+              ref={fileImportRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleImportJsonFile}
+              className="hidden"
+            />
+            <button
+              type="button"
+              data-testid="import-json-backup-button"
+              disabled={busy}
+              onClick={() => fileImportRef.current?.click()}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-emerald-400/50 bg-emerald-500/15 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-emerald-200 hover:bg-emerald-500/25 transition-colors disabled:opacity-50"
+            >
+              <Upload className="h-4 w-4" /> Importar Backup JSON
+            </button>
+          </div>
+
+          {backupFeedback && (
+            <p
+              className={cn(
+                "rounded-xl border px-3 py-2 text-xs",
+                backupFeedback.tone === "ok"
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                  : backupFeedback.tone === "err"
+                    ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                    : "border-cyan-500/35 bg-cyan-500/10 text-cyan-300",
+              )}
+            >
+              {backupFeedback.text}
+            </p>
+          )}
         </div>
 
         {/* BLOQUE 2: CLOUDFLARE WORKER Y STEAMGRIDDB */}

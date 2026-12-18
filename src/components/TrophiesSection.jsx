@@ -12,7 +12,12 @@ import {
   Trophy,
   X,
 } from "lucide-react";
-import { applyCustomTrophies, fetchSingleTrophyHowTo, getOrFetchGameTrophies } from "../lib/api";
+import {
+  applyCustomTrophies,
+  enrichCachedTrophiesIconsInBackground,
+  fetchSingleTrophyHowTo,
+  getOrFetchGameTrophies,
+} from "../lib/api";
 import { hasGeminiApiKey } from "../lib/geminiAi";
 import SafeCoverImage from "./SafeCoverImage";
 import { cn, normalize } from "../lib/utils";
@@ -226,11 +231,7 @@ function TrophyItemCard({ trophy, completed, sourceLabel, onToggleDone }) {
               <p className="mt-1 text-xs sm:text-sm text-slate-300 break-words">{trophy.requirement}</p>
             )}
 
-            {trophy.howTo && !expanded && (
-              <p className="mt-1.5 line-clamp-2 text-xs text-slate-400 whitespace-pre-line break-words">
-                {trophy.howTo}
-              </p>
-            )}
+
           </div>
         </div>
 
@@ -301,6 +302,7 @@ export default function TrophiesSection({
   onOpenSettings,
 }) {
   const [data, setData] = useState(null);
+  const [loadError, setLoadError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [gradeFilter, setGradeFilter] = useState("all");
@@ -317,6 +319,7 @@ export default function TrophiesSection({
     let cancelled = false;
     setLoading(true);
     setData(null);
+    setLoadError(null);
     setQuery("");
     setGradeFilter("all");
     setEditingCustom(false);
@@ -324,10 +327,20 @@ export default function TrophiesSection({
 
     getOrFetchGameTrophies(game, refreshTick > 0)
       .then((res) => {
-        if (!cancelled) setData(res);
+        if (cancelled) return;
+        setData(res);
+        // En segundo plano (sin bloquear las copas por defecto), cargar los iconos reales de PlayStation
+        if (res && !res.iconsResolved) {
+          enrichCachedTrophiesIconsInBackground(game, res).then((withIcons) => {
+            if (!cancelled && withIcons) setData(withIcons);
+          });
+        }
       })
-      .catch(() => {
-        if (!cancelled) setData(null);
+      .catch((err) => {
+        if (!cancelled) {
+          setData(null);
+          setLoadError(err?.message || null);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -361,6 +374,11 @@ export default function TrophiesSection({
       const { updatedGame, trophiesData } = await applyCustomTrophies(game, valToUse);
       onGameUpdated?.(updatedGame);
       setData(trophiesData);
+      if (trophiesData && !trophiesData.iconsResolved) {
+        enrichCachedTrophiesIconsInBackground(updatedGame, trophiesData).then((withIcons) => {
+          if (withIcons) setData(withIcons);
+        });
+      }
       if (trophiesData) {
         setEditingCustom(false);
       } else {
@@ -419,11 +437,7 @@ export default function TrophiesSection({
           <span className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-mono2 font-bold uppercase tracking-wider text-sky-300">
             {badgeConsole}
           </span>
-          {data && (
-            <span className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-mono2 uppercase text-cyan-300">
-              {activeSourceLabel}
-            </span>
-          )}
+
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -551,7 +565,7 @@ export default function TrophiesSection({
           ) : (
             <>
               <span className="text-slate-400">
-                No se pudo obtener la lista de trofeos para «{game.title}». Pulsa reintentar o ajusta el título arriba.
+                {loadError || `No se pudo obtener la lista de trofeos para «${game.title}». Pulsa reintentar o ajusta el título arriba.`}
               </span>
               <button
                 type="button"
@@ -601,8 +615,8 @@ export default function TrophiesSection({
                 <span className="inline-block bg-slate-950 border border-cyan-500/30 px-3.5 py-1.5 font-heading text-sm font-black italic uppercase tracking-wider text-white">
                   Datos del Platino
                 </span>
-                <span className="flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-full border border-amber-400/35 bg-amber-500/10 text-amber-400">
-                  <Trophy className="h-5 w-5" />
+                <span className="flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-full border border-sky-400/45 bg-sky-500/15 shadow-[0_0_16px_rgba(96,165,250,0.28)]">
+                  <TrophyCupIcon grade="platinum" className="h-7 w-7" />
                 </span>
               </div>
 

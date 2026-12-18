@@ -1032,3 +1032,214 @@ export async function applyVaultDatabaseSnapshot(snapshot, { replaceAll = false 
   await txDone(tx);
   return { missingPlayingGames };
 }
+
+
+// ------------------------------------------------------------ Limpieza Granular por Categorías (Trofeos, Guías PDF, Carátulas/Fichas, Recientes)
+export async function clearSelectiveCache({
+  clearTrophies = false,
+  clearGuidesPdfs = false,
+  clearCoversAndFichas = false,
+  clearRecents = false,
+  protectPlayingAndFavorites = true,
+} = {}) {
+  const db = await openDb();
+  const tx = db.transaction(
+    ["playing", "favorites", "games", "pdfs", "section_texts", "trophies", "recent_games", "meta"],
+    "readwrite",
+  );
+
+  const playingList = (await reqPromise(tx.objectStore("playing").getAll())) || [];
+  const favsList = (await reqPromise(tx.objectStore("favorites").getAll())) || [];
+  const playingUrls = new Set(playingList.map((p) => p.url));
+  const favUrls = new Set(favsList.map((f) => f.url));
+  const protectedUrls = protectPlayingAndFavorites
+    ? new Set([...playingUrls, ...favUrls])
+    : new Set(playingUrls); // Los activos en Jugando siempre conservan su integridad salvo reset de fábrica
+
+  const allGames = (await reqPromise(tx.objectStore("games").getAll())) || [];
+  const playingSectionUrls = new Set();
+  for (const g of allGames) {
+    if (playingUrls.has(g.url)) {
+      for (const grp of g.sections || []) {
+        for (const it of grp.items || []) {
+          if (it.url) playingSectionUrls.add(it.url);
+        }
+      }
+    }
+  }
+
+  let removedCount = 0;
+
+  if (clearTrophies) {
+    const trStore = tx.objectStore("trophies");
+    const allTr = (await reqPromise(trStore.getAll())) || [];
+    for (const tr of allTr) {
+      if (protectPlayingAndFavorites && playingUrls.has(tr.url)) continue;
+      trStore.delete(tr.url);
+      removedCount += 1;
+    }
+  }
+
+  if (clearGuidesPdfs) {
+    const pdfStore = tx.objectStore("pdfs");
+    const allPdfs = (await reqPromise(pdfStore.getAll())) || [];
+    for (const p of allPdfs) {
+      const inPlaying = (p.gameUrl && playingUrls.has(p.gameUrl)) || playingSectionUrls.has(p.url);
+      if (protectPlayingAndFavorites && inPlaying) continue;
+      pdfStore.delete(p.url);
+      removedCount += 1;
+    }
+
+    const txtStore = tx.objectStore("section_texts");
+    const allTxts = (await reqPromise(txtStore.getAll())) || [];
+    for (const t of allTxts) {
+      const inPlaying = (t.gameUrl && playingUrls.has(t.gameUrl)) || playingSectionUrls.has(t.url);
+      if (protectPlayingAndFavorites && inPlaying) continue;
+      txtStore.delete(t.url);
+    }
+
+    tx.objectStore("meta").put({ id: "playing_expiry_map", map: {} });
+  }
+
+  if (clearCoversAndFichas) {
+    const gStore = tx.objectStore("games");
+    for (const g of allGames) {
+      if (protectedUrls.has(g.url)) {
+        // Si queremos limpiar carátulas automáticas en desuso pero conservar el juego protegido, mantener sus datos personalizados
+        continue;
+      }
+      gStore.delete(g.url);
+      removedCount += 1;
+    }
+  }
+
+  if (clearRecents) {
+    const recStore = tx.objectStore("recent_games");
+    const allRecs = (await reqPromise(recStore.getAll())) || [];
+    for (const r of allRecs) {
+      recStore.delete(r.url);
+      removedCount += 1;
+    }
+  }
+
+  await txDone(tx);
+  return removedCount;
+}
+
+// ------------------------------------------------------------ Exportación e Importación JSON de Backup Local Completo
+export async function buildFullAppBackupJson({ includeLocalKeys = false } = {}) {
+  const db = await openDb();
+  const tx = db.transaction(["playing", "favorites", "recent_games", "progress", "games", "trophies"], "readonly");
+  const [playing, favorites, recents, progress, allGames, trophies] = await Promise.all([
+    reqPromise(tx.objectStore("playing").getAll()),
+    reqPromise(tx.objectStore("favorites").getAll()),
+    reqPromise(tx.objectStore("recent_games").getAll()),
+    reqPromise(tx.objectStore("progress").getAll()),
+    reqPromise(tx.objectStore("games").getAll()),
+    reqPromise(tx.objectStore("trophies").getAll()),
+  ]);
+
+  const relevantUrls = new Set([
+    ...(playing || []).map((x) => x.url),
+    ...(favorites || []).map((x) => x.url),
+    ...(recents || []).map((x) => x.url),
+    ...(progress || []).map((x) => x.url),
+    ...(trophies || []).map((x) => x.url),
+  ]);
+
+  const gamesToSave = (allGames || []).filter((g) => {
+    if (!g?.url) return false;
+    const hasCustom = Boolean(
+      g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
+    );
+    return relevantUrls.has(g.url) || hasCustom;
+  });
+
+  const payload = {
+    app: "guias-downloader",
+    backupVersion: 1,
+    exportedAt: new Date().toISOString(),
+    settings: {
+      infoRetentionDays: getInfoRetentionDays(),
+      collapsePlaying: localStorage.getItem("guias_collapse_playing_section") === "1",
+      collapseFavorites: localStorage.getItem("guias_collapse_favorites_section") === "1",
+      workerProxyUrl: localStorage.getItem("guias_custom_cors_proxy") || "",
+    },
+    data: {
+      playing: playing || [],
+      favorites: favorites || [],
+      recents: recents || [],
+      progress: progress || [],
+      games: gamesToSave,
+      trophies: trophies || [],
+      tombstones: loadSyncTombstones(),
+    },
+  };
+
+  if (includeLocalKeys) {
+    payload.localKeys = {
+      geminiApiKey: localStorage.getItem("guias_gemini_ai_studio_api_key") || "",
+      steamGridDbApiKey: localStorage.getItem("guias_steamgriddb_api_key") || "",
+    };
+  }
+
+  return payload;
+}
+
+export async function restoreFullAppBackupJson(parsedJson, { replaceExisting = false } = {}) {
+  if (!parsedJson || typeof parsedJson !== "object" || parsedJson.app !== "guias-downloader" || !parsedJson.data) {
+    throw new Error("El archivo seleccionado no es un JSON de backup válido de Guías Downloader.");
+  }
+
+  if (parsedJson.settings) {
+    if (typeof parsedJson.settings.infoRetentionDays === "number") {
+      setInfoRetentionDays(parsedJson.settings.infoRetentionDays);
+    }
+    if (typeof parsedJson.settings.collapsePlaying === "boolean") {
+      localStorage.setItem("guias_collapse_playing_section", parsedJson.settings.collapsePlaying ? "1" : "0");
+    }
+    if (typeof parsedJson.settings.collapseFavorites === "boolean") {
+      localStorage.setItem("guias_collapse_favorites_section", parsedJson.settings.collapseFavorites ? "1" : "0");
+    }
+    if (parsedJson.settings.workerProxyUrl && !localStorage.getItem("guias_custom_cors_proxy")) {
+      localStorage.setItem("guias_custom_cors_proxy", parsedJson.settings.workerProxyUrl);
+    }
+  }
+
+  if (parsedJson.localKeys) {
+    if (parsedJson.localKeys.geminiApiKey && !localStorage.getItem("guias_gemini_ai_studio_api_key")) {
+      localStorage.setItem("guias_gemini_ai_studio_api_key", parsedJson.localKeys.geminiApiKey);
+    }
+    if (parsedJson.localKeys.steamGridDbApiKey && !localStorage.getItem("guias_steamgriddb_api_key")) {
+      localStorage.setItem("guias_steamgriddb_api_key", parsedJson.localKeys.steamGridDbApiKey);
+    }
+  }
+
+  // Convertir los arrays del backup al formato snapshot de applyVaultDatabaseSnapshot
+  const toMap = (arr) => {
+    const m = {};
+    for (const item of Array.isArray(arr) ? arr : []) {
+      if (item?.url) m[item.url] = item;
+    }
+    return m;
+  };
+
+  const snap = {
+    playing: toMap(parsedJson.data.playing),
+    favorites: toMap(parsedJson.data.favorites),
+    recents: toMap(parsedJson.data.recents),
+    progress: toMap(parsedJson.data.progress),
+    games: toMap(parsedJson.data.games),
+    trophies: toMap(parsedJson.data.trophies),
+    tombstones: parsedJson.data.tombstones || loadSyncTombstones(),
+  };
+
+  const { missingPlayingGames } = await applyVaultDatabaseSnapshot(snap, { replaceAll: replaceExisting });
+  return {
+    playingCount: Object.keys(snap.playing).length,
+    favoritesCount: Object.keys(snap.favorites).length,
+    trophiesCount: Object.keys(snap.trophies).length,
+    progressCount: Object.keys(snap.progress).length,
+    missingPlayingGames,
+  };
+}

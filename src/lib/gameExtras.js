@@ -1701,11 +1701,7 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
   }
 
   if (collected.length < targetCount) {
-    let aiGameplayQuery = null;
-    if (collected.length === 0 && hasGeminiApiKey()) {
-      const aiMeta = await fetchMissingMetadataViaGeminiAi(preferredEn);
-      if (aiMeta?.englishTitle) aiGameplayQuery = `${aiMeta.englishTitle} gameplay walkthrough no commentary`;
-    }
+    const aiGameplayQuery = null; // No gastar cuota de Gemini en capturas; usar consulta directa de gameplay
 
     const ytQueries = Array.from(
       new Set([

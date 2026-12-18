@@ -1,7 +1,10 @@
 import JSZip from "jszip";
 import {
+  buildFullAppBackupJson,
+  clearSelectiveCache,
   countCachedPdfsForGame,
   deleteCachedPdf,
+  restoreFullAppBackupJson,
   getAllFavorites,
   getAllGuidesIndex,
   getAllPlaying,
@@ -34,8 +37,11 @@ import {
   upsertGuidesEntries,
 } from "./db";
 export {
+  buildFullAppBackupJson,
+  clearSelectiveCache,
   countCachedPdfsForGame,
   getAllFavorites,
+  restoreFullAppBackupJson,
   getAllPlaying,
   getAllProgressMap,
   getAllRecentGames,
@@ -73,6 +79,7 @@ import {
   fetchSingleTrophyHowTo,
   fetchTrofeosPsnByCustomInput,
   fetchTrofeosPsnGuide,
+  resolvePlayStationTrophyIconsInBackground,
   shouldCheckTrophiesForGame,
 } from "./trofeosPsn";
 export { detectPlayStationPlatform, fetchSingleTrophyHowTo, shouldCheckTrophiesForGame };
@@ -1019,6 +1026,22 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
     scheduleAutoCloudSync();
   }
   return data;
+}
+
+
+export async function enrichCachedTrophiesIconsInBackground(game, currentTrophiesData) {
+  if (!game?.url || !currentTrophiesData?.trophies?.length) return null;
+  if (currentTrophiesData.iconsResolved) return null;
+  try {
+    const updated = await resolvePlayStationTrophyIconsInBackground(game, currentTrophiesData);
+    if (updated) {
+      await saveCachedTrophies(game.url, updated);
+      return updated;
+    }
+  } catch {
+    // silencioso en segundo plano
+  }
+  return null;
 }
 
 export async function applyCustomTrophies(game, customInput) {

@@ -273,7 +273,7 @@ export default function App() {
 
       <footer className="border-t border-cyan-500/10 px-4 py-6 text-center text-xs text-slate-600">
         <span data-testid="creator-credit">
-          Datos y guías: eliteguias.com · Trofeos: laps4.com · gamerbase.net · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete
+          Datos y guías: eliteguias.com · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete
         </span>
       </footer>
 

@@ -51,7 +51,7 @@ function SectionRow({
     <div
       data-testid="section-row"
       className={cn(
-        "flex items-center justify-between gap-2 sm:gap-3 rounded-xl border px-3 sm:px-4 py-2.5 sm:py-3 transition-colors min-w-0",
+        "flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3 rounded-xl border px-3 sm:px-4 py-2.5 sm:py-3 transition-colors min-w-0 overflow-hidden",
         completed
           ? "border-emerald-500/40 bg-emerald-500/5"
           : checked && !isVideo
@@ -63,87 +63,91 @@ function SectionRow({
                 : "border-cyan-500/10 bg-[#0b111c]/60",
       )}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
-        {isVideo ? (
-          <span
-            className="h-4 w-4 shrink-0 rounded-full border border-slate-700 bg-slate-800/60 opacity-40"
-            title="Los enlaces de vídeo no se convierten a PDF"
-          />
-        ) : (
-          <Checkbox
-            checked={checked}
-            onCheckedChange={() => onToggle(item.index)}
-            data-testid="section-checkbox"
-            aria-label={`Marcar ${item.filename} para descarga`}
-          />
-        )}
-
-        <button
-          type="button"
-          data-testid="section-complete-toggle"
-          onClick={() => onToggleCompleted(item.index)}
-          title={completed ? "Capítulo completado (clic para desmarcar)" : "Marcar capítulo como leído / completado"}
-          className="shrink-0 text-slate-500 hover:text-emerald-400 transition-colors"
-        >
-          {completed ? (
-            <CheckCircle2 className="h-5 w-5 text-emerald-400" />
-          ) : (
-            <Circle className="h-5 w-5" />
-          )}
-        </button>
-
-        <span
-          className={cn(
-            "flex h-7 w-7 shrink-0 items-center justify-center rounded-md",
-            isVideo
-              ? "bg-fuchsia-500/15 text-fuchsia-400"
-              : isExternalWeb
-                ? "bg-amber-500/15 text-amber-400"
-                : "bg-cyan-500/10 text-cyan-400",
-          )}
-        >
+      <div className="flex min-w-0 flex-1 items-start sm:items-center gap-2 sm:gap-3 overflow-hidden">
+        <div className="mt-0.5 sm:mt-0 flex shrink-0 items-center gap-2">
           {isVideo ? (
-            <Video className="h-3.5 w-3.5" />
-          ) : isExternalWeb ? (
-            <Globe className="h-3.5 w-3.5" />
+            <span
+              className="h-4 w-4 shrink-0 rounded-full border border-slate-700 bg-slate-800/60 opacity-40"
+              title="Los enlaces de vídeo no se convierten a PDF"
+            />
           ) : (
-            <FileText className="h-3.5 w-3.5" />
+            <Checkbox
+              checked={checked}
+              onCheckedChange={() => onToggle(item.index)}
+              data-testid="section-checkbox"
+              aria-label={`Marcar ${item.filename} para descarga`}
+            />
           )}
-        </span>
 
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <p className={cn("truncate text-sm", completed ? "line-through text-slate-400" : "text-slate-200")}>
-              {item.filename}
-            </p>
-            {completed && (
-              <span className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-emerald-300">
-                Completado
-              </span>
+          <button
+            type="button"
+            data-testid="section-complete-toggle"
+            onClick={() => onToggleCompleted(item.index)}
+            title={completed ? "Capítulo completado (clic para desmarcar)" : "Marcar capítulo como leído / completado"}
+            className="shrink-0 text-slate-500 hover:text-emerald-400 transition-colors"
+          >
+            {completed ? (
+              <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+            ) : (
+              <Circle className="h-5 w-5" />
             )}
-            {isVideo && (
-              <span className="shrink-0 rounded-md border border-fuchsia-500/35 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-fuchsia-300">
-                Vídeo · {item.host || "Externo"}
-              </span>
+          </button>
+
+          <span
+            className={cn(
+              "flex h-7 w-7 shrink-0 items-center justify-center rounded-md",
+              isVideo
+                ? "bg-fuchsia-500/15 text-fuchsia-400"
+                : isExternalWeb
+                  ? "bg-amber-500/15 text-amber-400"
+                  : "bg-cyan-500/10 text-cyan-400",
             )}
-            {isExternalWeb && (
-              <span className="shrink-0 rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
-                Web · {item.host || "Externa"}
-              </span>
+          >
+            {isVideo ? (
+              <Video className="h-3.5 w-3.5" />
+            ) : isExternalWeb ? (
+              <Globe className="h-3.5 w-3.5" />
+            ) : (
+              <FileText className="h-3.5 w-3.5" />
             )}
-          </div>
-          {error && <p className="truncate text-xs text-rose-400">{error}</p>}
+          </span>
+        </div>
+
+        <div className="min-w-0 flex-1 overflow-hidden">
+          <p className={cn("truncate text-sm font-medium", completed ? "line-through text-slate-400" : "text-slate-200")}>
+            {item.filename}
+          </p>
+          {(completed || isVideo || isExternalWeb) && (
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
+              {completed && (
+                <span className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-emerald-300">
+                  Completado
+                </span>
+              )}
+              {isVideo && (
+                <span className="max-w-full truncate rounded-md border border-fuchsia-500/35 bg-fuchsia-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-fuchsia-300">
+                  Vídeo · {item.host || "Externo"}
+                </span>
+              )}
+              {isExternalWeb && (
+                <span className="max-w-full truncate rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
+                  Web · {item.host || "Externa"}
+                </span>
+              )}
+            </div>
+          )}
+          {error && <p className="mt-1 truncate text-xs text-rose-400">{error}</p>}
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center justify-end gap-2 self-end sm:self-center">
         {isVideo ? (
           <>
             {item.embedUrl && onPlayVideo && (
               <button
                 type="button"
                 onClick={() => onPlayVideo(item)}
-                className="flex items-center gap-1.5 rounded-full border border-fuchsia-500/50 px-3 py-1.5 text-sm text-fuchsia-300 hover:bg-fuchsia-500/20 transition-colors"
+                className="flex items-center gap-1.5 rounded-full border border-fuchsia-500/50 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm text-fuchsia-300 hover:bg-fuchsia-500/20 transition-colors"
               >
                 <Play className="h-3.5 w-3.5" /> Ver vídeo
               </button>
@@ -152,7 +156,7 @@ function SectionRow({
               href={item.url}
               target="_blank"
               rel="noreferrer"
-              className="flex items-center gap-1.5 rounded-full bg-fuchsia-500 px-3 py-1.5 text-sm font-bold text-slate-950 hover:bg-fuchsia-400 transition-colors"
+              className="flex items-center gap-1.5 rounded-full bg-fuchsia-500 px-3 py-1.5 text-xs sm:text-sm font-bold text-slate-950 hover:bg-fuchsia-400 transition-colors"
             >
               <ExternalLink className="h-3.5 w-3.5" /> Abrir
             </a>
@@ -163,7 +167,7 @@ function SectionRow({
               href={item.url}
               target="_blank"
               rel="noreferrer"
-              className="flex items-center gap-1.5 rounded-full bg-amber-400 px-3 py-1.5 text-sm font-bold text-slate-950 hover:bg-amber-300 transition-colors"
+              className="flex items-center gap-1.5 rounded-full bg-amber-400 px-3 py-1.5 text-xs sm:text-sm font-bold text-slate-950 hover:bg-amber-300 transition-colors"
             >
               <ExternalLink className="h-3.5 w-3.5" /> Abrir web
             </a>
@@ -173,7 +177,7 @@ function SectionRow({
               onClick={download}
               disabled={loading}
               title="Intentar extraer texto de la web externa a PDF"
-              className="flex items-center gap-1.5 rounded-full border border-cyan-500/40 px-3 py-1.5 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
+              className="flex items-center gap-1.5 rounded-full border border-cyan-500/40 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
             >
               {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} PDF
             </button>

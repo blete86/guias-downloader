@@ -1200,6 +1200,29 @@ export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
     if (data.platforms?.mac) platforms.push("macOS");
     if (data.platforms?.linux) platforms.push("Linux");
 
+    // Cruzar con Wikidata por Steam App ID / título para enriquecer plataformas de consola (PS5, PS4, Switch, Xbox)
+    try {
+      const wd = await resolveWikidataGameIds(title, data.release_date?.date || "");
+      if (wd?.qid) {
+        const entRes = await fetch(
+          `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${wd.qid}&props=claims&format=json&origin=*`,
+          { signal: AbortSignal.timeout(4500) },
+        ).then((r) => r.json());
+        const pIds = claimAllEntityIds(entRes?.entities?.[wd.qid], "P400").slice(0, 15);
+        if (pIds.length > 0) {
+          const lblData = await fetch(
+            `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${pIds.join("|")}&props=labels&languages=es|en&format=json&origin=*`,
+            { signal: AbortSignal.timeout(4500) },
+          ).then((r) => r.json());
+          for (const lbl of claimAllLabelsFromIds(lblData?.entities || {}, pIds)) {
+            if (!platforms.some((p) => normalize(p) === normalize(lbl))) platforms.push(lbl);
+          }
+        }
+      }
+    } catch {
+      // opcional
+    }
+
     const screenshots = (data.screenshots || [])
       .slice(0, 6)
       .map((s) => s.path_thumbnail || s.path_full)

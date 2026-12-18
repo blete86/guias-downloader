@@ -18,6 +18,15 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
 
+  const selectedRef = useRef(selected);
+  const storageOpenRef = useRef(storageOpen);
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
+  useEffect(() => {
+    storageOpenRef.current = storageOpen;
+  }, [storageOpen]);
+
   const showSyncToast = (text, tone = "ok") => {
     clearTimeout(toastTimerRef.current);
     setToast({ text, tone });
@@ -30,6 +39,38 @@ export default function App() {
       unsub();
       clearTimeout(toastTimerRef.current);
     };
+  }, []);
+
+  // Gestión del historial para que el botón físico / gesto "Atrás" del móvil vuelva al buscador sin cerrar la app
+  useEffect(() => {
+    if (!window.history.state || !window.history.state.guiasView) {
+      window.history.replaceState({ guiasView: "home" }, "");
+    }
+
+    const onPopState = (event) => {
+      const st = event.state;
+      if (storageOpenRef.current) {
+        setStorageOpen(false);
+        setFocusSyncSection(false);
+        // Si estábamos dentro de un juego, mantener la entrada del juego en el historial
+        if (selectedRef.current && (!st || st.guiasView !== "game")) {
+          window.history.pushState({ guiasView: "game", game: selectedRef.current }, "");
+        }
+        return;
+      }
+
+      if (st?.guiasView === "game" && st.game) {
+        setSelected(st.game);
+        window.scrollTo({ top: 0 });
+      } else {
+        setSelected(null);
+        setLibraryRev((r) => r + 1);
+        window.scrollTo({ top: 0 });
+      }
+    };
+
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
   useEffect(() => {
@@ -49,6 +90,10 @@ export default function App() {
   };
 
   const goHome = () => {
+    if (window.history.state?.guiasView === "game") {
+      window.history.back();
+      return;
+    }
     setSelected(null);
     setLibraryRev((r) => r + 1);
     window.scrollTo({ top: 0 });
@@ -56,6 +101,11 @@ export default function App() {
 
   const openGame = (game) => {
     setSelected(game);
+    if (window.history.state?.guiasView === "game") {
+      window.history.replaceState({ guiasView: "game", game }, "");
+    } else {
+      window.history.pushState({ guiasView: "game", game }, "");
+    }
     window.scrollTo({ top: 0 });
   };
 
@@ -88,61 +138,63 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen grid-overlay">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip grid-overlay">
       <header className="sticky top-0 z-40 border-b border-cyan-500/15 bg-[#070a10]/85 backdrop-blur-xl">
-        <div className="mx-auto max-w-6xl px-4 sm:px-5 py-3 flex items-center justify-between gap-2.5">
+        <div className="mx-auto max-w-6xl px-3.5 sm:px-5 py-3 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={goHome}
             data-testid="logo-home"
             aria-label="Guías Downloader"
-            className="flex items-center gap-2.5 min-w-0"
+            className="flex items-center gap-2 min-w-0"
           >
-            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-400 glow-cyan">
-              <Gamepad2 className="h-5 w-5" />
+            <span className="flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-400 glow-cyan">
+              <Gamepad2 className="h-4 w-4 sm:h-5 sm:w-5" />
             </span>
             <span className="truncate font-heading text-base sm:text-lg font-black uppercase tracking-tight text-white">
               Guías <span className="text-cyan-400">Downloader</span>
             </span>
           </button>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {installPrompt && (
               <button
                 type="button"
                 onClick={installPwa}
                 data-testid="pwa-install-button"
-                className="flex items-center gap-1.5 rounded-full bg-cyan-500/15 border border-cyan-400/40 px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25 transition-colors"
+                aria-label="Instalar App"
+                className="flex items-center gap-1.5 rounded-full bg-cyan-500/15 border border-cyan-400/40 p-2 sm:px-3 sm:py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25 transition-colors"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Instalar App</span>
               </button>
             )}
 
-            {/* Botón directo de Sincronización Cifrada PC <-> Móvil */}
+            {/* En móvil muestra únicamente la nube y la bolita de estado; en escritorio incluye el texto Sincronizar */}
             <button
               type="button"
               onClick={handleHeaderQuickSync}
               disabled={syncStatus.syncing}
               data-testid="header-sync-button"
+              aria-label="Sincronizar"
               title={
                 syncStatus.ready
-                  ? `Sincronizar ahora PC ↔ Móvil (${syncStatus.badgeText})`
-                  : "Configurar Sincronización Cifrada PC ↔ Móvil"
+                  ? `Sincronizar ahora (${syncStatus.badgeText})`
+                  : "Configurar Sincronización"
               }
               className={cn(
-                "relative flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-70",
+                "relative flex items-center justify-center gap-1.5 rounded-full border p-2 sm:px-3 sm:py-1.5 text-xs font-semibold transition-colors disabled:opacity-70",
                 syncStatus.ready
                   ? "border-indigo-400/50 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"
                   : "border-cyan-500/25 text-slate-300 hover:border-indigo-400/50 hover:text-indigo-200",
               )}
             >
               {syncStatus.syncing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-300" />
+                <Loader2 className="h-4 w-4 sm:h-3.5 sm:w-3.5 animate-spin text-indigo-300" />
               ) : (
-                <Cloud className="h-3.5 w-3.5 text-sky-400" />
+                <Cloud className="h-4 w-4 sm:h-3.5 sm:w-3.5 text-sky-400" />
               )}
-              <span>{syncStatus.syncing ? "Sincronizando…" : "Sincronizar"}</span>
+              <span className="hidden sm:inline">{syncStatus.syncing ? "Sincronizando…" : "Sincronizar"}</span>
               {syncStatus.configured && !syncStatus.syncing && (
                 <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
               )}
@@ -152,10 +204,11 @@ export default function App() {
               type="button"
               onClick={() => openSettings(false)}
               data-testid="local-storage-button"
-              title="Configuración, Memoria IndexedDB y Sincronización"
-              className="flex items-center gap-1.5 rounded-full border border-cyan-500/25 px-3 py-1.5 text-xs text-slate-300 hover:border-cyan-400/60 hover:text-cyan-300 transition-colors"
+              aria-label="Configuración"
+              title="Configuración y Memoria IndexedDB"
+              className="flex items-center justify-center gap-1.5 rounded-full border border-cyan-500/25 p-2 sm:px-3 sm:py-1.5 text-xs text-slate-300 hover:border-cyan-400/60 hover:text-cyan-300 transition-colors"
             >
-              <Settings className="h-3.5 w-3.5 text-cyan-400" />
+              <Settings className="h-4 w-4 sm:h-3.5 sm:w-3.5 text-cyan-400" />
               <span className="hidden md:inline">Configuración</span>
             </button>
 
@@ -166,7 +219,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-5 py-8">
+      <main className="mx-auto w-full max-w-6xl px-3.5 sm:px-5 py-6 sm:py-8">
         <AnimatePresence mode="wait">
           {selected ? (
             <motion.div
@@ -175,13 +228,14 @@ export default function App() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -8 }}
               transition={{ duration: 0.25 }}
+              className="w-full min-w-0"
             >
               <GameDetail game={selected} syncRev={libraryRev} onBack={goHome} />
             </motion.div>
           ) : (
             <motion.section
               key="home"
-              className="py-10 sm:py-20 text-center"
+              className="py-8 sm:py-20 text-center w-full min-w-0"
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -8 }}
@@ -189,23 +243,23 @@ export default function App() {
             >
               <p
                 data-testid="home-eyebrow"
-                className="text-[11px] font-mono2 uppercase tracking-[0.4em] text-cyan-400 mb-4"
+                className="text-[11px] font-mono2 uppercase tracking-[0.3em] sm:tracking-[0.4em] text-cyan-400 mb-4"
               >
                 Guías de videojuegos
               </p>
-              <h1 className="font-heading text-4xl sm:text-6xl font-black uppercase tracking-tight text-white text-glow-cyan leading-[0.95]">
+              <h1 className="font-heading text-3xl sm:text-6xl font-black uppercase tracking-tight text-white text-glow-cyan leading-[0.98]">
                 Encuentra tu guía.
                 <span className="block text-cyan-400">Descárgala en PDF.</span>
               </h1>
-              <p className="mt-5 text-slate-400 max-w-xl mx-auto">
+              <p className="mt-4 sm:mt-5 text-sm sm:text-base text-slate-400 max-w-xl mx-auto px-1">
                 Busca cualquier juego (con o sin guía), consulta Metacritic, duración, trofeos de PS5/PS4, gameplay e
-                imágenes, sincroniza tus favoritos entre PC y móvil y descarga sus secciones en PDF.
+                imágenes, guarda tus favoritos en memoria local y descarga sus secciones en PDF.
               </p>
-              <div className="mt-10">
+              <div className="mt-8 sm:mt-10">
                 <SearchBar onSelect={openGame} />
               </div>
-              <p className="mt-6 text-[11px] font-mono2 uppercase tracking-[0.25em] text-slate-500">
-                + 1300 guías + catálogo universal · sincronización cifrada PC ↔ Móvil
+              <p className="mt-5 sm:mt-6 text-[10px] sm:text-[11px] font-mono2 uppercase tracking-[0.2em] sm:tracking-[0.25em] text-slate-500">
+                + 1300 guías + catálogo universal · escribe para ver sugerencias en tiempo real
               </p>
 
               <PersonalLibrary key={libraryRev} onSelectGame={openGame} />
@@ -214,13 +268,12 @@ export default function App() {
         </AnimatePresence>
       </main>
 
-      <footer className="border-t border-cyan-500/10 py-6 text-center text-xs text-slate-600">
+      <footer className="border-t border-cyan-500/10 px-4 py-6 text-center text-xs text-slate-600">
         <span data-testid="creator-credit">
           Datos y guías: eliteguias.com · Trofeos: trofeospsn.com · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete
         </span>
       </footer>
 
-      {/* Aviso flotante no bloqueante de sincronización */}
       <AnimatePresence>
         {toast && (
           <motion.div
@@ -228,7 +281,7 @@ export default function App() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 18 }}
             className={cn(
-              "fixed bottom-5 right-5 left-5 sm:left-auto sm:max-w-md z-50 flex items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-xs shadow-2xl backdrop-blur-xl",
+              "fixed bottom-4 right-4 left-4 sm:left-auto sm:max-w-md z-50 flex items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-xs shadow-2xl backdrop-blur-xl",
               toast.tone === "ok"
                 ? "border-emerald-400/45 bg-[#071512]/95 text-emerald-200"
                 : toast.tone === "err"

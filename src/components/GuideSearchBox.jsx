@@ -57,7 +57,7 @@ export default function GuideSearchBox({ game, onViewSection }) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Buscar jefe, arma, misión, llave o NPC dentro de todos los capítulos…"
-            className="w-full rounded-xl border border-cyan-500/30 bg-[#070a10] pl-10 pr-9 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400"
+            className="w-full rounded-xl border border-cyan-500/30 bg-[#070a10] pl-10 pr-9 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400"
           />
           {query && (
             <button

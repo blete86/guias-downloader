@@ -52,9 +52,11 @@ import {
 import {
   detectPlayStationPlatform,
   fetchSingleTrophyHowTo,
+  fetchTrofeosPsnByCustomInput,
   fetchTrofeosPsnGuide,
+  shouldCheckTrophiesForGame,
 } from "./trofeosPsn";
-export { detectPlayStationPlatform, fetchSingleTrophyHowTo };
+export { detectPlayStationPlatform, fetchSingleTrophyHowTo, shouldCheckTrophiesForGame };
 import {
   ELITEGUIAS_BASE,
   fetchYoutube,
@@ -650,6 +652,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
       if (screenshots?.length) applyPatch({ screenshots });
     }),
     wdPromise.then(async (wdInfo) => {
+      if (wdInfo?.englishTitle) applyPatch({ english_title: wdInfo.englishTitle });
       await Promise.allSettled([
         (baseGame.custom_cover_art
           ? Promise.resolve(baseGame.custom_cover_art)
@@ -925,19 +928,54 @@ export function splitZipBlobIntoParts(zipBlob, baseZipName, maxPartMb = 50) {
 // ------------------------------------------------ Trofeos PS5 / PS4 (trofeospsn.com)
 export async function getOrFetchGameTrophies(game, forceRefresh = false) {
   if (!game?.url) return null;
-  const psConsole = detectPlayStationPlatform(game.platform || "");
-  if (!psConsole) return null;
+  if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
 
   if (!forceRefresh) {
     const cached = await getCachedTrophies(game.url);
     if (cached?.data) return cached.data;
   }
 
-  const data = await fetchTrofeosPsnGuide(game.title || game.name || "", game.platform || "");
+  let data = null;
+  if (game.custom_trophies_query) {
+    data = await fetchTrofeosPsnByCustomInput(game.custom_trophies_query, game.platform || "");
+  } else {
+    data = await fetchTrofeosPsnGuide(
+      game.title || game.name || "",
+      game.platform || "",
+      game.english_title || "",
+      Boolean(game.is_catalog_only),
+    );
+  }
+
   if (data) {
     await saveCachedTrophies(game.url, data);
   }
   return data;
+}
+
+export async function applyCustomTrophies(game, customInput) {
+  if (!game?.url) throw new Error("Juego no válido");
+  const clean = (customInput || "").trim();
+  const updatedGame = {
+    ...game,
+    custom_trophies_query: clean || null,
+  };
+  await persistUpdatedGameEverywhere(updatedGame);
+
+  let data = null;
+  if (clean) {
+    data = await fetchTrofeosPsnByCustomInput(clean, game.platform || "");
+  } else {
+    data = await fetchTrofeosPsnGuide(
+      game.title || game.name || "",
+      game.platform || "",
+      game.english_title || "",
+      Boolean(game.is_catalog_only),
+    );
+  }
+
+  await saveCachedTrophies(game.url, data);
+  return { updatedGame, trophiesData: data };
 }
 
 // ------------------------------------------------ Favoritos con acceso Offline sin regenerar
@@ -966,7 +1004,7 @@ export async function pinGameToFavorites(game, onProgress) {
   await saveCachedGame(game);
 
   // 2) Si es de PS5/PS4, asegurar que sus trofeos también queden guardados en local
-  if (detectPlayStationPlatform(game.platform || "")) {
+  if (shouldCheckTrophiesForGame(game)) {
     getOrFetchGameTrophies(game, false).catch(() => {});
   }
 

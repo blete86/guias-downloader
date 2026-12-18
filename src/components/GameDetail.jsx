@@ -25,6 +25,7 @@ import {
   preloadPdfFonts,
   removeFavorite,
   saveGameProgress,
+  shouldCheckTrophiesForGame,
 } from "../lib/api";
 import { HltbDeck, InfoPanel, MetacriticBadge } from "./Stats";
 import Gallery from "./Gallery";
@@ -55,6 +56,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
   const [pinningProgress, setPinningProgress] = useState(null);
   const [completedSections, setCompletedSections] = useState([]);
   const [completedTrophies, setCompletedTrophies] = useState([]);
+  const [prePlatinumTrophies, setPrePlatinumTrophies] = useState(null);
 
   const enrichingUrlRef = useRef(null);
 
@@ -73,10 +75,12 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
       .then((prog) => {
         setCompletedSections(prog.completedSections || []);
         setCompletedTrophies(prog.completedTrophies || []);
+        setPrePlatinumTrophies(Array.isArray(prog.prePlatinumTrophies) ? prog.prePlatinumTrophies : null);
       })
       .catch(() => {
         setCompletedSections([]);
         setCompletedTrophies([]);
+        setPrePlatinumTrophies(null);
       });
   }, [picked.url, syncRev]);
 
@@ -171,13 +175,64 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     await saveGameProgress(picked.url, { completedSections: next });
   };
 
-  const handleToggleTrophyCompleted = async (trophyId) => {
-    const set = new Set(completedTrophies);
-    if (set.has(trophyId)) set.delete(trophyId);
-    else set.add(trophyId);
-    const next = Array.from(set);
-    setCompletedTrophies(next);
-    await saveGameProgress(picked.url, { completedTrophies: next });
+  /**
+   * Lógica inteligente del Trofeo de Platino:
+   * - Si marcas el Platino: guarda cómo estaban los trofeos justo antes (ej. 5 de 20) y marca TODOS los trofeos (20/20).
+   * - Si desmarcas el Platino: restaura exactamente los trofeos que tenías marcados antes de marcar el Platino (esos 5).
+   * - Si desmarcas un trofeo normal teniendo el Platino activo: desmarca ese trofeo y el Platino.
+   */
+  const handleToggleTrophyItem = async (trophy, allTrophiesList = []) => {
+    const currentSet = new Set(completedTrophies);
+    const allIds = allTrophiesList.map((t) => t.id);
+    const platTrophy = allTrophiesList.find((t) => t.grade === "platinum");
+    const isClickingPlatinum = trophy.grade === "platinum" || (platTrophy && trophy.id === platTrophy.id);
+
+    let nextCompleted = [];
+    let nextPrePlatinum = prePlatinumTrophies;
+
+    if (isClickingPlatinum) {
+      const wasCompleted = currentSet.has(trophy.id);
+      if (!wasCompleted) {
+        // Guardar foto exacta de los trofeos previos (sin el platino) y marcar todos
+        nextPrePlatinum = completedTrophies.filter((id) => id !== trophy.id);
+        nextCompleted = allIds.length > 0 ? Array.from(new Set([...completedTrophies, ...allIds])) : [trophy.id];
+      } else {
+        // Restaurar exactamente la lista previa que había justo antes de marcar el Platino
+        nextCompleted = Array.isArray(prePlatinumTrophies)
+          ? prePlatinumTrophies.filter((id) => id !== trophy.id)
+          : [];
+        nextPrePlatinum = null;
+      }
+    } else {
+      if (currentSet.has(trophy.id)) {
+        currentSet.delete(trophy.id);
+        // Si estaba marcado el Platino y quitamos un trofeo, el Platino deja de estar conseguido
+        if (platTrophy && currentSet.has(platTrophy.id)) {
+          currentSet.delete(platTrophy.id);
+        }
+        nextPrePlatinum = null;
+        nextCompleted = Array.from(currentSet);
+      } else {
+        const snapshotBeforeLast = Array.from(currentSet);
+        currentSet.add(trophy.id);
+        // Si con este trofeo ya están todos los demás trofeos conseguidos, marcar también el Platino automáticamente
+        if (platTrophy && allIds.length > 1) {
+          const nonPlatIds = allIds.filter((id) => id !== platTrophy.id);
+          if (nonPlatIds.every((id) => currentSet.has(id))) {
+            nextPrePlatinum = snapshotBeforeLast.filter((id) => id !== platTrophy.id);
+            currentSet.add(platTrophy.id);
+          }
+        }
+        nextCompleted = Array.from(currentSet);
+      }
+    }
+
+    setCompletedTrophies(nextCompleted);
+    setPrePlatinumTrophies(nextPrePlatinum);
+    await saveGameProgress(picked.url, {
+      completedTrophies: nextCompleted,
+      prePlatinumTrophies: nextPrePlatinum,
+    });
   };
 
   const refresh = async () => {
@@ -206,7 +261,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
       type="button"
       onClick={onBack}
       data-testid="back-button"
-      className="mb-6 inline-flex items-center gap-1.5 text-sm text-cyan-400 hover:text-cyan-300"
+      className="mb-5 sm:mb-6 inline-flex items-center gap-1.5 text-sm text-cyan-400 hover:text-cyan-300"
     >
       <ChevronLeft className="h-4 w-4" /> Volver al buscador
     </button>
@@ -237,7 +292,8 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
 
   const chosen = allItems.filter((i) => selected.has(i.index) && i.kind !== "video");
   const hasAnyTextSection = allItems.some((i) => i.kind !== "video" && i.kind !== "external_web");
-  const psConsole = detectPlayStationPlatform(game.platform || "");
+  const explicitPsConsole = detectPlayStationPlatform(game.platform || "");
+  const checkTrophies = shouldCheckTrophiesForGame(game) || Boolean(game.custom_trophies_query);
   const extrasBusy = loadingExtras || refreshing;
 
   const coverCandidates = [game.custom_cover_art, game.cover_art, game.cover, game.banner].filter(
@@ -246,12 +302,12 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
   const activeCoverSrc = coverCandidates[0] || game.banner || game.cover;
 
   return (
-    <div className="space-y-8" data-testid="game-detail">
+    <div className="space-y-7 sm:space-y-8 w-full min-w-0" data-testid="game-detail">
       <div>
         {back}
-        <div className="grid gap-7 md:grid-cols-[1.08fr_1.92fr] md:items-center">
+        <div className="grid gap-6 sm:gap-7 md:grid-cols-[1.08fr_1.92fr] md:items-center min-w-0">
           {/* Portada sin recuadro alrededor: clicable para elegir carátula en SteamGridDB o por URL */}
-          <div className="flex items-center justify-center w-full max-w-[340px] mx-auto md:max-w-none md:h-full">
+          <div className="flex items-center justify-center w-full max-w-[300px] sm:max-w-[340px] mx-auto md:max-w-none md:h-full">
             <button
               type="button"
               data-testid="cover-picker-trigger"
@@ -273,14 +329,14 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
                     }}
                     alt={`Carátula de ${game.title}`}
                     data-testid="game-cover"
-                    className="w-full h-auto max-h-[460px] md:max-h-[510px] object-contain rounded-2xl drop-shadow-[0_18px_42px_rgba(0,0,0,0.82)] transition-transform duration-300 group-hover:scale-[1.015]"
+                    className="w-full h-auto max-h-[420px] sm:max-h-[460px] md:max-h-[510px] object-contain rounded-2xl drop-shadow-[0_18px_42px_rgba(0,0,0,0.82)] transition-transform duration-300 group-hover:scale-[1.015]"
                   />
                   <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/50 bg-[#070a10]/85 px-3 py-1.5 text-xs font-semibold text-cyan-300 opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100">
                     <ImagePlus className="h-3.5 w-3.5" /> Elegir portada
                   </span>
                 </>
               ) : (
-                <div className="flex min-h-[320px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-cyan-500/30 p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-400 hover:border-cyan-400 hover:text-cyan-300 transition-colors">
+                <div className="flex min-h-[280px] sm:min-h-[320px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-cyan-500/30 p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-400 hover:border-cyan-400 hover:text-cyan-300 transition-colors">
                   <ImagePlus className="h-6 w-6 text-cyan-400" />
                   <span>Elegir portada (SteamGridDB)</span>
                 </div>
@@ -288,81 +344,85 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
             </button>
           </div>
 
-          <div className="flex flex-col justify-between gap-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <p className="text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
-                  {game.is_catalog_only ? "Ficha de videojuego · Sin guía escrita" : "Guía de videojuego"}
+          <div className="flex flex-col justify-between gap-4 min-w-0 w-full">
+            {/* Cabecera alineada a todo el ancho en móvil: etiqueta + iconos arriba, y título ocupando el 100% del ancho debajo */}
+            <div className="w-full min-w-0 space-y-2">
+              <div className="flex items-center justify-between gap-2 w-full">
+                <p className="min-w-0 truncate text-[10px] sm:text-[11px] font-mono2 uppercase tracking-[0.22em] sm:tracking-[0.3em] text-cyan-400">
+                  {game.is_catalog_only ? "Ficha · Sin guía escrita" : "Guía de videojuego"}
                 </p>
-                <h1
-                  data-testid="game-title"
-                  className="font-heading text-4xl sm:text-5xl font-black uppercase tracking-tight text-white text-glow-cyan"
-                >
-                  {game.title}
-                </h1>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  {/* En móvil muestra únicamente el icono del corazón; en escritorio incluye el texto */}
+                  <button
+                    type="button"
+                    data-testid="favorite-toggle-button"
+                    onClick={handleToggleFavorite}
+                    disabled={!!pinningProgress}
+                    aria-label={favoriteRecord ? "Quitar de favoritos" : "Guardar favorito"}
+                    title={
+                      favoriteRecord
+                        ? "Guardado en Favoritos con PDFs listos en memoria local (clic para quitar)"
+                        : "Guardar en Favoritos y pre-guardar todos los PDFs para acceso instantáneo sin regenerar"
+                    }
+                    className={cn(
+                      "flex items-center justify-center gap-2 rounded-full border p-2.5 sm:px-4 sm:py-2 text-sm font-semibold transition-colors disabled:opacity-70",
+                      favoriteRecord
+                        ? "border-pink-400/60 bg-pink-500/20 text-pink-200 hover:bg-pink-500/30"
+                        : "border-pink-500/40 text-pink-300 hover:bg-pink-500/15",
+                    )}
+                  >
+                    {pinningProgress ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-pink-300" />
+                        <span className="text-xs">
+                          <span className="hidden sm:inline">Guardando PDF </span>({pinningProgress.done}/{pinningProgress.total})
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Heart className={cn("h-4 w-4", favoriteRecord ? "fill-pink-400 text-pink-400" : "")} />
+                        <span className="hidden sm:inline">{favoriteRecord ? "Favorito" : "Guardar Favorito"}</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={refresh}
+                    disabled={refreshing}
+                    data-testid="refresh-button"
+                    aria-label="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
+                    title="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
+                    className="flex items-center justify-center gap-2 rounded-full border border-cyan-500/40 p-2.5 sm:px-4 sm:py-2 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
+                  >
+                    <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+                    <span className="hidden lg:inline">Actualizar</span>
+                  </button>
+                </div>
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="favorite-toggle-button"
-                  onClick={handleToggleFavorite}
-                  disabled={!!pinningProgress}
-                  title={
-                    favoriteRecord
-                      ? "Guardado en Favoritos con PDFs listos en memoria local (clic para quitar)"
-                      : "Guardar en Favoritos y pre-guardar todos los PDFs para acceso instantáneo sin regenerar"
-                  }
-                  className={cn(
-                    "flex items-center gap-2 rounded-full border px-4 py-2 text-sm font-semibold transition-colors disabled:opacity-70",
-                    favoriteRecord
-                      ? "border-pink-400/60 bg-pink-500/20 text-pink-200 hover:bg-pink-500/30"
-                      : "border-pink-500/40 text-pink-300 hover:bg-pink-500/15",
-                  )}
-                >
-                  {pinningProgress ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin text-pink-300" />
-                      <span className="text-xs">
-                        Guardando PDF ({pinningProgress.done}/{pinningProgress.total})…
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <Heart className={cn("h-4 w-4", favoriteRecord ? "fill-pink-400 text-pink-400" : "")} />
-                      <span>{favoriteRecord ? "Favorito" : "Guardar Favorito"}</span>
-                    </>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={refresh}
-                  disabled={refreshing}
-                  data-testid="refresh-button"
-                  aria-label="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
-                  title="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
-                  className="flex items-center gap-2 rounded-full border border-cyan-500/40 px-4 py-2 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
-                >
-                  <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
-                  <span className="hidden lg:inline">Actualizar</span>
-                </button>
-              </div>
+              <h1
+                data-testid="game-title"
+                className="w-full text-left font-heading text-3xl sm:text-5xl font-black uppercase tracking-tight text-white text-glow-cyan leading-[1.02] break-words"
+              >
+                {game.title}
+              </h1>
             </div>
 
             {favoriteRecord?.offline_ready && hasAnyTextSection && (
-              <div className="inline-flex items-center gap-1.5 text-xs text-emerald-400">
-                <CheckCircle2 className="h-3.5 w-3.5" />
+              <div className="inline-flex items-start sm:items-center gap-1.5 text-xs text-emerald-400">
+                <CheckCircle2 className="mt-0.5 sm:mt-0 h-3.5 w-3.5 shrink-0" />
                 <span>
                   Ficha y {favoriteRecord.cached_pdfs} PDF guardados en Favoritos: accesibles al instante sin volver a
-                  generar (protegidos al limpiar memoria).
+                  generar.
                 </span>
               </div>
             )}
 
             {refreshError && <p className="text-xs text-rose-400">{refreshError}</p>}
 
-            <div className="space-y-4">
+            <div className="space-y-4 min-w-0">
               <InfoPanel game={game} />
               <MetacriticBadge
                 score={game.metacritic_score}
@@ -383,12 +443,12 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
         onApplyCustom={handleApplyCustomHltb}
       />
 
-      <div className="grid gap-6 lg:grid-cols-[1.42fr_1fr]">
-        <section>
+      <div className="grid gap-6 lg:grid-cols-[1.42fr_1fr] min-w-0">
+        <section className="min-w-0">
           <h3 className="mb-3 flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
-            <SquarePlay className="h-3.5 w-3.5" /> Gameplay en español
+            <SquarePlay className="h-3.5 w-3.5 shrink-0" /> Gameplay en español
           </h3>
-          <div className="panel scanlines relative overflow-hidden aspect-video" data-testid="youtube-embed">
+          <div className="panel scanlines relative overflow-hidden aspect-video w-full" data-testid="youtube-embed">
             {game.youtube_embed ? (
               <iframe
                 title="gameplay"
@@ -412,17 +472,18 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
         <Gallery images={game.screenshots} title={game.title} />
       </div>
 
-      {psConsole && (
+      {checkTrophies && (
         <TrophiesSection
           game={game}
-          psConsole={psConsole}
+          explicitPsConsole={explicitPsConsole}
           completedTrophies={completedTrophies}
-          onToggleTrophy={handleToggleTrophyCompleted}
+          onToggleTrophyItem={handleToggleTrophyItem}
+          onGameUpdated={(upd) => qc.setQueryData(["game", picked.url], upd)}
         />
       )}
 
       {!hasAnyTextSection && (
-        <div className="panel border-amber-500/30 bg-amber-500/5 p-5" data-testid="no-text-guide-notice">
+        <div className="panel border-amber-500/30 bg-amber-500/5 p-4 sm:p-5" data-testid="no-text-guide-notice">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <Globe className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
@@ -446,7 +507,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
                 href={game.source_url || game.url}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-500/15 px-4 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500/25 transition-colors"
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-500/15 px-4 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500/25 transition-colors"
               >
                 <ExternalLink className="h-3.5 w-3.5" /> Abrir ficha original
               </a>

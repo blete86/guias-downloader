@@ -51,7 +51,7 @@ function SectionRow({
     <div
       data-testid="section-row"
       className={cn(
-        "flex items-center justify-between gap-3 rounded-xl border px-4 py-3 transition-colors",
+        "flex items-center justify-between gap-2 sm:gap-3 rounded-xl border px-3 sm:px-4 py-2.5 sm:py-3 transition-colors min-w-0",
         completed
           ? "border-emerald-500/40 bg-emerald-500/5"
           : checked && !isVideo
@@ -63,7 +63,7 @@ function SectionRow({
                 : "border-cyan-500/10 bg-[#0b111c]/60",
       )}
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
         {isVideo ? (
           <span
             className="h-4 w-4 shrink-0 rounded-full border border-slate-700 bg-slate-800/60 opacity-40"
@@ -184,7 +184,7 @@ function SectionRow({
               type="button"
               data-testid="view-pdf-button"
               onClick={() => onView(item)}
-              className="flex items-center gap-1.5 rounded-full border border-cyan-500/50 px-3 py-1.5 text-sm text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+              className="flex items-center gap-1 rounded-full border border-cyan-500/50 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm text-cyan-300 hover:bg-cyan-500/20 transition-colors"
             >
               <Eye className="h-3.5 w-3.5" /> Ver
             </button>
@@ -193,7 +193,7 @@ function SectionRow({
               data-testid="download-pdf-button"
               onClick={download}
               disabled={loading}
-              className="flex items-center gap-1.5 rounded-full bg-cyan-500 px-3 py-1.5 text-sm font-bold text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-60"
+              className="flex items-center gap-1 rounded-full bg-cyan-500 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-bold text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-60"
             >
               {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} PDF
             </button>

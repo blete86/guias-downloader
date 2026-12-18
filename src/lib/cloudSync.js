@@ -327,10 +327,16 @@ function mergeProgressEntry(loc, rem) {
   );
 
   const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem), Date.now());
+  const newerPrePlat =
+    toTimestamp(rem) > toTimestamp(loc)
+      ? (rem.prePlatinumTrophies ?? loc.prePlatinumTrophies ?? null)
+      : (loc.prePlatinumTrophies ?? rem.prePlatinumTrophies ?? null);
+
   return {
     url,
     completedSections: secMerged.list,
     completedTrophies: trMerged.list,
+    prePlatinumTrophies: newerPrePlat,
     sectionMarks: secMerged.marks,
     trophyMarks: trMerged.marks,
     updated_at: new Date(newestTs).toISOString(),

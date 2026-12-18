@@ -92,7 +92,7 @@ export default function SearchBar({ onSelect }) {
   return (
     <div ref={boxRef} className="relative w-full max-w-2xl mx-auto text-left">
       <div className="relative group">
-        <div className="absolute left-5 top-1/2 -translate-y-1/2 text-cyan-400">
+        <div className="absolute left-3.5 sm:left-5 top-1/2 -translate-y-1/2 text-cyan-400">
           {busy ? <Loader2 className="h-5 w-5 animate-spin" /> : <Search className="h-5 w-5" />}
         </div>
         <input
@@ -102,16 +102,16 @@ export default function SearchBar({ onSelect }) {
           value={query}
           autoComplete="off"
           spellCheck={false}
-          placeholder="Busca un videojuego (ej. Elden Ring, Zelda, Final Fantasy)..."
+          placeholder="Busca un videojuego..."
           onChange={(e) => {
             setQuery(e.target.value);
             setOpen(true);
           }}
           onFocus={() => setOpen(true)}
           onKeyDown={onKeyDown}
-          className="w-full bg-[#0b111c]/90 border border-cyan-500/30 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/30 outline-none rounded-2xl pl-14 pr-32 py-5 text-lg text-slate-100 placeholder:text-slate-500 transition-all shadow-[0_0_30px_rgba(0,240,255,0.08)] focus:shadow-[0_0_40px_rgba(0,240,255,0.22)]"
+          className="w-full bg-[#0b111c]/90 border border-cyan-500/30 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/30 outline-none rounded-2xl pl-11 pr-10 sm:pl-14 sm:pr-28 py-4 sm:py-5 text-base sm:text-lg text-slate-100 placeholder:text-slate-500 transition-all shadow-[0_0_30px_rgba(0,240,255,0.08)] focus:shadow-[0_0_40px_rgba(0,240,255,0.22)]"
         />
-        <div className="absolute right-4 top-1/2 -translate-y-1/2 flex items-center gap-2">
+        <div className="absolute right-3 sm:right-4 top-1/2 -translate-y-1/2 flex items-center gap-2">
           {query && (
             <button
               type="button"

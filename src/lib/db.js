@@ -51,7 +51,7 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 9;
+const DB_VERSION = 10;
 
 let dbPromise = null;
 
@@ -102,6 +102,9 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("trophies")) {
         db.createObjectStore("trophies", { keyPath: "url" });
+      } else if (event.oldVersion > 0 && event.oldVersion < 10) {
+        // Limpiar trofeos cacheados antiguos que podían apuntar a otro juego antes de la validación estricta v10
+        req.transaction.objectStore("trophies").clear();
       }
       if (!db.objectStoreNames.contains("section_texts")) {
         const stStore = db.createObjectStore("section_texts", { keyPath: "url" });
@@ -365,10 +368,10 @@ export async function getGameProgress(gameUrl) {
   const db = await openDb();
   const tx = db.transaction("progress", "readonly");
   const rec = await reqPromise(tx.objectStore("progress").get(gameUrl));
-  return rec || { url: gameUrl, completedSections: [], completedTrophies: [] };
+  return rec || { url: gameUrl, completedSections: [], completedTrophies: [], prePlatinumTrophies: null };
 }
 
-export async function saveGameProgress(gameUrl, { completedSections, completedTrophies }) {
+export async function saveGameProgress(gameUrl, { completedSections, completedTrophies, prePlatinumTrophies }) {
   const db = await openDb();
   const tx = db.transaction("progress", "readwrite");
   const existing = (await reqPromise(tx.objectStore("progress").get(gameUrl))) || {};
@@ -402,10 +405,14 @@ export async function saveGameProgress(gameUrl, { completedSections, completedTr
     }
   }
 
+  const nextPrePlatinum =
+    prePlatinumTrophies !== undefined ? prePlatinumTrophies : (existing.prePlatinumTrophies ?? null);
+
   tx.objectStore("progress").put({
     url: gameUrl,
     completedSections: nextSections,
     completedTrophies: nextTrophies,
+    prePlatinumTrophies: nextPrePlatinum,
     sectionMarks,
     trophyMarks,
     updated_at: new Date(nowTs).toISOString(),

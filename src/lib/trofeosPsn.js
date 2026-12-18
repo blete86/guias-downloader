@@ -1,35 +1,52 @@
 /**
- * Integración con trofeospsn.com para juegos de PlayStation 5 (o en su defecto PlayStation 4).
+ * Integración con trofeospsn.com para juegos de PlayStation 5 / PlayStation 4
+ * (incluyendo juegos sin guía escrita en Eliteguías que tengan trofeos en PlayStation).
  *
- * Extrae:
- *  1. Datos del Platino:
- *     - Horas del Platino
- *     - Dificultad
- *     - Mínimo de Partidas para el Platino
- *     - Trofeos Online
- *     - Trofeos Perdibles
- *     - ¿Influye la dificultad en los trofeos?
- *     - ¿Activar los trucos afecta a los trofeos?
- *     - Requiere PS Plus
- *  2. Contadores de copas: Platino, Oro, Plata y Bronce.
- *  3. Lista completa de trofeos con su grado (platino/oro/plata/bronce), requisito oficial,
- *     explicación de cómo conseguirlo y enlace a su subpágina detallada en trofeospsn.com para
- *     cargar pasos ampliados bajo demanda si la guía principal solo muestra el resumen.
+ * Incluye verificación estricta de título, numeración y edición para garantizar al 100%
+ * que nunca se enlacen trofeos de otro juego o del sidebar de novedades de WordPress.
  */
 import { fetchExternalResource, repairMojibake } from "./http";
 import { parseHtml } from "./scrapers";
-import { normalize } from "./utils";
+import {
+  EDITION_KEYWORDS,
+  extractEditionTokens,
+  extractNumeralTokens,
+  normalize,
+  tokenizeGameTitle,
+} from "./utils";
 
 const TROFEOS_BASE = "https://trofeospsn.com";
 
 export function detectPlayStationPlatform(platformText = "") {
   const norm = normalize(platformText);
   if (!norm) return null;
-  const hasPs5 = /\b(?:ps5|playstation\s*5)\b/.test(norm);
-  if (hasPs5) return "PS5";
-  const hasPs4 = /\b(?:ps4|playstation\s*4)\b/.test(norm);
-  if (hasPs4) return "PS4";
+  if (/\b(?:ps5|playstation\s*5|ps\s*vr2|psvr2)\b/.test(norm)) return "PS5";
+  if (/\b(?:ps4|playstation\s*4|ps\s*vr|psvr)\b/.test(norm)) return "PS4";
   return null;
+}
+
+/**
+ * Determina si debemos consultar trofeos para un juego:
+ *  - Siempre que sus plataformas incluyan PS5 o PS4.
+ *  - Y en juegos sin guía ("is_catalog_only"), siempre que no sean exclusivos puros de Nintendo/móvil
+ *    (ya que el catálogo de Steam solo reporta "PC" aunque el juego exista también en PS5/PS4).
+ */
+export function shouldCheckTrophiesForGame(game) {
+  if (!game) return false;
+  const explicitPs = detectPlayStationPlatform(game.platform || "");
+  if (explicitPs) return true;
+
+  if (game.is_catalog_only) {
+    const normPlat = normalize(game.platform || "");
+    if (!normPlat) return true;
+    const hasNintendoOnly =
+      /\b(?:nintendo|switch|wii|3ds|game\s*boy|ds)\b/.test(normPlat) &&
+      !/\b(?:pc|windows|ps4|ps5|playstation|xbox)\b/.test(normPlat);
+    if (hasNintendoOnly) return false;
+    return true;
+  }
+
+  return false;
 }
 
 export function buildTrofeosSlugVariants(rawTitle) {
@@ -50,14 +67,18 @@ export function buildTrofeosSlugVariants(rawTitle) {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "");
 
-  // WordPress (trofeospsn.com) elimina '&' al crear el slug (ej. "I & II" -> "i-ii"), probamos también "y" y "and"
   const variants = [
     makeSlug(clean, " "),
     makeSlug(clean, " y "),
     makeSlug(clean, " and "),
   ];
 
-  // Solo probar sin subtítulo tras ":" si el subtítulo NO contiene indicadores de remake/reimagined/hd-2d
+  // Si es una edición Remake/HD-2D/Reimagined, probar también variantes habituales en trofeospsn.com sin perder numeración
+  if (/\bhd[-\s]*2d\s+remake\b/i.test(clean)) {
+    variants.push(makeSlug(clean.replace(/\bhd[-\s]*2d\s+remake\b/i, "hd-2d"), " "));
+    variants.push(makeSlug(clean.replace(/\bhd[-\s]*2d\s+remake\b/i, "remake"), " "));
+  }
+
   if (clean.includes(":")) {
     const [head, tail] = clean.split(":");
     if (tail && !/\b(?:remake|reimagined|remaster|hd-2d|hd|rebirth|reload)\b/i.test(tail)) {
@@ -70,6 +91,92 @@ export function buildTrofeosSlugVariants(rawTitle) {
 
 function cleanText(str) {
   return repairMojibake(str || "").replace(/\s+/g, " ").trim();
+}
+
+function cleanTrofeosHeadingToGameTitle(headingText = "") {
+  return cleanText(headingText)
+    .replace(/^gu[íi]a\s+(?:de\s+)?(?:trofeos\s+|platino\s+)+(?:de\s+|para\s+)?/i, "")
+    .replace(/^trofeos\s+(?:de\s+)?/i, "")
+    .replace(/\s*[-–|]\s*trofeospsn.*$/i, "")
+    .replace(/\s+(?:ps5|ps4|playstation\s*5|playstation\s*4)(?:\s*\/\s*(?:ps4|ps5))?$/i, "")
+    .trim();
+}
+
+/**
+ * Comprueba rigurosamente que el título/slug de una guía de TrofeosPSN corresponda al mismo juego:
+ *  - Coincidencia exacta de números de entrega ("I & II" != "III", "7" == "VII" != "8", "2" != "1").
+ *  - Coincidencia de palabras base de la franquicia (>= 75%).
+ *  - Protección de remakes / reimaginaciones para no enlazar juegos distintos.
+ */
+export function isTrofeosCandidateMatch(targetTitle, candidateTitleOrSlug) {
+  const cleanTarget = cleanTrofeosHeadingToGameTitle(targetTitle);
+  const cleanCand = cleanTrofeosHeadingToGameTitle(
+    String(candidateTitleOrSlug || "").replace(/-/g, " "),
+  );
+  if (!cleanTarget || !cleanCand) return false;
+
+  // 1) Numeración exacta
+  const targetNums = extractNumeralTokens(cleanTarget);
+  const candNums = extractNumeralTokens(cleanCand);
+  if (targetNums.length !== candNums.length) return false;
+  if (!targetNums.every((n) => candNums.includes(n))) return false;
+
+  // 2) Palabras base del título (excluyendo números y marcadores de edición)
+  const baseTarget = tokenizeGameTitle(cleanTarget, { dropConnectors: true }).filter(
+    (t) => !EDITION_KEYWORDS.has(t) && !/^\d+$/.test(t) && t !== "hd" && t !== "2d",
+  );
+  const candTokens = tokenizeGameTitle(cleanCand, { dropConnectors: true });
+
+  if (baseTarget.length === 0) return false;
+
+  const matchedBase = baseTarget.filter((bt) =>
+    candTokens.some((ct) => ct === bt || (bt.length >= 4 && (ct.startsWith(bt) || bt.startsWith(ct)))),
+  );
+  if (matchedBase.length < Math.ceil(baseTarget.length * 0.75)) {
+    return false;
+  }
+
+  // Evitar que un spin-off largo coincida con el juego corto (ej. "Elden Ring" != "Elden Ring Nightreign")
+  const extraNonEditionCand = candTokens.filter(
+    (ct) =>
+      !EDITION_KEYWORDS.has(ct) &&
+      !/^\d+$/.test(ct) &&
+      !["ps4", "ps5", "trofeos", "platino", "guia", "hd", "2d"].includes(ct) &&
+      !baseTarget.some((bt) => ct === bt || (bt.length >= 4 && (ct.startsWith(bt) || bt.startsWith(ct)))),
+  );
+  if (baseTarget.length <= 2 && extraNonEditionCand.length >= 2) {
+    return false;
+  }
+
+  // 3) Si el juego buscado es "Reimagined" o "Rebirth", exigir ese marcador en el candidato
+  const targetEd = extractEditionTokens(cleanTarget);
+  const candEd = extractEditionTokens(cleanCand);
+  for (const strictMarker of ["reimagined", "rebirth", "reload"]) {
+    if (targetEd.includes(strictMarker) !== candEd.includes(strictMarker)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function scoreTrofeosCandidate(targetTitle, candidateTitle, candidateSlug = "") {
+  const matchByTitle = candidateTitle ? isTrofeosCandidateMatch(targetTitle, candidateTitle) : false;
+  const matchBySlug = candidateSlug ? isTrofeosCandidateMatch(targetTitle, candidateSlug) : false;
+  if (!matchByTitle && !matchBySlug) return -1;
+
+  const tToks = tokenizeGameTitle(cleanTrofeosHeadingToGameTitle(targetTitle), { dropConnectors: true });
+  const cToks = tokenizeGameTitle(
+    cleanTrofeosHeadingToGameTitle(candidateTitle || candidateSlug.replace(/-/g, " ")),
+    { dropConnectors: true },
+  );
+
+  let score = 50;
+  if (tToks.join(" ") === cToks.join(" ")) score += 80;
+  const overlap = tToks.filter((t) => cToks.includes(t)).length;
+  score += overlap * 15;
+  score -= Math.abs(cToks.length - tToks.length) * 8;
+  return score;
 }
 
 function detectGradeFromContext(text = "", imgOrClass = "") {
@@ -93,7 +200,6 @@ function parsePlatinumSpecs(doc, plainBody) {
     requiresPsPlus: "--",
   };
 
-  // Estrategia 1: buscar filas/listas/bloques junto a las etiquetas exactas de trofeospsn.com
   const labelPatterns = [
     {
       key: "hours",
@@ -136,7 +242,6 @@ function parsePlatinumSpecs(doc, plainBody) {
     },
   ];
 
-  // Examinar elementos estructurados (li, tr, div) donde la etiqueta y el valor están en nodos hermanos o hijos
   const structuredLines = [];
   for (const el of doc.querySelectorAll("tr, li, .datos-platino div, [class*='platino'] div, [class*='dato']")) {
     const t = cleanText(el.textContent || "");
@@ -149,7 +254,6 @@ function parsePlatinumSpecs(doc, plainBody) {
     let v = cleanText(val)
       .replace(/^(?:Horas del Platino|Dificultad|Trofeos Online|Trofeos Perdibles|Requiere PS Plus)/i, "")
       .trim();
-    // Si capturó accidentalmente la siguiente etiqueta porque el valor estaba vacío (como Trofeos Perdibles en blanco)
     if (
       /^(?:Dificultad|M[íi]nimo|Trofeos|¿Influye|Influye|¿Activar|Activar|Requiere|Ultima|[ÚU]ltima)/i.test(v)
     ) {
@@ -162,7 +266,7 @@ function parsePlatinumSpecs(doc, plainBody) {
   };
 
   for (const pat of labelPatterns) {
-    let matched = structuredBlob.match(pat.re) || plainBody.match(pat.re);
+    const matched = structuredBlob.match(pat.re) || plainBody.match(pat.re);
     if (matched && matched[1]) {
       const v = sanitizeVal(matched[1], pat.key);
       if (v !== "--") {
@@ -202,7 +306,6 @@ function parseTrophyCounts(doc, plainBody, parsedTrophies) {
   if (mSilv) counts.silver = parseInt(mSilv[1], 10);
   if (mBron) counts.bronze = parseInt(mBron[1], 10);
 
-  // Buscar imágenes/iconos de copas seguidos de un número en cabecera (ej. cápsula 1 | 2 | 11 | 36)
   if (counts.bronze == null) {
     for (const img of doc.querySelectorAll("img[src], img[alt]")) {
       const hint = `${img.getAttribute("alt") || ""} ${img.getAttribute("src") || ""} ${img.className || ""}`;
@@ -214,7 +317,6 @@ function parseTrophyCounts(doc, plainBody, parsedTrophies) {
     }
   }
 
-  // Fallback exacto contando la lista de trofeos extraídos de la propia guía
   if (parsedTrophies.length > 0) {
     const tallied = { platinum: 0, gold: 0, silver: 0, bronze: 0 };
     for (const t of parsedTrophies) {
@@ -238,9 +340,6 @@ function parseTrophyItemsFromGuideDoc(doc, guideUrl, guideSlug) {
   const trophies = [];
   const seenKeys = new Set();
 
-  // Estrategia A: Buscar todos los enlaces a subpáginas de trofeo /guia-platino/<slug>/<trofeo-slug>/
-  // En trofeospsn.com cada trofeo en la guía tiene su tarjeta/bloque con título, grado (Bronce/Plata/Oro/Platino),
-  // descripción oficial y explicación paso a paso de cómo conseguirlo!
   const subLinkPrefix = `/guia-platino/${guideSlug}/`;
   const candidateContainers = [];
   const visitedNodes = new Set();
@@ -257,7 +356,6 @@ function parseTrophyItemsFromGuideDoc(doc, guideUrl, guideSlug) {
     const subSlug = path.slice(subLinkPrefix.length).replace(/\/+$/, "");
     if (!subSlug || subSlug.includes("/") || /^page$/i.test(subSlug)) continue;
 
-    // Subir hasta el contenedor del bloque/tarjeta del trofeo (article, li, tr, o div contenedor propio)
     let card = a.closest("article, tr, li");
     if (!card) {
       let cur = a.parentElement;
@@ -301,10 +399,9 @@ function parseTrophyItemsFromGuideDoc(doc, guideUrl, guideSlug) {
       detectGradeFromContext(cardText.slice(0, 220), `${imgsHint} ${card.className || ""}`) ||
       (trophies.length === 0 ? "platinum" : "bronze");
 
-    // Recoger párrafos / listas de explicación dentro del bloque
     const paragraphs = [];
     for (const p of card.querySelectorAll("p, li, .descripcion, .guia-texto, div")) {
-      if (p.querySelector("p, li, ul, ol")) continue; // solo hojas de texto
+      if (p.querySelector("p, li, ul, ol")) continue;
       const t = cleanText(p.textContent || "");
       if (!t || t === rawTitle) continue;
       if (/^(?:Bronce|Plata|Oro|Platino|\d+(?:[.,]\d+)?\s*%?|Cool|\d+)$/i.test(t)) continue;
@@ -312,7 +409,6 @@ function parseTrophyItemsFromGuideDoc(doc, guideUrl, guideSlug) {
       if (!paragraphs.includes(t)) paragraphs.push(t);
     }
 
-    // Si no había sub-etiquetas <p>/<li> limpias, limpiar el texto completo de la tarjeta
     if (paragraphs.length === 0 && cardText.length > rawTitle.length + 8) {
       const rest = cardText
         .replace(rawTitle, "")
@@ -345,7 +441,6 @@ function parseTrophyItemsFromGuideDoc(doc, guideUrl, guideSlug) {
     });
   }
 
-  // Estrategia B: si la guía está redactada con encabezados h2/h3/h4 sin enlaces hijos individuales
   if (trophies.length === 0) {
     for (const h of doc.querySelectorAll("h2, h3, h4")) {
       const titleText = cleanText(h.textContent || "");
@@ -387,52 +482,140 @@ function parseTrophyItemsFromGuideDoc(doc, guideUrl, guideSlug) {
   return trophies;
 }
 
-async function discoverTrofeosGuideUrl(rawTitle) {
-  const slugs = buildTrofeosSlugVariants(rawTitle);
-
-  // 1) Probar API JSON nativa de WordPress en trofeospsn.com (si está activa, devuelve la URL exacta en 1 llamada)
-  try {
-    const q = encodeURIComponent(rawTitle.replace(/\s*\([^)]*\)\s*/g, " ").trim());
-    const wpSearchUrl = `${TROFEOS_BASE}/wp-json/wp/v2/search?search=${q}&per_page=6`;
-    const jsonTxt = await fetchExternalResource(wpSearchUrl, { timeoutMs: 7000, allowShort: true });
-    const items = JSON.parse(jsonTxt);
-    if (Array.isArray(items)) {
-      const hit = items.find(
-        (it) => typeof it?.url === "string" && /\/guia-platino\/[^/]+\/?$/i.test(new URL(it.url).pathname),
-      );
-      if (hit?.url) return hit.url;
-    }
-  } catch {
-    // continuar
+function validateFetchedGuideDocument(html, guideUrl, targetTitle, skipStrictTitleMatch = false) {
+  if (!html) return null;
+  const cleanHtml = repairMojibake(html);
+  if (/p[áa]gina\s+no\s+encontrada|error\s+404/i.test(cleanHtml.slice(0, 3000))) {
+    return null;
   }
 
-  // 2) Probar URL directa /guia-platino/<slug>/
+  const doc = parseHtml(cleanHtml);
+  const h1Text = cleanText(doc.querySelector("h1")?.textContent || "");
+  const pageTitle = cleanText(doc.title || "");
+  const heading = h1Text || pageTitle;
+
+  const slug = new URL(guideUrl).pathname.split("/").filter(Boolean).pop() || "";
+
+  // Si no es una URL pegada explícitamente por el usuario, verificar que el H1/título de la página pertenezca de verdad al juego buscado!
+  if (!skipStrictTitleMatch) {
+    const score = scoreTrofeosCandidate(targetTitle, heading, slug);
+    if (score < 0) {
+      return null;
+    }
+  }
+
+  // Verificar que sea realmente una guía de trofeos/platino
+  if (!/datos\s+del\s+platino|trofeo\s+platino|gu[íi]a\s+(?:de\s+)?trofeos|gu[íi]a\s+platino/i.test(cleanHtml)) {
+    return null;
+  }
+
+  return { cleanHtml, slug, detectedGameTitle: cleanTrofeosHeadingToGameTitle(heading) || targetTitle };
+}
+
+async function discoverVerifiedTrofeosGuide(rawTitle) {
+  const cleanQueryTitle = repairMojibake(rawTitle || "")
+    .replace(/\s*\([^)]*\)\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // 1) Probar primero slugs directos exactos (/guia-platino/<slug>/) y validar el H1 real de la página
+  const slugs = buildTrofeosSlugVariants(rawTitle);
   for (const slug of slugs) {
-    const candidate = `${TROFEOS_BASE}/guia-platino/${slug}/`;
+    if (!isTrofeosCandidateMatch(cleanQueryTitle, slug)) continue;
+    const candidateUrl = `${TROFEOS_BASE}/guia-platino/${slug}/`;
     try {
-      const html = await fetchExternalResource(candidate, { timeoutMs: 8500, allowShort: false });
-      if (
-        html &&
-        !(/p[áa]gina\s+no\s+encontrada|error\s+404/i.test(html.slice(0, 2500))) &&
-        (/datos\s+del\s+platino|trofeo\s+platino|gu[íi]a\s+(?:de\s+)?trofeos|gu[íi]a\s+platino/i.test(html))
-      ) {
-        return { url: candidate, html, slug };
+      const html = await fetchExternalResource(candidateUrl, { timeoutMs: 8500, allowShort: false });
+      const verified = validateFetchedGuideDocument(html, candidateUrl, cleanQueryTitle, false);
+      if (verified) {
+        return { url: candidateUrl, ...verified };
       }
     } catch {
       // siguiente slug
     }
   }
 
-  // 3) Buscador web de trofeospsn.com (?s=...)
+  // 2) API JSON oficial de búsqueda de WordPress (/wp-json/wp/v2/search) filtrando y puntuando ESTRICTAMENTE el título y el slug
   try {
-    const q = encodeURIComponent(rawTitle.replace(/\s*\([^)]*\)\s*/g, " ").trim());
+    const q = encodeURIComponent(cleanQueryTitle);
+    const wpSearchUrl = `${TROFEOS_BASE}/wp-json/wp/v2/search?search=${q}&per_page=10`;
+    const jsonTxt = await fetchExternalResource(wpSearchUrl, { timeoutMs: 7500, allowShort: true });
+    const items = JSON.parse(jsonTxt);
+    if (Array.isArray(items)) {
+      const ranked = [];
+      for (const it of items) {
+        if (typeof it?.url !== "string") continue;
+        let pathname = "";
+        try {
+          pathname = new URL(it.url).pathname;
+        } catch {
+          continue;
+        }
+        // Solo guías principales /guia-platino/<slug>/ (excluir subpáginas de trofeos sueltos)
+        const m = pathname.match(/^\/guia-platino\/([a-z0-9-]+)\/?$/i);
+        if (!m) continue;
+        const candSlug = m[1].toLowerCase();
+        const candTitle = cleanText(it.title || "");
+        const sc = scoreTrofeosCandidate(cleanQueryTitle, candTitle, candSlug);
+        if (sc >= 0) {
+          ranked.push({ url: it.url, slug: candSlug, score: sc });
+        }
+      }
+      ranked.sort((a, b) => b.score - a.score);
+      for (const hit of ranked.slice(0, 2)) {
+        try {
+          const html = await fetchExternalResource(hit.url, { timeoutMs: 9000, allowShort: false });
+          const verified = validateFetchedGuideDocument(html, hit.url, cleanQueryTitle, false);
+          if (verified) return { url: hit.url, ...verified };
+        } catch {
+          // siguiente
+        }
+      }
+    }
+  } catch {
+    // continuar
+  }
+
+  // 3) Buscador HTML (?s=...): eliminar ANTES <aside>, <nav>, <footer>, .sidebar, .widget para NUNCA leer "Últimas guías" del lateral!
+  try {
+    const q = encodeURIComponent(cleanQueryTitle);
     const searchHtml = await fetchExternalResource(`${TROFEOS_BASE}/?s=${q}`, { timeoutMs: 8500, allowShort: false });
-    const matches = [...searchHtml.matchAll(/https?:\/\/trofeospsn\.com\/guia-platino\/([a-z0-9-]+)\/?/gi)];
-    if (matches.length > 0) {
-      const foundSlug = matches[0][1].toLowerCase();
-      const foundUrl = `${TROFEOS_BASE}/guia-platino/${foundSlug}/`;
-      const html = await fetchExternalResource(foundUrl, { timeoutMs: 9000, allowShort: false });
-      return { url: foundUrl, html, slug: foundSlug };
+    const sDoc = parseHtml(repairMojibake(searchHtml));
+    for (const noise of sDoc.querySelectorAll("aside, nav, footer, header, [class*='sidebar'], [class*='widget'], [id*='sidebar']")) {
+      noise.remove();
+    }
+    const mainArea = sDoc.querySelector("main, #primary, #content, .site-main") || sDoc.body;
+    const rankedHtmlHits = [];
+    const seenSlugs = new Set();
+
+    for (const a of mainArea.querySelectorAll("a[href*='/guia-platino/']")) {
+      let full = "";
+      try {
+        full = new URL(a.getAttribute("href"), TROFEOS_BASE).href;
+      } catch {
+        continue;
+      }
+      const m = new URL(full).pathname.match(/^\/guia-platino\/([a-z0-9-]+)\/?$/i);
+      if (!m) continue;
+      const candSlug = m[1].toLowerCase();
+      if (seenSlugs.has(candSlug)) continue;
+      seenSlugs.add(candSlug);
+
+      const linkText = cleanText(a.textContent || "");
+      const sc = scoreTrofeosCandidate(cleanQueryTitle, linkText, candSlug);
+      if (sc >= 0) {
+        rankedHtmlHits.push({ url: `${TROFEOS_BASE}/guia-platino/${candSlug}/`, slug: candSlug, score: sc });
+      }
+    }
+
+    rankedHtmlHits.sort((a, b) => b.score - a.score);
+    for (const hit of rankedHtmlHits.slice(0, 2)) {
+      try {
+        const html = await fetchExternalResource(hit.url, { timeoutMs: 9000, allowShort: false });
+        const verified = validateFetchedGuideDocument(html, hit.url, cleanQueryTitle, false);
+        if (verified) return { url: hit.url, ...verified };
+      } catch {
+        // siguiente
+      }
     }
   } catch {
     // ignore
@@ -441,40 +624,17 @@ async function discoverTrofeosGuideUrl(rawTitle) {
   return null;
 }
 
-export async function fetchTrofeosPsnGuide(rawTitle, platformText = "") {
-  const psConsole = detectPlayStationPlatform(platformText);
-  if (!psConsole) return null;
-
-  const found = await discoverTrofeosGuideUrl(rawTitle);
-  if (!found) return null;
-
-  let guideUrl = typeof found === "string" ? found : found.url;
-  let html = typeof found === "string" ? null : found.html;
-  if (!html) {
-    try {
-      html = await fetchExternalResource(guideUrl, { timeoutMs: 10000, allowShort: false });
-    } catch {
-      return null;
-    }
-  }
-
-  const cleanHtml = repairMojibake(html);
-  const doc = parseHtml(cleanHtml);
-  const guideSlug =
-    (typeof found === "object" && found.slug) ||
-    new URL(guideUrl).pathname.split("/").filter(Boolean).pop() ||
-    "guia";
-
-  // Quitar scripts/estilos/nav/footer antes de extraer texto general
+function parseVerifiedTrofeosDocument(guideUrl, cleanHtml, guideSlug, consoleBadge, detectedGameTitle) {
   const workDoc = parseHtml(cleanHtml);
-  for (const el of workDoc.querySelectorAll("script, style, nav, footer, header, form")) el.remove();
+  for (const el of workDoc.querySelectorAll("script, style, nav, footer, header, form, aside, [class*='sidebar'], [class*='widget']")) {
+    el.remove();
+  }
   const plainBody = cleanText(workDoc.body?.textContent || "");
 
   const trophies = parseTrophyItemsFromGuideDoc(workDoc, guideUrl, guideSlug);
   const specs = parsePlatinumSpecs(workDoc, plainBody);
   const counts = parseTrophyCounts(workDoc, plainBody, trophies);
 
-  // Extraer hoja de ruta general ("Cómo conseguir el Platino" / fases iniciales) si existe
   const roadmapParagraphs = [];
   for (const p of workDoc.querySelectorAll("main p, article p, .entry-content p")) {
     const t = cleanText(p.textContent || "");
@@ -483,9 +643,15 @@ export async function fetchTrofeosPsnGuide(rawTitle, platformText = "") {
     }
   }
 
+  let resolvedBadge = consoleBadge;
+  if (!resolvedBadge) {
+    resolvedBadge = /\bps5\b|playstation\s*5/i.test(plainBody.slice(0, 1200)) ? "PS5" : "PS4";
+  }
+
   return {
     sourceUrl: guideUrl,
-    consoleBadge: psConsole, // "PS5" o en su defecto "PS4"
+    matchedTitle: detectedGameTitle,
+    consoleBadge: resolvedBadge,
     specs,
     counts,
     trophies,
@@ -493,10 +659,64 @@ export async function fetchTrofeosPsnGuide(rawTitle, platformText = "") {
   };
 }
 
+export async function fetchTrofeosPsnGuide(rawTitle, platformText = "", englishTitle = "", isCatalogOnly = false) {
+  const explicitPs = detectPlayStationPlatform(platformText);
+  if (!explicitPs && !isCatalogOnly) return null;
+
+  // Probar con el título principal y, si no coincide (ej. título traducido), probar con el título oficial inglés
+  const candidatesToTry = Array.from(new Set([rawTitle, englishTitle].filter(Boolean)));
+  let found = null;
+  for (const candidateName of candidatesToTry) {
+    found = await discoverVerifiedTrofeosGuide(candidateName);
+    if (found) break;
+  }
+  if (!found) return null;
+
+  return parseVerifiedTrofeosDocument(
+    found.url,
+    found.cleanHtml,
+    found.slug,
+    explicitPs,
+    found.detectedGameTitle,
+  );
+}
+
 /**
- * Carga la explicación paso a paso ampliada de un trofeo concreto desde su subpágina de trofeospsn.com
- * cuando el usuario despliega un trofeo que tiene enlace propio.
+ * Permite indicar manualmente el nombre del juego en TrofeosPSN o pegar directamente la URL
+ * de trofeospsn.com/guia-platino/<slug>/ si en esa web figura con otro título.
  */
+export async function fetchTrofeosPsnByCustomInput(customInput, platformText = "") {
+  const input = (customInput || "").trim();
+  if (!input) return null;
+  const explicitPs = detectPlayStationPlatform(platformText);
+
+  if (/^https?:\/\//i.test(input) || /trofeospsn\.com\/guia-platino\//i.test(input)) {
+    const fullUrl = /^https?:\/\//i.test(input) ? input : `https://${input}`;
+    const html = await fetchExternalResource(fullUrl, { timeoutMs: 10000, allowShort: false });
+    const verified = validateFetchedGuideDocument(html, fullUrl, input, true);
+    if (!verified) {
+      throw new Error("La URL indicada no parece ser una guía de trofeos válida de TrofeosPSN.com.");
+    }
+    return parseVerifiedTrofeosDocument(
+      fullUrl,
+      verified.cleanHtml,
+      verified.slug,
+      explicitPs || "PS5",
+      verified.detectedGameTitle,
+    );
+  }
+
+  const found = await discoverVerifiedTrofeosGuide(input);
+  if (!found) return null;
+  return parseVerifiedTrofeosDocument(
+    found.url,
+    found.cleanHtml,
+    found.slug,
+    explicitPs || "PS5",
+    found.detectedGameTitle,
+  );
+}
+
 export async function fetchSingleTrophyHowTo(detailUrl, trophyName = "") {
   if (!detailUrl) return null;
   const html = await fetchExternalResource(detailUrl, { timeoutMs: 9500, allowShort: false });

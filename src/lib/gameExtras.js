@@ -2,7 +2,7 @@
  * Motor multi-fuente sin servidor para Metacritic, HowLongToBeat (HLTB),
  * Carátulas Oficiales HD y Catálogo Universal (con protección estricta para Remakes / Reimagined / HD-2D).
  */
-import { fetchExternalResource, repairMojibake } from "./http";
+import { fetchExternalResource, getCustomProxy, repairMojibake } from "./http";
 import { autoResolveCoverViaSteamGridDb } from "./steamGridDb";
 import {
   EDITION_KEYWORDS,
@@ -312,9 +312,10 @@ export async function findVerifiedSteamGame(rawTitle, targetYear = null) {
             publishers: Array.isArray(data.publishers) ? data.publishers.join(", ") : null,
             platforms: platforms.join(", ") || "PC",
             headerImage: data.header_image || null,
+            comingSoon: Boolean(data.release_date?.coming_soon),
             screenshots: (data.screenshots || [])
-              .slice(0, 6)
-              .map((s) => s.path_thumbnail || s.path_full)
+              .slice(0, 12)
+              .map((s) => s.path_full || s.path_thumbnail)
               .filter(Boolean),
             coverCandidates: [
               `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900_2x.jpg`,
@@ -492,6 +493,41 @@ export async function resolveWikidataGameIds(rawTitle, releaseText = "") {
 
 // ================================================================== METACRITIC
 
+export function extractMetacriticTitleFromPayload(payload) {
+  if (!payload || typeof payload !== "string") return null;
+
+  const ldMatches = payload.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) || [];
+  for (const tag of ldMatches) {
+    const inner = tag.replace(/^<script[^>]*>|<\/script>$/gi, "");
+    try {
+      const parsed = JSON.parse(inner);
+      const arr = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of arr) {
+        if (typeof item?.name === "string" && item.name.trim().length >= 2) {
+          return repairMojibake(item.name)
+            .replace(/\s*[-–|]\s*Metacritic.*$/i, "")
+            .trim();
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const ogMatch =
+    payload.match(/<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i) ||
+    payload.match(/<title[^>]*>([^<]+)<\/title>/i);
+  if (ogMatch && ogMatch[1]) {
+    const clean = repairMojibake(ogMatch[1])
+      .replace(/\s*(?:Reviews|Critic Reviews|Metascore)?\s*[-–|]\s*Metacritic.*$/i, "")
+      .replace(/\s+for\s+(?:PC|PlayStation\s*\d|PS\d|Xbox[^-|]*|Nintendo\s+Switch[^-|]*).*$/i, "")
+      .trim();
+    if (clean.length >= 2 && !/metacritic/i.test(clean)) return clean;
+  }
+
+  return null;
+}
+
 export function parseMetacriticScoreFromPayload(payload) {
   if (!payload || typeof payload !== "string") return null;
 
@@ -560,7 +596,8 @@ async function fetchMetacriticFromPageSlug(slug, targetYear = null) {
     const html = await fetchExternalResource(url, { timeoutMs: 10000, allowShort: false });
     if (payloadMatchesTargetYear(html, targetYear)) {
       const score = parseMetacriticScoreFromPayload(html);
-      if (score !== null) return { metacritic_score: score, metacritic_link: url };
+      const mcTitle = extractMetacriticTitleFromPayload(html);
+      if (score !== null) return { metacritic_score: score, metacritic_link: url, metacritic_title: mcTitle };
     }
   } catch {
     // fallback Jina
@@ -570,7 +607,8 @@ async function fetchMetacriticFromPageSlug(slug, targetYear = null) {
     const txt = await fetchExternalResource(url, { timeoutMs: 10000, allowShort: false, preferJinaReader: true });
     if (payloadMatchesTargetYear(txt, targetYear)) {
       const score = parseMetacriticScoreFromPayload(txt);
-      if (score !== null) return { metacritic_score: score, metacritic_link: url };
+      const mcTitle = extractMetacriticTitleFromPayload(txt);
+      if (score !== null) return { metacritic_score: score, metacritic_link: url, metacritic_title: mcTitle };
     }
   } catch {
     // ignore
@@ -623,6 +661,7 @@ export async function resolveMetacriticData(rawTitle, releaseText = "", wdInfo =
     return {
       metacritic_score: steamGame.metacriticScore,
       metacritic_link: steamGame.metacriticUrl || defaultLink,
+      metacritic_title: steamGame.name || preferredTitle,
     };
   }
 
@@ -641,12 +680,14 @@ export async function resolveMetacriticData(rawTitle, releaseText = "", wdInfo =
     return {
       metacritic_score: wdInfo.wikidataMetascore,
       metacritic_link: defaultLink,
+      metacritic_title: wdInfo?.englishTitle || preferredTitle,
     };
   }
 
   return {
     metacritic_score: null,
     metacritic_link: defaultLink,
+    metacritic_title: wdInfo?.englishTitle || null,
   };
 }
 
@@ -809,6 +850,41 @@ export async function resolveHltbData(rawTitle, releaseText = "", wdInfo = null)
   const targetYear = extractYear(rawTitle) || extractYear(releaseText);
   const variants = cleanGameTitleVariants(rawTitle);
   const preferredTitle = wdInfo?.englishTitle || variants[0] || rawTitle;
+
+  // 0) Si hay un Cloudflare Worker v3 activo, usar su endpoint directo ?hltb=
+  const rawWorker = getCustomProxy();
+  if (rawWorker) {
+    try {
+      const baseWorker = rawWorker.replace(/\{url\}/gi, "").replace(/[?&]url=$/i, "").replace(/\?$/, "").replace(/\/+$/, "");
+      const res = await fetch(`${baseWorker}?hltb=${encodeURIComponent(preferredTitle)}`, {
+        signal: AbortSignal.timeout(5500),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ok && Array.isArray(data.results) && data.results.length > 0) {
+          const valid = data.results.find((r) =>
+            isCompatibleGameEdition(
+              preferredTitle,
+              targetYear,
+              r.name || "",
+              r.releaseYear ? [Number(r.releaseYear)] : [],
+              { allowVerifiedYearOverride: true },
+            ),
+          ) || data.results[0];
+          if (valid && (valid.main || valid.main_extra || valid.completionist)) {
+            return {
+              main: valid.main,
+              main_extra: valid.main_extra,
+              completionist: valid.completionist,
+              name: valid.name || preferredTitle,
+            };
+          }
+        }
+      }
+    } catch {
+      // continuar con resolución estándar
+    }
+  }
 
   if (wdInfo?.hltbId) {
     const direct = await fetchHltbById(wdInfo.hltbId, preferredTitle);
@@ -1224,8 +1300,8 @@ export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
     }
 
     const screenshots = (data.screenshots || [])
-      .slice(0, 6)
-      .map((s) => s.path_thumbnail || s.path_full)
+      .slice(0, 9)
+      .map((s) => s.path_full || s.path_thumbnail)
       .filter(Boolean);
 
     const coverArt = `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appId}/library_600x900_2x.jpg`;
@@ -1303,7 +1379,7 @@ export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
       );
       const stJson = JSON.parse(stRaw);
       const shots = stJson?.[steamAppId]?.data?.screenshots || [];
-      screenshots = shots.slice(0, 6).map((s) => s.path_thumbnail || s.path_full).filter(Boolean);
+      screenshots = shots.slice(0, 9).map((s) => s.path_full || s.path_thumbnail).filter(Boolean);
     } catch {
       // opcional
     }
@@ -1356,9 +1432,11 @@ export async function resolveMetacriticByCustomInput(customInput) {
       : normalizedUrl.split("?")[0];
 
     let score = null;
+    let mcTitle = null;
     try {
       const html = await fetchExternalResource(cleanUrl, { timeoutMs: 11000, allowShort: false });
       score = parseMetacriticScoreFromPayload(html);
+      mcTitle = extractMetacriticTitleFromPayload(html);
     } catch {
       // probar vía Jina Reader
     }
@@ -1370,6 +1448,7 @@ export async function resolveMetacriticByCustomInput(customInput) {
           preferJinaReader: true,
         });
         score = parseMetacriticScoreFromPayload(txt);
+        mcTitle = mcTitle || extractMetacriticTitleFromPayload(txt);
       } catch {
         // ignore
       }
@@ -1378,6 +1457,7 @@ export async function resolveMetacriticByCustomInput(customInput) {
     return {
       metacritic_score: score,
       metacritic_link: cleanUrl,
+      metacritic_title: mcTitle,
       custom_metacritic_query: input,
     };
   }
@@ -1442,4 +1522,446 @@ export async function resolveHltbByCustomInput(customInput) {
     hltb: data,
     custom_hltb_query: input,
   };
+}
+
+
+// =================== 9 IMÁGENES DE GAMEPLAY (NUNCA ELITEGUÍAS NI PROMOS)
+
+const NON_GAMEPLAY_IMAGE_RE =
+  /(?:\bcover\b|box[-_]?art|packshot|capsule|header\.jpg|library_600x900|library_hero|logo|icon|avatar|banner|poster|key[-_]?art|wallpaper|promo|promotional|caratula|portada|merch|edition|preorder|pre-order|soundtrack|\bost\b|amazon\.|ebay\.|walmart\.|gamestop\.|todocoleccion|vinted|wallapop|eliteguias\.com|esrb|pegi|usk[-_])/i;
+
+function isCleanGameplayUrl(url, titleHint = "") {
+  if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
+  if (/\.(?:svg|gif)(?:\?|$)/i.test(url)) return false;
+  if (NON_GAMEPLAY_IMAGE_RE.test(url)) return false;
+  if (titleHint && /(?:box\s*art|cover\s*art|official\s*cover|portada|car[áa]tula|logo|wallpaper|poster|unboxing|merch)/i.test(titleHint)) {
+    return false;
+  }
+  return true;
+}
+
+function canonicalImageKey(url) {
+  try {
+    const u = new URL(url);
+    return `${u.hostname.replace(/^www\./i, "")}${u.pathname}`.toLowerCase();
+  } catch {
+    return (url || "").toLowerCase();
+  }
+}
+
+async function fetchGogGameplayScreenshots(queryTitle, targetYear) {
+  if (!queryTitle) return [];
+  try {
+    const gogUrl = `https://catalog.gog.com/v1/catalog?query=${encodeURIComponent(queryTitle)}&limit=5`;
+    const raw = await fetchExternalResource(gogUrl, { timeoutMs: 7000, allowShort: true });
+    const data = JSON.parse(raw);
+    const products = data?.products || [];
+    for (const prod of products) {
+      const pYear = extractYear(prod.releaseDate || "");
+      if (!isCompatibleGameEdition(queryTitle, targetYear, prod.title || "", pYear ? [pYear] : [], { allowVerifiedYearOverride: true })) {
+        continue;
+      }
+      const shots = (prod.screenshots || [])
+        .map((s) => {
+          if (typeof s !== "string") return "";
+          return s.includes("{formatter}")
+            ? s.replace("{formatter}", "ggvgl_2x")
+            : s;
+        })
+        .filter((u) => isCleanGameplayUrl(u));
+      if (shots.length > 0) return shots;
+    }
+  } catch {
+    // opcional
+  }
+  return [];
+}
+
+async function fetchBingWidescreenGameplayScreenshots(searchQuery) {
+  if (!searchQuery) return [];
+  const out = [];
+  try {
+    // filterui:aspect-wide fuerza formato horizontal 16:9 de captura de partida
+    const bingUrl = `https://www.bing.com/images/search?q=${encodeURIComponent(
+      searchQuery,
+    )}&qft=+filterui:aspect-wide+filterui:imagesize-large&form=IRFLTR`;
+    const html = await fetchExternalResource(bingUrl, { timeoutMs: 9000, allowShort: false });
+    const doc = new DOMParser().parseFromString(html, "text/html");
+
+    for (const a of doc.querySelectorAll("a.iusc[m]")) {
+      try {
+        const meta = JSON.parse(a.getAttribute("m") || "{}");
+        const murl = meta.murl || "";
+        const turl = meta.turl || "";
+        const titleHint = `${meta.t || ""} ${meta.desc || ""}`;
+        if (!isCleanGameplayUrl(murl, titleHint)) continue;
+
+        // Usar wsrv.nl sobre la imagen original con respaldo a turl de Bing CDN para evitar enlaces caídos o bloqueos hotlink
+        const safeFull = turl
+          ? `https://wsrv.nl/?url=${encodeURIComponent(murl)}&w=1280&output=webp&q=86&default=${encodeURIComponent(turl)}`
+          : `https://wsrv.nl/?url=${encodeURIComponent(murl)}&w=1280&output=webp&q=86`;
+
+        out.push({ key: canonicalImageKey(murl), url: safeFull });
+      } catch {
+        // continuar
+      }
+      if (out.length >= 18) break;
+    }
+
+    // Fallback por regex si Bing sirvió HTML escapado sin nodos a.iusc estándar
+    if (out.length === 0) {
+      const matches = [...html.matchAll(/murl(?:&quot;|")\s*:\s*(?:&quot;|")(https?:\/\/[^"&]+)(?:&quot;|")/gi)];
+      for (const m of matches) {
+        const rawUrl = m[1].replace(/\\u002f/gi, "/");
+        if (!isCleanGameplayUrl(rawUrl)) continue;
+        out.push({
+          key: canonicalImageKey(rawUrl),
+          url: `https://wsrv.nl/?url=${encodeURIComponent(rawUrl)}&w=1280&output=webp&q=86`,
+        });
+        if (out.length >= 18) break;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return out;
+}
+
+/**
+ * Obtiene SIEMPRE 9 imágenes horizontales de estilo Gameplay para cualquier juego (con o sin guía),
+ * sin usar nunca Eliteguías y descartando portadas, logos o imágenes promocionales.
+ */
+export async function resolveGameplayScreenshots(baseGame, wdInfo = null, targetCount = 9) {
+  const rawTitle = baseGame?.title || "";
+  const targetYear = extractYear(rawTitle) || extractYear(baseGame?.release || "");
+  const variants = cleanGameTitleVariants(rawTitle);
+  const preferredEn = wdInfo?.englishTitle || variants[0] || rawTitle;
+
+  const collected = [];
+  const seenKeys = new Set();
+
+  const addCandidate = (url, explicitKey = null) => {
+    if (!url || collected.length >= targetCount) return;
+    if (!explicitKey && !isCleanGameplayUrl(url)) return;
+    const key = explicitKey || canonicalImageKey(url);
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    collected.push(url);
+  };
+
+  // 1) Capturas in-game oficiales de Steam Store (separadas por Valve de las portadas y artes promocionales)
+  const verifiedSteam = await findVerifiedSteamGame(rawTitle, targetYear);
+  if (verifiedSteam?.screenshots?.length) {
+    for (const s of verifiedSteam.screenshots) {
+      addCandidate(s);
+    }
+  } else if (wdInfo?.steamAppId || baseGame?.steamAppId) {
+    const appId = wdInfo?.steamAppId || baseGame?.steamAppId;
+    try {
+      const stRaw = await fetchExternalResource(
+        `https://store.steampowered.com/api/appdetails?appids=${appId}&filters=screenshots`,
+        { timeoutMs: 7500, allowShort: true },
+      );
+      const stJson = JSON.parse(stRaw);
+      for (const s of stJson?.[appId]?.data?.screenshots || []) {
+        addCandidate(s.path_full || s.path_thumbnail);
+      }
+    } catch {
+      // continuar
+    }
+  }
+
+  if (collected.length >= targetCount) return collected.slice(0, targetCount);
+
+  // 2) Capturas in-game del catálogo de GOG
+  const gogShots = await fetchGogGameplayScreenshots(preferredEn, targetYear);
+  for (const s of gogShots) {
+    addCandidate(s);
+  }
+
+  if (collected.length >= targetCount) return collected.slice(0, targetCount);
+
+  // 3) Búsqueda panorámica de capturas de partida reales (cubre exclusivos de Nintendo Switch, PS5, PS4, clásicos y juegos sin guía)
+  const yearTag = targetYear ? ` ${targetYear}` : "";
+  const queries = Array.from(
+    new Set([
+      `"${preferredEn}"${yearTag} gameplay screenshot -cover -boxart -poster -logo`,
+      `${preferredEn} gameplay hud screenshot`,
+      rawTitle !== preferredEn ? `"${rawTitle}" gameplay captura pantalla` : "",
+    ].filter(Boolean)),
+  );
+
+  for (const q of queries) {
+    if (collected.length >= targetCount) break;
+    const bingShots = await fetchBingWidescreenGameplayScreenshots(q);
+    for (const item of bingShots) {
+      addCandidate(item.url, item.key);
+      if (collected.length >= targetCount) break;
+    }
+  }
+
+  return collected.slice(0, targetCount);
+}
+
+// =================== RELLENO DE DATOS TÉCNICOS FALTANTES (CON PROTECCIÓN TBA)
+
+const MONTHS_ES = [
+  "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+  "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+];
+
+const UNRELEASED_TBA_RE =
+  /^(?:coming\s+soon|to\s+be\s+announced|tba|tbd|pr[óo]ximamente|por\s+confirmar|por\s+anunciar|sin\s+fecha|unreleased)$/i;
+
+function formatWikidataClaimDateEs(entity) {
+  const list = entity?.claims?.P577;
+  if (!Array.isArray(list) || !list.length) return null;
+
+  // Ordenar por fecha más temprana válida de lanzamiento oficial
+  const parsedDates = [];
+  for (const c of list) {
+    const val = c?.mainsnak?.datavalue?.value;
+    if (!val?.time) continue;
+    const precision = Number(val.precision) || 9;
+    const m = String(val.time).match(/([+-]?\d{4,})-(\d{2})-(\d{2})/);
+    if (!m) continue;
+    const year = Math.abs(parseInt(m[1], 10));
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    if (year < 1970 || year > 2035) continue;
+    parsedDates.push({ year, month, day, precision });
+  }
+
+  if (!parsedDates.length) return null;
+  parsedDates.sort((a, b) => a.year - b.year || b.precision - a.precision);
+  const best = parsedDates[0];
+
+  if (best.precision >= 11 && best.month >= 1 && best.month <= 12 && best.day >= 1) {
+    return `${best.day} ${MONTHS_ES[best.month - 1]} ${best.year}`;
+  }
+  if (best.precision === 10 && best.month >= 1 && best.month <= 12) {
+    return `${MONTHS_ES[best.month - 1]} ${best.year}`;
+  }
+  return String(best.year);
+}
+
+function cleanWikiMarkupValue(raw) {
+  if (!raw) return null;
+  let txt = raw
+    .replace(/<ref[^>]*>[\s\S]*?<\/ref>/gi, "")
+    .replace(/<ref[^/]*\/>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/\{\{(?:ubl|plainlist|flatlist|hlist|unbulleted list|lista|collapsible list)\s*\|/gi, "")
+    .replace(/\{\{(?:vgrelease|video game release)\s*\|([^}]*)\}\}/gi, "$1")
+    .replace(/\[\[(?:[^|\]]*\|)?([^\]]+)\]\]/g, "$1")
+    .replace(/\{\{[^{}]*\}\}/g, " ")
+    .replace(/<br\s*\/?>/gi, ", ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/'''|''/g, "")
+    .replace(/\|\s*[A-Z]{2,4}\s*=/g, " ")
+    .replace(/\s*,\s*,+/g, ", ")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s,|•*-]+|[\s,|•*-]+$/g, "")
+    .trim();
+
+  if (!txt || txt.length < 2) return null;
+  return txt;
+}
+
+async function fetchWikipediaInfoboxFields(lang, pageTitle) {
+  if (!pageTitle) return null;
+  try {
+    const url = `https://${lang}.wikipedia.org/w/api.php?action=query&prop=revisions&rvprop=content&rvsection=0&rvslots=main&titles=${encodeURIComponent(
+      pageTitle,
+    )}&format=json&origin=*`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const pages = Object.values(data?.query?.pages || {});
+    const wikitext = pages[0]?.revisions?.[0]?.slots?.main?.["*"] || pages[0]?.revisions?.[0]?.["*"] || "";
+    if (!wikitext) return null;
+
+    const extractParam = (names) => {
+      for (const nm of names) {
+        const re = new RegExp(`^\\s*\\|\\s*${nm}\\s*=\\s*(.+)$`, "im");
+        const m = wikitext.match(re);
+        if (m && m[1]) {
+          const cleaned = cleanWikiMarkupValue(m[1]);
+          if (cleaned) return cleaned;
+        }
+      }
+      return null;
+    };
+
+    return {
+      developer: extractParam(["developer", "desarrollador", "desarrolladora"]),
+      publisher: extractParam(["publisher", "distribuidor", "distribuidora", "editor"]),
+      platform: extractParam(["platforms", "platform", "plataforma", "plataformas"]),
+      release: extractParam(["released", "release", "lanzamiento", "fecha"]),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isMissingField(val) {
+  if (!val) return true;
+  const t = String(val).trim();
+  return !t || t === "—" || t === "--";
+}
+
+/**
+ * Busca y completa Plataforma, Desarrollador, Distribuidor y Lanzamiento cuando la fuente
+ * principal no los incluye, respetando juegos que aún no han salido y no tienen fecha anunciada.
+ */
+export async function resolveMissingGameMetadata(baseGame, wdInfo = null) {
+  const needPlatform = isMissingField(baseGame?.platform);
+  const needDeveloper = isMissingField(baseGame?.developer);
+  const needPublisher = isMissingField(baseGame?.publisher);
+  const needRelease = isMissingField(baseGame?.release);
+
+  if (!needPlatform && !needDeveloper && !needPublisher && !needRelease) {
+    return {};
+  }
+
+  const patch = {};
+  const rawTitle = baseGame?.title || "";
+  const targetYear = extractYear(rawTitle) || extractYear(baseGame?.release || "");
+
+  // 1) Consultar entidad completa de Wikidata si hay QID (plataformas P400, estudio P178, editora P123, fecha P577)
+  let isConfirmedUnreleasedNoDate = false;
+
+  if (wdInfo?.qid) {
+    try {
+      const entRes = await fetch(
+        `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${wdInfo.qid}&props=descriptions|claims&languages=es|en&format=json&origin=*`,
+        { signal: AbortSignal.timeout(5000) },
+      ).then((r) => r.json());
+      const ent = entRes?.entities?.[wdInfo.qid];
+
+      if (ent) {
+        const desc = `${ent?.descriptions?.en?.value || ""} ${ent?.descriptions?.es?.value || ""}`.toLowerCase();
+        const wdDateStr = formatWikidataClaimDateEs(ent);
+        if (!wdDateStr && /upcoming|unreleased|pr[óo]ximo|futuro|en\s+desarrollo/.test(desc)) {
+          isConfirmedUnreleasedNoDate = true;
+        }
+
+        const pIds = needPlatform ? claimAllEntityIds(ent, "P400") : [];
+        const dIds = needDeveloper ? claimAllEntityIds(ent, "P178") : [];
+        const pubIds = needPublisher ? claimAllEntityIds(ent, "P123") : [];
+        const allIds = Array.from(new Set([...pIds, ...dIds, ...pubIds])).slice(0, 35);
+
+        if (allIds.length > 0) {
+          const lblRes = await fetch(
+            `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${allIds.join("|")}&props=labels&languages=es|en&format=json&origin=*`,
+            { signal: AbortSignal.timeout(5000) },
+          ).then((r) => r.json());
+          const map = lblRes?.entities || {};
+
+          if (needPlatform && pIds.length) {
+            const plats = claimAllLabelsFromIds(map, pIds);
+            if (plats.length) patch.platform = plats.join(", ");
+          }
+          if (needDeveloper && dIds.length) {
+            const devs = claimAllLabelsFromIds(map, dIds);
+            if (devs.length) patch.developer = devs.join(", ");
+          }
+          if (needPublisher && pubIds.length) {
+            const pubs = claimAllLabelsFromIds(map, pubIds);
+            if (pubs.length) patch.publisher = pubs.join(", ");
+          }
+        }
+
+        if (needRelease && wdDateStr) {
+          patch.release = wdDateStr;
+        }
+      }
+    } catch {
+      // continuar con Steam / Wikipedia
+    }
+  }
+
+  // 2) Consultar Steam Store verificado si aún falta algún campo
+  if (
+    (needPlatform && !patch.platform) ||
+    (needDeveloper && !patch.developer) ||
+    (needPublisher && !patch.publisher) ||
+    (needRelease && !patch.release)
+  ) {
+    const steam = await findVerifiedSteamGame(rawTitle, targetYear);
+    if (steam) {
+      if (needPlatform && !patch.platform && steam.platforms) patch.platform = steam.platforms;
+      if (needDeveloper && !patch.developer && steam.developers) patch.developer = steam.developers;
+      if (needPublisher && !patch.publisher && steam.publishers) patch.publisher = steam.publishers;
+
+      if (needRelease && !patch.release) {
+        const rDate = (steam.releaseDate || "").trim();
+        if (steam.comingSoon && (!rDate || UNRELEASED_TBA_RE.test(rDate))) {
+          // Juego aún no lanzado y sin fecha anunciada: no inventar fecha
+          isConfirmedUnreleasedNoDate = true;
+        } else if (rDate && !UNRELEASED_TBA_RE.test(rDate)) {
+          patch.release = rDate;
+        }
+      }
+    }
+  }
+
+  // 3) Consultar Infobox de Wikipedia ES / EN si todavía falta alguno (ideal para exclusivos de consola)
+  if (
+    (needPlatform && !patch.platform) ||
+    (needDeveloper && !patch.developer) ||
+    (needPublisher && !patch.publisher) ||
+    (needRelease && !patch.release && !isConfirmedUnreleasedNoDate)
+  ) {
+    const wikiCandidates = [
+      wdInfo?.eswikiTitle ? ["es", wdInfo.eswikiTitle] : null,
+      wdInfo?.enwikiTitle ? ["en", wdInfo.enwikiTitle] : null,
+    ].filter(Boolean);
+
+    for (const [lang, wTitle] of wikiCandidates) {
+      const info = await fetchWikipediaInfoboxFields(lang, wTitle);
+      if (!info) continue;
+      if (needPlatform && !patch.platform && info.platform) patch.platform = info.platform;
+      if (needDeveloper && !patch.developer && info.developer) patch.developer = info.developer;
+      if (needPublisher && !patch.publisher && info.publisher) patch.publisher = info.publisher;
+      if (needRelease && !patch.release && !isConfirmedUnreleasedNoDate && info.release) {
+        if (!UNRELEASED_TBA_RE.test(info.release) && !/\b(?:tba|tbd|unreleased|por anunciar)\b/i.test(info.release)) {
+          patch.release = info.release;
+        }
+      }
+    }
+  }
+
+  return patch;
+}
+
+/**
+ * Obtiene el título oficial con el que figura el juego en Metacritic para el botón "Usar nombre de Metacritic".
+ */
+export async function resolveOfficialMetacriticTitle(game) {
+  if (!game) return null;
+  if (game.metacritic_title && game.metacritic_title.trim().length >= 2) {
+    return game.metacritic_title.trim();
+  }
+
+  // 1) Si ya hay enlace de Metacritic en la ficha, leer el título oficial de esa URL
+  if (game.metacritic_link) {
+    try {
+      const html = await fetchExternalResource(game.metacritic_link, { timeoutMs: 9500, allowShort: false });
+      const title = extractMetacriticTitleFromPayload(html);
+      if (title) return title;
+    } catch {
+      // continuar
+    }
+  }
+
+  // 2) Si el usuario definió una consulta manual de Metacritic que es un nombre (no URL), usar o consultar esa
+  const baseSearch = game.custom_metacritic_query || game.original_title || game.title || "";
+  const res = await resolveMetacriticByCustomInput(baseSearch);
+  if (res?.metacritic_title) return res.metacritic_title;
+
+  const wd = await resolveWikidataGameIds(baseSearch, game.release || "");
+  if (wd?.englishTitle) return wd.englishTitle;
+
+  return null;
 }

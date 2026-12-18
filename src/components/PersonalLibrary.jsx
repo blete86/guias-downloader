@@ -17,30 +17,30 @@ function GameLibraryCard({ item, isFavorite, progressInfo, onOpen, onRemove }) {
   return (
     <div
       data-testid={isFavorite ? "favorite-game-card" : "recent-game-card"}
-      className="panel group relative flex items-center gap-3.5 p-3 text-left hover:border-cyan-400/50 transition-all"
+      className="panel group relative flex w-full max-w-full min-w-0 items-center gap-2.5 sm:gap-3.5 overflow-hidden p-2.5 sm:p-3 text-left hover:border-cyan-400/50 transition-all"
     >
       <button
         type="button"
         onClick={() => onOpen({ name: item.name, url: item.url, slug: item.slug })}
-        className="flex min-w-0 flex-1 items-center gap-3.5 text-left"
+        className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3.5 overflow-hidden text-left"
       >
-        <div className="relative h-16 w-12 shrink-0 overflow-hidden rounded-md flex items-center justify-center">
+        <div className="relative h-14 w-10 sm:h-16 sm:w-12 shrink-0 overflow-hidden rounded-lg border border-cyan-400/25 bg-[#070a10]/80 shadow-[0_0_12px_rgba(0,240,255,0.12)] flex items-center justify-center">
           {item.cover ? (
             <SafeCoverImage
               src={item.cover}
               width={160}
               alt=""
-              className="h-full w-full object-contain"
+              className="h-full w-full object-cover"
             />
           ) : (
             <Gamepad2 className="h-5 w-5 text-cyan-500/50" />
           )}
         </div>
 
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
+        <div className="min-w-0 flex-1 overflow-hidden">
+          <div className="flex min-w-0 items-center gap-1.5">
             {isFavorite && <Heart className="h-3.5 w-3.5 shrink-0 fill-pink-500 text-pink-500" />}
-            <p className="truncate font-heading text-sm font-bold uppercase tracking-tight text-white group-hover:text-cyan-300 transition-colors">
+            <p className="block w-full truncate font-heading text-xs sm:text-sm font-bold uppercase tracking-tight text-white group-hover:text-cyan-300 transition-colors">
               {item.name}
             </p>
           </div>
@@ -52,7 +52,7 @@ function GameLibraryCard({ item, isFavorite, progressInfo, onOpen, onRemove }) {
               </span>
             ) : isFavorite && item.offline_ready ? (
               <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300">
-                <CheckCircle2 className="h-2.5 w-2.5" /> {item.cached_pdfs || totalSec} PDF offline
+                <CheckCircle2 className="h-2.5 w-2.5 shrink-0" /> {item.cached_pdfs || totalSec} PDF offline
               </span>
             ) : isFavorite && totalSec > 0 ? (
               <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-cyan-300">
@@ -68,7 +68,7 @@ function GameLibraryCard({ item, isFavorite, progressInfo, onOpen, onRemove }) {
           </div>
 
           {totalSec > 0 && completedCount > 0 && (
-            <div className="mt-2">
+            <div className="mt-2 w-full">
               <div className="flex justify-between text-[9px] font-mono2 text-cyan-400">
                 <span>Progreso</span>
                 <span>
@@ -133,16 +133,18 @@ export default function PersonalLibrary({ onSelectGame }) {
   if (favorites.length === 0 && recents.length === 0) return null;
 
   return (
-    <div className="mt-14 text-left space-y-8 max-w-5xl mx-auto" data-testid="personal-library">
+    <div className="mt-10 sm:mt-14 w-full max-w-5xl min-w-0 mx-auto overflow-hidden text-left space-y-7 sm:space-y-8" data-testid="personal-library">
       {favorites.length > 0 && (
-        <section>
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-xs font-mono2 uppercase tracking-[0.3em] text-pink-400">
-              <Heart className="h-3.5 w-3.5 fill-pink-500 text-pink-500" /> Mis Guías Favoritas (Acceso instantáneo sin regenerar)
+        <section className="w-full min-w-0">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex min-w-0 items-center gap-2 text-[11px] sm:text-xs font-mono2 uppercase tracking-[0.16em] sm:tracking-[0.26em] text-pink-400">
+              <Heart className="h-3.5 w-3.5 shrink-0 fill-pink-500 text-pink-500" />
+              <span className="truncate">Mis Guías Favoritas</span>
+              <span className="hidden md:inline text-pink-400/75">(Acceso instantáneo)</span>
             </h2>
-            <span className="text-[11px] font-mono2 text-slate-500">{favorites.length} guardadas</span>
+            <span className="shrink-0 text-[11px] font-mono2 text-slate-500">{favorites.length} guardadas</span>
           </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 sm:gap-3 sm:grid-cols-2 lg:grid-cols-3 w-full min-w-0">
             {favorites.map((fav) => (
               <GameLibraryCard
                 key={fav.url}
@@ -158,11 +160,12 @@ export default function PersonalLibrary({ onSelectGame }) {
       )}
 
       {recents.length > 0 && (
-        <section>
-          <h2 className="mb-3 flex items-center gap-2 text-xs font-mono2 uppercase tracking-[0.3em] text-cyan-400">
-            <Clock className="h-3.5 w-3.5" /> Consultadas recientemente
+        <section className="w-full min-w-0">
+          <h2 className="mb-3 flex items-center gap-2 text-[11px] sm:text-xs font-mono2 uppercase tracking-[0.16em] sm:tracking-[0.26em] text-cyan-400">
+            <Clock className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">Consultadas recientemente</span>
           </h2>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="grid grid-cols-1 gap-2.5 sm:gap-3 sm:grid-cols-2 lg:grid-cols-3 w-full min-w-0">
             {recents.map((rec) => (
               <GameLibraryCard
                 key={rec.url}

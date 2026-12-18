@@ -1,19 +1,25 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Check,
   CheckCircle2,
   ChevronLeft,
+  Edit3,
   ExternalLink,
   Globe,
   Heart,
   ImagePlus,
   Loader2,
   RefreshCw,
+  RotateCcw,
+  Sparkles,
   SquarePlay,
+  X,
 } from "lucide-react";
 import {
   apiErrorMessage,
   applyCustomCoverArt,
+  applyCustomGameTitle,
   applyCustomHltb,
   applyCustomMetacritic,
   detectPlayStationPlatform,
@@ -52,6 +58,12 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
   const [selected, setSelected] = useState(new Set());
   const [coverFailedUrls, setCoverFailedUrls] = useState(new Set());
 
+  // Editor de nombre del juego (manual o sincronizado con Metacritic)
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleInput, setTitleInput] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
+  const [titleFeedback, setTitleFeedback] = useState(null);
+
   const [favoriteRecord, setFavoriteRecord] = useState(null);
   const [pinningProgress, setPinningProgress] = useState(null);
   const [completedSections, setCompletedSections] = useState([]);
@@ -68,6 +80,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     setCoverFailedUrls(new Set());
     setPinningProgress(null);
     setCoverPickerOpen(false);
+    setEditingTitle(false);
+    setTitleFeedback(null);
+
     getFavorite(picked.url)
       .then((fav) => setFavoriteRecord(fav || null))
       .catch(() => setFavoriteRecord(null));
@@ -91,10 +106,15 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
 
   useEffect(() => {
     if (!game || enrichingUrlRef.current === game.url) return;
-    const missingAnyMetric = game.metacritic_score == null || !game.hltb || !game.cover_art;
+    const missingAnyMetric =
+      game.metacritic_score == null ||
+      !game.hltb ||
+      !game.cover_art ||
+      (game.screenshots?.length || 0) < 9;
+
     const needsEnrich =
       !game.extras_loaded ||
-      game.extras_version !== 5 ||
+      game.extras_version !== 6 ||
       (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
 
     if (!needsEnrich) return;
@@ -120,6 +140,58 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     const pdfCapable = allItems.filter((i) => i.kind !== "video" && i.kind !== "external_web");
     setSelected(new Set(pdfCapable.map((i) => i.index)));
   }, [allItems]);
+
+  const handleOpenTitleEditor = () => {
+    if (!game) return;
+    setTitleInput(game.title || "");
+    setTitleFeedback(null);
+    setEditingTitle(true);
+  };
+
+  const handleSaveManualTitle = async (e) => {
+    e?.preventDefault();
+    if (!game || !titleInput.trim() || savingTitle) return;
+    setSavingTitle(true);
+    setTitleFeedback(null);
+    try {
+      const updated = await applyCustomGameTitle(game, titleInput.trim(), { useMetacritic: false });
+      qc.setQueryData(["game", picked.url], updated);
+      setEditingTitle(false);
+    } catch (err) {
+      setTitleFeedback(apiErrorMessage(err));
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const handleUseMetacriticTitle = async () => {
+    if (!game || savingTitle) return;
+    setSavingTitle(true);
+    setTitleFeedback(null);
+    try {
+      const updated = await applyCustomGameTitle(game, "", { useMetacritic: true });
+      qc.setQueryData(["game", picked.url], updated);
+      setTitleInput(updated.title);
+      setEditingTitle(false);
+    } catch (err) {
+      setTitleFeedback(apiErrorMessage(err));
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const handleResetOriginalTitle = async () => {
+    if (!game || savingTitle) return;
+    setSavingTitle(true);
+    setTitleFeedback(null);
+    try {
+      const updated = await applyCustomGameTitle(game, "", { useMetacritic: false });
+      qc.setQueryData(["game", picked.url], updated);
+      setEditingTitle(false);
+    } finally {
+      setSavingTitle(false);
+    }
+  };
 
   const handleToggleFavorite = async () => {
     if (!game || pinningProgress) return;
@@ -175,12 +247,6 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     await saveGameProgress(picked.url, { completedSections: next });
   };
 
-  /**
-   * Lógica inteligente del Trofeo de Platino:
-   * - Si marcas el Platino: guarda cómo estaban los trofeos justo antes (ej. 5 de 20) y marca TODOS los trofeos (20/20).
-   * - Si desmarcas el Platino: restaura exactamente los trofeos que tenías marcados antes de marcar el Platino (esos 5).
-   * - Si desmarcas un trofeo normal teniendo el Platino activo: desmarca ese trofeo y el Platino.
-   */
   const handleToggleTrophyItem = async (trophy, allTrophiesList = []) => {
     const currentSet = new Set(completedTrophies);
     const allIds = allTrophiesList.map((t) => t.id);
@@ -193,11 +259,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     if (isClickingPlatinum) {
       const wasCompleted = currentSet.has(trophy.id);
       if (!wasCompleted) {
-        // Guardar foto exacta de los trofeos previos (sin el platino) y marcar todos
         nextPrePlatinum = completedTrophies.filter((id) => id !== trophy.id);
         nextCompleted = allIds.length > 0 ? Array.from(new Set([...completedTrophies, ...allIds])) : [trophy.id];
       } else {
-        // Restaurar exactamente la lista previa que había justo antes de marcar el Platino
         nextCompleted = Array.isArray(prePlatinumTrophies)
           ? prePlatinumTrophies.filter((id) => id !== trophy.id)
           : [];
@@ -206,7 +270,6 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     } else {
       if (currentSet.has(trophy.id)) {
         currentSet.delete(trophy.id);
-        // Si estaba marcado el Platino y quitamos un trofeo, el Platino deja de estar conseguido
         if (platTrophy && currentSet.has(platTrophy.id)) {
           currentSet.delete(platTrophy.id);
         }
@@ -215,7 +278,6 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
       } else {
         const snapshotBeforeLast = Array.from(currentSet);
         currentSet.add(trophy.id);
-        // Si con este trofeo ya están todos los demás trofeos conseguidos, marcar también el Platino automáticamente
         if (platTrophy && allIds.length > 1) {
           const nonPlatIds = allIds.filter((id) => id !== platTrophy.id);
           if (nonPlatIds.every((id) => currentSet.has(id))) {
@@ -306,17 +368,17 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
       <div>
         {back}
         <div className="grid gap-6 sm:gap-7 md:grid-cols-[1.08fr_1.92fr] md:items-center min-w-0">
-          {/* Portada sin recuadro alrededor: clicable para elegir carátula en SteamGridDB o por URL */}
-          <div className="flex items-center justify-center w-full max-w-[300px] sm:max-w-[340px] mx-auto md:max-w-none md:h-full">
+          {/* Portada con bordes redondeados y efecto luminoso de borde ceñido exactamente al contorno de la imagen */}
+          <div className="flex items-center justify-center w-full max-w-[295px] sm:max-w-[335px] mx-auto md:max-w-none md:h-full">
             <button
               type="button"
               data-testid="cover-picker-trigger"
               onClick={() => setCoverPickerOpen(true)}
               title="Pulsa para elegir otra portada desde SteamGridDB o URL"
-              className="group relative flex w-full items-center justify-center focus:outline-none cursor-pointer"
+              className="group relative inline-flex max-w-full items-center justify-center focus:outline-none cursor-pointer"
             >
               {activeCoverSrc ? (
-                <>
+                <div className="relative inline-flex overflow-hidden rounded-2xl p-[2.5px] bg-gradient-to-br from-cyan-400/85 via-sky-400/25 to-fuchsia-500/80 shadow-[0_0_28px_rgba(0,240,255,0.28),0_18px_44px_rgba(0,0,0,0.86)] ring-1 ring-white/15 transition-all duration-300 group-hover:scale-[1.015] group-hover:from-cyan-300 group-hover:via-cyan-400/45 group-hover:to-fuchsia-400 group-hover:shadow-[0_0_40px_rgba(0,240,255,0.48),0_22px_50px_rgba(0,0,0,0.92)]">
                   <SafeCoverImage
                     key={activeCoverSrc}
                     src={activeCoverSrc}
@@ -329,14 +391,16 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
                     }}
                     alt={`Carátula de ${game.title}`}
                     data-testid="game-cover"
-                    className="w-full h-auto max-h-[420px] sm:max-h-[460px] md:max-h-[510px] object-contain rounded-2xl drop-shadow-[0_18px_42px_rgba(0,0,0,0.82)] transition-transform duration-300 group-hover:scale-[1.015]"
+                    className="block w-auto max-w-full h-auto max-h-[420px] sm:max-h-[460px] md:max-h-[505px] rounded-[13.5px] object-contain bg-[#070a10]"
                   />
+                  {/* Brillo especular sutil sobre el bisel interior */}
+                  <div className="pointer-events-none absolute inset-[2.5px] rounded-[13.5px] ring-1 ring-inset ring-white/20 bg-gradient-to-tr from-transparent via-white/[0.03] to-white/[0.11]" />
                   <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/50 bg-[#070a10]/85 px-3 py-1.5 text-xs font-semibold text-cyan-300 opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100">
                     <ImagePlus className="h-3.5 w-3.5" /> Elegir portada
                   </span>
-                </>
+                </div>
               ) : (
-                <div className="flex min-h-[280px] sm:min-h-[320px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-cyan-500/30 p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-400 hover:border-cyan-400 hover:text-cyan-300 transition-colors">
+                <div className="flex min-h-[280px] sm:min-h-[320px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-cyan-500/35 bg-[#0b111c]/50 p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-400 hover:border-cyan-400 hover:text-cyan-300 transition-colors">
                   <ImagePlus className="h-6 w-6 text-cyan-400" />
                   <span>Elegir portada (SteamGridDB)</span>
                 </div>
@@ -345,15 +409,25 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
           </div>
 
           <div className="flex flex-col justify-between gap-4 min-w-0 w-full">
-            {/* Cabecera alineada a todo el ancho en móvil: etiqueta + iconos arriba, y título ocupando el 100% del ancho debajo */}
             <div className="w-full min-w-0 space-y-2">
               <div className="flex items-center justify-between gap-2 w-full">
-                <p className="min-w-0 truncate text-[10px] sm:text-[11px] font-mono2 uppercase tracking-[0.22em] sm:tracking-[0.3em] text-cyan-400">
-                  {game.is_catalog_only ? "Ficha · Sin guía escrita" : "Guía de videojuego"}
-                </p>
+                <div className="flex min-w-0 items-center gap-2">
+                  <p className="min-w-0 truncate text-[10px] sm:text-[11px] font-mono2 uppercase tracking-[0.22em] sm:tracking-[0.3em] text-cyan-400">
+                    {game.is_catalog_only ? "Ficha · Sin guía escrita" : "Guía de videojuego"}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="edit-game-title-trigger"
+                    onClick={handleOpenTitleEditor}
+                    title="Actualizar nombre del juego manualmente o usar el de Metacritic"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+                  >
+                    <Edit3 className="h-2.5 w-2.5" />
+                    <span>Editar nombre</span>
+                  </button>
+                </div>
 
                 <div className="flex shrink-0 items-center gap-2">
-                  {/* En móvil muestra únicamente el icono del corazón; en escritorio incluye el texto */}
                   <button
                     type="button"
                     data-testid="favorite-toggle-button"
@@ -408,6 +482,70 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
               >
                 {game.title}
               </h1>
+
+              {/* Panel desplegable para actualizar el nombre manualmente o usar el nombre de Metacritic */}
+              {editingTitle && (
+                <form
+                  onSubmit={handleSaveManualTitle}
+                  className="panel mt-2 p-3.5 space-y-2.5"
+                  data-testid="edit-game-title-form"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs text-slate-300 font-semibold">
+                      Actualizar nombre del juego:
+                    </label>
+                    <button
+                      type="button"
+                      disabled={savingTitle}
+                      onClick={handleUseMetacriticTitle}
+                      data-testid="use-metacritic-title-button"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors"
+                    >
+                      {savingTitle ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                      Usar nombre de Metacritic{game.metacritic_title ? ` (${game.metacritic_title})` : ""}
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="text"
+                      data-testid="manual-game-title-input"
+                      value={titleInput}
+                      onChange={(e) => setTitleInput(e.target.value)}
+                      placeholder="Escribe el nombre que quieras mostrar…"
+                      className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!titleInput.trim() || savingTitle}
+                      className="inline-flex items-center gap-1 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+                    >
+                      <Check className="h-3.5 w-3.5" /> Guardar
+                    </button>
+                    {game.custom_title && (
+                      <button
+                        type="button"
+                        disabled={savingTitle}
+                        onClick={handleResetOriginalTitle}
+                        title="Restaurar título original"
+                        className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-2.5 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" /> Original
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setEditingTitle(false)}
+                      className="rounded-xl border border-slate-700 px-2.5 py-2 text-xs text-slate-400 hover:text-white"
+                      aria-label="Cerrar edición de nombre"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {titleFeedback && <p className="text-xs text-amber-300">{titleFeedback}</p>}
+                </form>
+              )}
             </div>
 
             {favoriteRecord?.offline_ready && hasAnyTextSection && (
@@ -423,7 +561,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
             {refreshError && <p className="text-xs text-rose-400">{refreshError}</p>}
 
             <div className="space-y-4 min-w-0">
-              <InfoPanel game={game} />
+              <InfoPanel game={game} loading={extrasBusy} />
               <MetacriticBadge
                 score={game.metacritic_score}
                 link={game.metacritic_link}
@@ -438,12 +576,13 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
 
       <HltbDeck
         hltb={game.hltb}
+        gameTitle={game.title}
         loading={extrasBusy}
         customQuery={game.custom_hltb_query || null}
         onApplyCustom={handleApplyCustomHltb}
       />
 
-      <div className="grid gap-6 lg:grid-cols-[1.42fr_1fr] min-w-0">
+      <div className="grid gap-6 lg:grid-cols-[1.35fr_1.05fr] min-w-0">
         <section className="min-w-0">
           <h3 className="mb-3 flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
             <SquarePlay className="h-3.5 w-3.5 shrink-0" /> Gameplay en español
@@ -469,7 +608,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
             )}
           </div>
         </section>
-        <Gallery images={game.screenshots} title={game.title} />
+        <Gallery images={game.screenshots} title={game.title} loading={extrasBusy} />
       </div>
 
       {checkTrophies && (
@@ -495,7 +634,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-300">
                   {game.is_catalog_only
-                    ? "Este título no figura todavía con guía escrita en Eliteguías, pero puedes consultar aquí su carátula, datos técnicos, Metacritic, duración HowLongToBeat, gameplay y trofeos PlayStation."
+                    ? "Este título no figura todavía con guía escrita en Eliteguías, pero puedes consultar aquí su carátula, datos técnicos, Metacritic, duración HowLongToBeat, 9 imágenes gameplay y trofeos PlayStation."
                     : allItems.length > 0
                       ? "Esta entrada no dispone de capítulos propios redactados en texto, sino enlaces directos a una web externa o videoguía."
                       : "Esta ficha todavía no tiene secciones de guía redactadas."}

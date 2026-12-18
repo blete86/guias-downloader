@@ -42,12 +42,12 @@ import {
 import { cn } from "../lib/utils";
 
 export const WORKER_SNIPPET = `/**
- * Guías Downloader — Cloudflare Worker Unificado:
- *   1. Proxy CORS de alta velocidad (Eliteguías, SteamGridDB con _bearer / Authorization, Metacritic, HLTB, TrofeosPSN).
- *   2. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil en Cloudflare KV (AES-256-GCM):
+ * Guías Downloader — Cloudflare Worker Unificado v3:
+ *   1. Proxy CORS de alta velocidad con Referer inteligente (LaPS4, GamerBase, SteamGridDB, Metacritic, HLTB, GOG, Bing).
+ *   2. Buscador directo opcional de HowLongToBeat (?hltb=...).
+ *   3. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil en Cloudflare KV (AES-256-GCM):
  *      - Binding KV requerido en Settings → Bindings: GUIAS_KV
  *      - Variable Secreta requerida en Settings → Variables and Secrets: SYNC_SECRET
- *      - Variable opcional: ALLOWED_ORIGIN (por defecto "*" permite tu GitHub Pages y localhost)
  */
 
 const VAULT_PRIMARY_KEY = "guias_downloader_vault_v1";
@@ -79,7 +79,6 @@ function jsonResponse(obj, status = 200, corsHeaders = {}) {
   });
 }
 
-// Comparación en tiempo constante (Timing-Safe) para Cerradura 1 (SYNC_SECRET)
 function timingSafeEqualStr(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   const enc = new TextEncoder();
@@ -226,6 +225,88 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
   return jsonResponse({ ok: false, error: "Método HTTP no soportado." }, 405, corsHeaders);
 }
 
+async function handleHltbSearch(gameTitle, corsHeaders) {
+  try {
+    const searchTerms = gameTitle.trim().split(/\\s+/).filter(Boolean);
+    const payload = {
+      searchType: "games",
+      searchTerms,
+      searchPage: 1,
+      size: 5,
+      searchOptions: {
+        games: {
+          userId: 0,
+          platform: "",
+          sortCategory: "popular",
+          rangeCategory: "main",
+          rangeTime: { min: null, max: null },
+          gameplay: { perspective: "", flow: "", genre: "", difficulty: "" },
+          rangeYear: { min: "", max: "" },
+          modifier: "",
+        },
+        users: { sortCategory: "postcount" },
+        lists: { sortCategory: "follows" },
+        filter: "",
+        sort: 0,
+        randomizer: 0,
+      },
+      useCache: true,
+    };
+
+    let apiPath = "/api/search";
+    try {
+      const homeResp = await fetch("https://howlongtobeat.com/", {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+      });
+      const html = await homeResp.text();
+      const scriptMatch = html.match(/src="(\\/_next\\/static\\/chunks\\/pages\\/_app-[^"]+\\.js)"/);
+      if (scriptMatch) {
+        const jsResp = await fetch(\`https://howlongtobeat.com\${scriptMatch[1]}\`);
+        const jsText = await jsResp.text();
+        const endpointMatch = jsText.match(/fetch\\s*\\(\\s*["'](\\/api\\/[a-zA-Z0-9_/]+)["']/);
+        if (endpointMatch && endpointMatch[1]) apiPath = endpointMatch[1];
+      }
+    } catch {
+      // fallback /api/search
+    }
+
+    const resp = await fetch(\`https://howlongtobeat.com\${apiPath}\`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://howlongtobeat.com",
+        Referer: "https://howlongtobeat.com/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!resp.ok) return jsonResponse({ ok: false, status: resp.status }, 200, corsHeaders);
+    const data = await resp.json();
+    const list = Array.isArray(data?.data) ? data.data : [];
+    if (!list.length) return jsonResponse({ ok: false, notFound: true }, 200, corsHeaders);
+
+    const toHours = (sec) => (sec && sec > 0 ? Math.round((sec / 3600) * 10) / 10 : null);
+    return jsonResponse(
+      {
+        ok: true,
+        results: list.map((hit) => ({
+          hltbId: hit.game_id,
+          name: hit.game_name,
+          releaseYear: hit.release_world || null,
+          main: toHours(hit.comp_main),
+          main_extra: toHours(hit.comp_plus),
+          completionist: toHours(hit.comp_100),
+        })),
+      },
+      200,
+      corsHeaders,
+    );
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err) }, 200, corsHeaders);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const corsHeaders = buildCorsHeaders(request, env);
@@ -243,13 +324,12 @@ export default {
 
     const reqUrl = new URL(request.url);
 
-    // 1. Diagnóstico de salud y estado de Bóveda KV (?ping=1)
     if (reqUrl.searchParams.get("ping") === "1") {
       const kv = getVaultKv(env);
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v2",
+          service: "guias-downloader-worker-vault-v3",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           timestamp: new Date().toISOString(),
@@ -259,12 +339,15 @@ export default {
       );
     }
 
-    // 2. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil (?vault=1 o /vault)
     if (reqUrl.searchParams.get("vault") === "1" || reqUrl.pathname.endsWith("/vault")) {
       return handleEncryptedVault(request, reqUrl, env, corsHeaders);
     }
 
-    // 3. Proxy CORS para guías, portadas SteamGridDB, Metacritic, HLTB y TrofeosPSN (?url=https://...)
+    const hltbQuery = reqUrl.searchParams.get("hltb");
+    if (hltbQuery) {
+      return handleHltbSearch(hltbQuery, corsHeaders);
+    }
+
     let target = reqUrl.searchParams.get("url");
     if (!target && /^\\/https?:\\/\\//i.test(reqUrl.pathname)) {
       target = reqUrl.pathname.slice(1) + reqUrl.search;
@@ -275,14 +358,21 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v2",
+          service: "guias-downloader-worker-vault-v3",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
-          usage: "?url=https://... | ?ping=1 | ?vault=1",
+          usage: "?url=https://... | ?hltb=... | ?ping=1 | ?vault=1",
         },
         200,
         corsHeaders,
       );
+    }
+
+    let targetOrigin = "";
+    try {
+      targetOrigin = new URL(target).origin + "/";
+    } catch {
+      targetOrigin = "";
     }
 
     const upstreamHeaders = {
@@ -290,6 +380,9 @@ export default {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
       "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
     };
+    if (targetOrigin && !target.includes("steamgriddb.com")) {
+      upstreamHeaders["Referer"] = targetOrigin;
+    }
 
     const bearerParam = reqUrl.searchParams.get("_bearer");
     const authHeader = request.headers.get("Authorization");

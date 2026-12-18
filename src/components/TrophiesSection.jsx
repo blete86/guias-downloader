@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeftRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -13,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { applyCustomTrophies, fetchSingleTrophyHowTo, getOrFetchGameTrophies } from "../lib/api";
+import SafeCoverImage from "./SafeCoverImage";
 import { cn, normalize } from "../lib/utils";
 
 export function TrophyCupIcon({ grade = "bronze", className = "h-6 w-6" }) {
@@ -95,12 +97,17 @@ const GRADE_META = {
   bronze: { label: "Bronce", badge: "border-orange-500/40 bg-orange-500/10 text-orange-300" },
 };
 
-function TrophyItemCard({ trophy, completed, onToggleDone }) {
+function TrophyItemCard({ trophy, completed, sourceLabel, onToggleDone }) {
   const [expanded, setExpanded] = useState(false);
   const [extraText, setExtraText] = useState(null);
   const [loadingExtra, setLoadingExtra] = useState(false);
+  const [iconFailed, setIconFailed] = useState(false);
 
   const meta = GRADE_META[trophy.grade] || GRADE_META.bronze;
+
+  useEffect(() => {
+    setIconFailed(false);
+  }, [trophy.iconUrl]);
 
   const handleExpand = async () => {
     const next = !expanded;
@@ -145,7 +152,7 @@ function TrophyItemCard({ trophy, completed, onToggleDone }) {
                   ? "Marcar trofeo como pendiente"
                   : "Marcar trofeo como conseguido"
             }
-            className="mt-0.5 shrink-0 text-slate-400 hover:text-emerald-400 transition-colors"
+            className="mt-1 shrink-0 text-slate-400 hover:text-emerald-400 transition-colors"
           >
             {completed ? (
               <CheckCircle2 className="h-5 w-5 text-emerald-400" />
@@ -154,8 +161,24 @@ function TrophyItemCard({ trophy, completed, onToggleDone }) {
             )}
           </button>
 
-          <div className="mt-0.5 shrink-0">
-            <TrophyCupIcon grade={trophy.grade} className="h-6 w-6 sm:h-7 sm:w-7" />
+          {/* Icono propio oficial del trofeo igual que en LaPS4 / GamerBase (con respaldo de seguridad si una imagen remota cae) */}
+          <div className="shrink-0">
+            {trophy.iconUrl && !iconFailed ? (
+              <div className="h-11 w-11 sm:h-12 sm:w-12 overflow-hidden rounded-xl border border-cyan-400/25 bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center">
+                <SafeCoverImage
+                  src={trophy.iconUrl}
+                  width={128}
+                  alt={trophy.name}
+                  loading="lazy"
+                  onAllFailed={() => setIconFailed(true)}
+                  className="h-full w-full object-cover"
+                />
+              </div>
+            ) : (
+              <div className="flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-xl border border-cyan-500/20 bg-[#070a10]">
+                <TrophyCupIcon grade={trophy.grade} className="h-7 w-7" />
+              </div>
+            )}
           </div>
 
           <div className="min-w-0 flex-1">
@@ -168,6 +191,7 @@ function TrophyItemCard({ trophy, completed, onToggleDone }) {
               >
                 {trophy.name}
               </h4>
+              {/* Etiqueta de grado (Platino, Oro, Plata, Bronce) conservada junto al nombre */}
               <span className={cn("rounded-md border px-1.5 py-0.5 text-[10px] font-mono2 uppercase", meta.badge)}>
                 {meta.label}
               </span>
@@ -198,7 +222,6 @@ function TrophyItemCard({ trophy, completed, onToggleDone }) {
           </div>
         </div>
 
-        {/* En móvil muestra únicamente la flechita hacia abajo / hacia arriba sin texto */}
         {(trophy.howTo || trophy.detailUrl) && (
           <button
             type="button"
@@ -223,20 +246,20 @@ function TrophyItemCard({ trophy, completed, onToggleDone }) {
       </div>
 
       {expanded && (
-        <div className="mt-3 sm:ml-8 rounded-xl border border-cyan-500/20 bg-[#070a10]/85 p-3 sm:p-3.5 text-xs text-slate-200 space-y-2">
+        <div className="mt-3 sm:ml-14 rounded-xl border border-cyan-500/20 bg-[#070a10]/85 p-3 sm:p-3.5 text-xs text-slate-200 space-y-2">
           <p className="text-[10px] font-mono2 uppercase tracking-widest text-cyan-400">
             Cómo conseguir este trofeo
           </p>
           {loadingExtra ? (
             <div className="flex items-center gap-2 py-2 text-cyan-300">
               <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Cargando explicación paso a paso desde TrofeosPSN…</span>
+              <span>Cargando explicación detallada…</span>
             </div>
           ) : fullExplanation ? (
             <p className="whitespace-pre-line leading-relaxed text-slate-300 break-words">{fullExplanation}</p>
           ) : (
             <p className="text-slate-400">
-              {trophy.requirement || "Consulta el enlace directo para ver vídeos o capturas adicionales de este trofeo."}
+              {trophy.requirement || "Consulta la fuente original para ver vídeos o detalles adicionales de este trofeo."}
             </p>
           )}
           {trophy.detailUrl && (
@@ -247,7 +270,7 @@ function TrophyItemCard({ trophy, completed, onToggleDone }) {
                 rel="noreferrer"
                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 underline underline-offset-2"
               >
-                Ver ficha completa y vídeos en TrofeosPSN.com <ExternalLink className="h-3 w-3" />
+                Ver detalle en {sourceLabel || "fuente original"} <ExternalLink className="h-3 w-3" />
               </a>
             </div>
           )}
@@ -271,8 +294,13 @@ export default function TrophiesSection({
 
   const [editingCustom, setEditingCustom] = useState(false);
   const [customInput, setCustomInput] = useState("");
+  const [selectedSource, setSelectedSource] = useState(game?.trophies_source || "laps4");
   const [savingCustom, setSavingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState(null);
+
+  useEffect(() => {
+    setSelectedSource(game?.trophies_source || "laps4");
+  }, [game?.url, game?.trophies_source]);
 
   useEffect(() => {
     let cancelled = false;
@@ -297,7 +325,7 @@ export default function TrophiesSection({
     return () => {
       cancelled = true;
     };
-  }, [game?.url, game?.english_title, game?.custom_trophies_query]);
+  }, [game?.url, game?.english_title, game?.custom_trophies_query, game?.trophies_source]);
 
   const completedSet = useMemo(() => new Set(completedTrophies), [completedTrophies]);
 
@@ -315,36 +343,47 @@ export default function TrophiesSection({
     });
   }, [data, query, gradeFilter, completedSet]);
 
-  const handleApplyCustom = async (val) => {
+  const handleApplySourceOrCustom = async (valToUse, sourceToUse) => {
     setSavingCustom(true);
     setCustomFeedback(null);
     try {
-      const { updatedGame, trophiesData } = await applyCustomTrophies(game, val);
+      const { updatedGame, trophiesData } = await applyCustomTrophies(game, valToUse, sourceToUse);
       onGameUpdated?.(updatedGame);
       setData(trophiesData);
-      if (trophiesData || !val) {
-        setEditingCustom(false);
+      setSelectedSource(sourceToUse);
+      if (trophiesData) {
+        if (valToUse !== undefined) setEditingCustom(false);
       } else {
-        setCustomFeedback("No se encontró guía con ese nombre. Prueba pegando la URL directa de trofeospsn.com/guia-platino/...");
+        setCustomFeedback(
+          `No se encontraron trofeos en ${sourceToUse === "gamerbase" ? "GamerBase.net" : "LaPS4.com"} con esa consulta. Prueba cambiando a la otra web o pegando la URL directa.`,
+        );
       }
     } catch (err) {
-      setCustomFeedback(err?.message || "No se pudo consultar TrofeosPSN.");
+      setCustomFeedback(err?.message || "No se pudo consultar la guía de trofeos.");
     } finally {
       setSavingCustom(false);
     }
   };
 
-  // Si es un juego sin guía (catálogo) que NO tenía PS5/PS4 confirmado y tampoco existe en TrofeosPSN, no mostrar caja vacía
+  const handleQuickSwitchSource = async (targetSource) => {
+    if (savingCustom) return;
+    setSelectedSource(targetSource);
+    await handleApplySourceOrCustom(undefined, targetSource);
+  };
+
+  // Si es un juego de catálogo sin PS explícito y no se encontraron trofeos en ninguna fuente ni se abrió el buscador manual, ocultar
   if (!loading && !data && !explicitPsConsole && !game?.custom_trophies_query && !editingCustom) {
     return null;
   }
 
-  // Mientras carga en un juego de catálogo sin plataforma PS explícita, esperar silenciosamente para no provocar saltos si es solo de PC
   if (loading && !explicitPsConsole && !game?.custom_trophies_query) {
     return null;
   }
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
+  const activeSourceId = data?.sourceId || selectedSource || "laps4";
+  const activeSourceLabel =
+    data?.sourceName || (activeSourceId === "gamerbase" ? "GamerBase.net" : "LaPS4.com");
 
   const platinumRows = data
     ? [
@@ -373,21 +412,27 @@ export default function TrophiesSection({
           <span className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-mono2 font-bold uppercase tracking-wider text-sky-300">
             {badgeConsole}
           </span>
+          {data && (
+            <span className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-mono2 uppercase text-cyan-300">
+              {activeSourceLabel}
+            </span>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          {!editingCustom && !loading && (
+        <div className="flex flex-wrap items-center gap-2.5">
+          {!loading && (
             <button
               type="button"
+              data-testid="trophies-custom-trigger"
               onClick={() => {
                 setCustomInput(game?.custom_trophies_query || "");
                 setCustomFeedback(null);
-                setEditingCustom(true);
+                setEditingCustom((v) => !v);
               }}
-              className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-cyan-300 transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
             >
               <Edit3 className="h-3 w-3" />
-              {data ? "Cambiar guía / URL" : "Indicar nombre o URL"}
+              <span>{data ? "Nombre / URL / Cambiar web" : "Indicar nombre o URL"}</span>
             </button>
           )}
           {data?.sourceUrl && (
@@ -395,79 +440,138 @@ export default function TrophiesSection({
               href={data.sourceUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-400 hover:text-cyan-300"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-400 hover:text-cyan-300"
             >
-              TrofeosPSN.com <ExternalLink className="h-3.5 w-3.5" />
+              {activeSourceLabel} <ExternalLink className="h-3.5 w-3.5" />
             </a>
           )}
         </div>
       </div>
 
+      {/* Panel para intercambiar entre LaPS4.com y GamerBase.net o indicar nombre / URL manual */}
       {editingCustom && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (customInput.trim()) handleApplyCustom(customInput.trim());
-          }}
-          className="panel p-4 space-y-2"
-        >
-          <label className="block text-xs text-slate-400">
-            Nombre del juego en TrofeosPSN.com o URL directa (<code className="text-cyan-300">https://trofeospsn.com/guia-platino/...</code>):
-          </label>
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              value={customInput}
-              onChange={(e) => setCustomInput(e.target.value)}
-              placeholder="Ej. Dragon Quest III HD-2D Remake o https://trofeospsn.com/guia-platino/..."
-              className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
-            />
-            <button
-              type="submit"
-              disabled={!customInput.trim() || savingCustom}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
-            >
-              {savingCustom ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
-              Buscar
-            </button>
-            {game?.custom_trophies_query && (
+        <div className="panel p-4 space-y-3.5" data-testid="trophies-source-panel">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-300">
+              <ArrowLeftRight className="h-3.5 w-3.5 text-cyan-400" />
+              Intercambiar fuente de trofeos:
+            </span>
+
+            <div className="inline-flex rounded-xl border border-cyan-500/30 bg-[#070a10] p-1">
               <button
                 type="button"
                 disabled={savingCustom}
-                onClick={() => handleApplyCustom("")}
-                className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+                onClick={() => handleQuickSwitchSource("laps4")}
+                data-testid="switch-source-laps4"
+                className={cn(
+                  "rounded-lg px-3 py-1.5 text-xs font-bold transition-colors disabled:opacity-50",
+                  selectedSource === "laps4"
+                    ? "bg-cyan-500 text-slate-950"
+                    : "text-slate-300 hover:text-cyan-300",
+                )}
               >
-                <RotateCcw className="h-3.5 w-3.5" /> Auto
+                LaPS4.com
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setEditingCustom(false)}
-              className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
-            >
-              Cancelar
-            </button>
+              <button
+                type="button"
+                disabled={savingCustom}
+                onClick={() => handleQuickSwitchSource("gamerbase")}
+                data-testid="switch-source-gamerbase"
+                className={cn(
+                  "rounded-lg px-3 py-1.5 text-xs font-bold transition-colors disabled:opacity-50",
+                  selectedSource === "gamerbase"
+                    ? "bg-cyan-500 text-slate-950"
+                    : "text-slate-300 hover:text-cyan-300",
+                )}
+              >
+                GamerBase.net
+              </button>
+            </div>
           </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (customInput.trim()) handleApplySourceOrCustom(customInput.trim(), selectedSource);
+            }}
+            className="border-t border-cyan-500/15 pt-3 space-y-2"
+          >
+            <label className="block text-xs text-slate-400">
+              O busca por otro nombre de juego o pega directamente la URL de <strong>laps4.com</strong> o <strong>gamerbase.net</strong>:
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                data-testid="trophies-custom-input"
+                value={customInput}
+                onChange={(e) => setCustomInput(e.target.value)}
+                placeholder="Nombre del juego o https://www.laps4.com/... o https://gamerbase.net/..."
+                className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+              />
+              <button
+                type="submit"
+                disabled={!customInput.trim() || savingCustom}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+              >
+                {savingCustom ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                Buscar
+              </button>
+              {game?.custom_trophies_query && (
+                <button
+                  type="button"
+                  disabled={savingCustom}
+                  onClick={() => handleApplySourceOrCustom("", selectedSource)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Auto
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setEditingCustom(false)}
+                className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
+              >
+                Cerrar
+              </button>
+            </div>
+          </form>
+
+          {savingCustom && (
+            <div className="flex items-center gap-2 text-xs text-cyan-300">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>Consultando {selectedSource === "gamerbase" ? "GamerBase.net" : "LaPS4.com"} y completando datos…</span>
+            </div>
+          )}
           {customFeedback && <p className="text-xs text-amber-300">{customFeedback}</p>}
-        </form>
+        </div>
       )}
 
       {loading ? (
         <div className="panel p-5 flex items-center gap-3 text-sm text-cyan-300">
           <Loader2 className="h-5 w-5 shrink-0 animate-spin text-cyan-400" />
-          <span>Consultando trofeos verificados de {game.title} en TrofeosPSN.com…</span>
+          <span>Consultando trofeos e iconos de {game.title} en LaPS4.com y GamerBase.net…</span>
         </div>
       ) : !data ? (
         <div className="panel p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-slate-400">
-          <span>No se encontró una guía de trofeos exacta para «{game.title}» en TrofeosPSN.com.</span>
-          <a
-            href={`https://trofeospsn.com/?s=${encodeURIComponent(game.title || "")}`}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-500/40 px-3.5 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15"
-          >
-            Buscar en TrofeosPSN.com <ExternalLink className="h-3.5 w-3.5" />
-          </a>
+          <span>No se encontró automáticamente la guía de trofeos para «{game.title}».</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <a
+              href={`https://www.laps4.com/?s=${encodeURIComponent(`trofeos ${game.title || ""}`)}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-500/40 px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15"
+            >
+              Buscar en LaPS4 <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+            <a
+              href={`https://gamerbase.net/?s=${encodeURIComponent(game.title || "")}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-500/40 px-3 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15"
+            >
+              Buscar en GamerBase <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          </div>
         </div>
       ) : (
         <>
@@ -580,14 +684,16 @@ export default function TrophiesSection({
                       {p}
                     </p>
                   ))}
-                  <a
-                    href={data.sourceUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 text-cyan-400 hover:text-cyan-300 font-semibold pt-1"
-                  >
-                    Abrir lista completa de trofeos en TrofeosPSN.com <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
+                  {data.sourceUrl && (
+                    <a
+                      href={data.sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 text-cyan-400 hover:text-cyan-300 font-semibold pt-1"
+                    >
+                      Abrir guía completa en {activeSourceLabel} <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
                 </div>
               ) : filteredTrophies.length === 0 ? (
                 <div className="panel p-6 text-center text-sm text-slate-400">
@@ -600,6 +706,7 @@ export default function TrophiesSection({
                       key={t.id}
                       trophy={t}
                       completed={completedSet.has(t.id)}
+                      sourceLabel={activeSourceLabel}
                       onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
                     />
                   ))}

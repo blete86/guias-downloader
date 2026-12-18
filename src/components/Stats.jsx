@@ -1,26 +1,44 @@
 import { useState } from "react";
-import { Building2, Calendar, Code2, Edit3, Loader2, Monitor, RotateCcw, Search, Star, X } from "lucide-react";
+import {
+  Building2,
+  Calendar,
+  Code2,
+  Edit3,
+  ExternalLink,
+  Hash,
+  Loader2,
+  Monitor,
+  RotateCcw,
+  Search,
+  Star,
+  Type,
+  X,
+} from "lucide-react";
 import { cn } from "../lib/utils";
 
-function InfoItem({ icon: Icon, label, value }) {
+const HLTB_URL_PREFIX = "https://howlongtobeat.com/game/";
+
+function InfoItem({ icon: Icon, label, value, loading = false }) {
   return (
-    <div className="flex gap-2.5">
+    <div className="flex gap-2.5 min-w-0">
       <Icon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-400" />
-      <div>
+      <div className="min-w-0">
         <p className="text-[10px] font-mono2 uppercase tracking-widest text-slate-500">{label}</p>
-        <p className="text-sm text-slate-200">{value || "—"}</p>
+        <p className="text-sm text-slate-200 break-words">
+          {value || (loading ? <span className="text-xs text-cyan-400/70">Buscando…</span> : "—")}
+        </p>
       </div>
     </div>
   );
 }
 
-export function InfoPanel({ game }) {
+export function InfoPanel({ game, loading = false }) {
   return (
-    <div className="panel p-4 grid gap-x-5 gap-y-4 sm:grid-cols-2" data-testid="game-info">
-      <InfoItem icon={Monitor} label="Plataforma" value={game.platform} />
-      <InfoItem icon={Code2} label="Desarrollador" value={game.developer} />
-      <InfoItem icon={Building2} label="Distribuidor" value={game.publisher} />
-      <InfoItem icon={Calendar} label="Lanzamiento" value={game.release} />
+    <div className="panel p-4 grid gap-x-5 gap-y-4 sm:grid-cols-2 min-w-0" data-testid="game-info">
+      <InfoItem icon={Monitor} label="Plataforma" value={game.platform} loading={loading} />
+      <InfoItem icon={Code2} label="Desarrollador" value={game.developer} loading={loading} />
+      <InfoItem icon={Building2} label="Distribuidor" value={game.publisher} loading={loading} />
+      <InfoItem icon={Calendar} label="Lanzamiento" value={game.release} loading={false} />
     </div>
   );
 }
@@ -78,12 +96,12 @@ export function MetacriticBadge({ score, link, loading = false, customQuery = nu
   const busy = loading || saving;
 
   return (
-    <div className="panel p-5 space-y-3" data-testid="metacritic-badge">
+    <div className="panel p-4 sm:p-5 space-y-3 min-w-0" data-testid="metacritic-badge">
       <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-4 min-w-0">
+        <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
           <div
             className={cn(
-              "flex h-16 w-16 shrink-0 items-center justify-center rounded-xl border-2 font-heading text-2xl font-black",
+              "flex h-14 w-14 sm:h-16 sm:w-16 shrink-0 items-center justify-center rounded-xl border-2 font-heading text-2xl font-black",
               has
                 ? scoreTone(score)
                 : busy
@@ -94,8 +112,8 @@ export function MetacriticBadge({ score, link, loading = false, customQuery = nu
             {has ? score : busy ? <Loader2 className="h-6 w-6 animate-spin" /> : "—"}
           </div>
           <div className="min-w-0">
-            <p className="flex items-center gap-1.5 text-[11px] font-mono2 uppercase tracking-[0.25em] text-cyan-400">
-              <Star className="h-3 w-3" /> Metacritic
+            <p className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono2 uppercase tracking-[0.25em] text-cyan-400">
+              <Star className="h-3 w-3 shrink-0" /> Metacritic
               {customQuery && (
                 <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] tracking-normal text-cyan-300">
                   Manual
@@ -197,33 +215,73 @@ const HLTB_ROWS = [
   { key: "completionist", label: "100%", color: "text-purple-500", bar: "bg-purple-600" },
 ];
 
-export function HltbDeck({ hltb, loading = false, customQuery = null, onApplyCustom }) {
+function extractNumericIdIfPresent(str = "") {
+  const m = String(str).match(/howlongtobeat\.com\/game\/(\d+)/i);
+  if (m) return m[1];
+  if (/^\d+$/.test(String(str).trim())) return String(str).trim();
+  return "";
+}
+
+export function HltbDeck({ hltb, gameTitle = "", loading = false, customQuery = null, onApplyCustom }) {
   const values = HLTB_ROWS.map((r) => hltb?.[r.key]).filter((v) => typeof v === "number");
   const max = values.length ? Math.max(...values) : 0;
 
   const [editing, setEditing] = useState(false);
-  const [inputVal, setInputVal] = useState("");
+  // Modo 'code': https://howlongtobeat.com/game/ ya preintroducido, solo falta poner el código numérico
+  // Modo 'text': buscar por nombre o URL libre
+  const [inputMode, setInputMode] = useState("code");
+  const [codeVal, setCodeVal] = useState("");
+  const [textVal, setTextVal] = useState("");
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState(null);
 
   const openEditor = () => {
-    setInputVal(customQuery || "");
+    const existingId = extractNumericIdIfPresent(customQuery || "");
+    if (customQuery && !existingId) {
+      setInputMode("text");
+      setTextVal(customQuery);
+      setCodeVal("");
+    } else {
+      setInputMode("code");
+      setCodeVal(existingId);
+      setTextVal(customQuery || "");
+    }
     setFeedback(null);
     setEditing(true);
   };
 
+  const handleCodeChange = (raw) => {
+    // Si el usuario pega la URL entera en la casilla de código, extraer automáticamente solo los números
+    const fromFull = extractNumericIdIfPresent(raw);
+    if (fromFull) {
+      setCodeVal(fromFull);
+      return;
+    }
+    setCodeVal(raw.replace(/\D+/g, ""));
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!inputVal.trim() || saving || !onApplyCustom) return;
+    if (saving || !onApplyCustom) return;
+
+    const finalPayload =
+      inputMode === "code"
+        ? codeVal.trim()
+          ? `${HLTB_URL_PREFIX}${codeVal.trim()}`
+          : ""
+        : textVal.trim();
+
+    if (!finalPayload) return;
+
     setSaving(true);
     setFeedback(null);
     try {
-      const updated = await onApplyCustom(inputVal.trim());
+      const updated = await onApplyCustom(finalPayload);
       const hasAny = HLTB_ROWS.some((r) => typeof updated?.hltb?.[r.key] === "number");
       if (hasAny) {
         setEditing(false);
       } else {
-        setFeedback("No se encontraron tiempos con ese nombre. Prueba pegando la URL directa (howlongtobeat.com/game/ID).");
+        setFeedback("No se encontraron tiempos con ese código o nombre. Verifica el número en HowLongToBeat.");
       }
     } catch (err) {
       setFeedback(err?.message || "No se pudo consultar HowLongToBeat.");
@@ -247,7 +305,7 @@ export function HltbDeck({ hltb, loading = false, customQuery = null, onApplyCus
   const busy = loading || saving;
 
   return (
-    <section>
+    <section className="min-w-0">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h3 className="flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
           <span>Duración · HowLongToBeat</span>
@@ -264,7 +322,7 @@ export function HltbDeck({ hltb, loading = false, customQuery = null, onApplyCus
             onClick={openEditor}
             className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-cyan-300 transition-colors"
           >
-            <Edit3 className="h-3 w-3" /> Cambiar nombre / URL
+            <Edit3 className="h-3 w-3" /> Cambiar código / URL
           </button>
         )}
       </div>
@@ -288,7 +346,7 @@ export function HltbDeck({ hltb, loading = false, customQuery = null, onApplyCus
               onClick={openEditor}
               className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
             >
-              <Edit3 className="h-3 w-3" /> Indicar nombre o URL
+              <Edit3 className="h-3 w-3" /> Indicar código o nombre
             </button>
           )}
         </div>
@@ -313,45 +371,136 @@ export function HltbDeck({ hltb, loading = false, customQuery = null, onApplyCus
       )}
 
       {editing && (
-        <form onSubmit={handleSubmit} className="panel mt-3 p-4 space-y-2">
-          <label className="block text-xs text-slate-400">
-            Nombre en HowLongToBeat (ej. <span className="text-slate-200">Dragon Quest I &amp; II HD-2D Remake</span>) o URL directa (<code className="text-cyan-300">https://howlongtobeat.com/game/...</code>):
-          </label>
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              data-testid="hltb-custom-input"
-              value={inputVal}
-              onChange={(e) => setInputVal(e.target.value)}
-              placeholder="Nombre en inglés/oficial o https://howlongtobeat.com/game/12345"
-              className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
-            />
-            <button
-              type="submit"
-              disabled={!inputVal.trim() || saving}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
-            >
-              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
-              Buscar
-            </button>
-            {customQuery && (
+        <form onSubmit={handleSubmit} className="panel mt-3 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-xl border border-cyan-500/25 bg-[#070a10] p-1">
               <button
                 type="button"
-                disabled={saving}
-                onClick={handleResetAuto}
-                className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+                onClick={() => setInputMode("code")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors",
+                  inputMode === "code" ? "bg-cyan-500 text-slate-950 font-bold" : "text-slate-400 hover:text-slate-200",
+                )}
               >
-                <RotateCcw className="h-3.5 w-3.5" /> Auto
+                <Hash className="h-3.5 w-3.5" /> Código numérico HLTB
               </button>
+              <button
+                type="button"
+                onClick={() => setInputMode("text")}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition-colors",
+                  inputMode === "text" ? "bg-cyan-500 text-slate-950 font-bold" : "text-slate-400 hover:text-slate-200",
+                )}
+              >
+                <Type className="h-3.5 w-3.5" /> Nombre o URL completa
+              </button>
+            </div>
+
+            {gameTitle && (
+              <a
+                href={`https://howlongtobeat.com/?q=${encodeURIComponent(gameTitle)}`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 underline underline-offset-2"
+              >
+                Consultar código en HLTB <ExternalLink className="h-3 w-3" />
+              </a>
             )}
-            <button
-              type="button"
-              onClick={() => setEditing(false)}
-              className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
-            >
-              Cancelar
-            </button>
           </div>
+
+          {inputMode === "code" ? (
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-400">
+                La ruta base ya está puesta; escribe únicamente el <strong>código numérico</strong> del juego en HLTB:
+              </label>
+              <div className="flex flex-wrap items-stretch gap-2">
+                <div className="flex min-w-0 flex-1 items-center overflow-hidden rounded-xl border border-cyan-500/35 bg-[#070a10] focus-within:border-cyan-400">
+                  <span className="select-all truncate border-r border-cyan-500/20 bg-cyan-500/10 px-2.5 sm:px-3 py-2 font-mono2 text-[11px] sm:text-xs text-cyan-300">
+                    {HLTB_URL_PREFIX}
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    data-testid="hltb-code-input"
+                    value={codeVal}
+                    onChange={(e) => handleCodeChange(e.target.value)}
+                    placeholder="152384"
+                    autoFocus
+                    className="min-w-[85px] flex-1 bg-transparent px-3 py-2 font-mono2 text-sm sm:text-xs font-bold text-white outline-none placeholder:font-normal placeholder:text-slate-600"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={!codeVal.trim() || saving}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+                >
+                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                  Cargar
+                </button>
+                {customQuery && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleResetAuto}
+                    className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> Auto
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setEditing(false)}
+                  className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-400">
+                Nombre del juego en inglés/oficial o URL completa de HowLongToBeat:
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  data-testid="hltb-custom-input"
+                  value={textVal}
+                  onChange={(e) => setTextVal(e.target.value)}
+                  placeholder="Ej. Dragon Quest I & II HD-2D Remake o https://howlongtobeat.com/game/..."
+                  className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                />
+                <button
+                  type="submit"
+                  disabled={!textVal.trim() || saving}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+                >
+                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
+                  Buscar
+                </button>
+                {customQuery && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleResetAuto}
+                    className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-3 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> Auto
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setEditing(false)}
+                  className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
+
           {feedback && <p className="text-xs text-amber-300">{feedback}</p>}
         </form>
       )}

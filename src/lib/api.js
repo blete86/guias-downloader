@@ -42,10 +42,13 @@ export { preloadPdfFonts };
 import {
   buildCatalogOnlyGame,
   resolveGameCoverArt,
+  resolveGameplayScreenshots,
   resolveHltbByCustomInput,
   resolveHltbData,
   resolveMetacriticByCustomInput,
   resolveMetacriticData,
+  resolveMissingGameMetadata,
+  resolveOfficialMetacriticTitle,
   resolveWikidataGameIds,
   searchUniversalGamesCatalog,
 } from "./gameExtras";
@@ -609,7 +612,16 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     };
   }
 
+  baseGame.original_title = baseGame.original_title || baseGame.title;
   if (previousCached) {
+    baseGame.original_title = previousCached.original_title || baseGame.original_title;
+    if (previousCached.custom_title) {
+      baseGame.custom_title = previousCached.custom_title;
+      baseGame.title = previousCached.custom_title;
+    }
+    if (previousCached.metacritic_title) {
+      baseGame.metacritic_title = previousCached.metacritic_title;
+    }
     if (previousCached.custom_cover_art) {
       baseGame.custom_cover_art = previousCached.custom_cover_art;
       baseGame.cover_art = previousCached.custom_cover_art;
@@ -619,6 +631,12 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     }
     if (previousCached.custom_hltb_query) {
       baseGame.custom_hltb_query = previousCached.custom_hltb_query;
+    }
+    if (previousCached.custom_trophies_query) {
+      baseGame.custom_trophies_query = previousCached.custom_trophies_query;
+    }
+    if (previousCached.trophies_source) {
+      baseGame.trophies_source = previousCached.trophies_source;
     }
   }
   await saveCachedGame(baseGame);
@@ -641,22 +659,28 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     onPartialUpdate?.(current);
   };
 
-  // Resolver IDs universales en Wikidata (CORS nativo directo, ~120 ms, sin proxies) en paralelo con tráiler y capturas
   const wdPromise = resolveWikidataGameIds(title, releaseText);
 
   await Promise.allSettled([
     fetchYoutube(title).then((yt) => {
       if (yt) applyPatch(yt);
     }),
-    fetchScreenshotsFromFirstSection(baseGame.sections).then((screenshots) => {
-      if (screenshots?.length) applyPatch({ screenshots });
-    }),
     wdPromise.then(async (wdInfo) => {
       if (wdInfo?.englishTitle) applyPatch({ english_title: wdInfo.englishTitle });
       await Promise.allSettled([
+        resolveMissingGameMetadata(current, wdInfo).then((metaFields) => {
+          if (metaFields && Object.keys(metaFields).length > 0) {
+            applyPatch(metaFields);
+          }
+        }),
+        resolveGameplayScreenshots(current, wdInfo, 9).then((screenshots) => {
+          if (screenshots?.length) {
+            applyPatch({ screenshots });
+          }
+        }),
         (baseGame.custom_cover_art
           ? Promise.resolve(baseGame.custom_cover_art)
-          : resolveGameCoverArt(baseGame, wdInfo)
+          : resolveGameCoverArt(current, wdInfo)
         ).then((coverArt) => {
           if (coverArt) {
             applyPatch({ cover_art: coverArt });
@@ -666,7 +690,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
           ? resolveMetacriticByCustomInput(baseGame.custom_metacritic_query)
           : resolveMetacriticData(title, releaseText, wdInfo)
         ).then((meta) => {
-          if (meta && (meta.metacritic_score != null || meta.metacritic_link)) {
+          if (meta && (meta.metacritic_score != null || meta.metacritic_link || meta.metacritic_title)) {
             applyPatch(meta);
           }
         }),
@@ -684,8 +708,9 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
 
   current = {
     ...current,
+    original_title: current.original_title || baseGame.title,
     extras_loaded: true,
-    extras_version: 5,
+    extras_version: 6,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
@@ -925,55 +950,78 @@ export function splitZipBlobIntoParts(zipBlob, baseZipName, maxPartMb = 50) {
 }
 
 
-// ------------------------------------------------ Trofeos PS5 / PS4 (trofeospsn.com)
+// ------------------------------------------------ Trofeos PS5 / PS4 (LaPS4.com <-> GamerBase.net)
 export async function getOrFetchGameTrophies(game, forceRefresh = false) {
   if (!game?.url) return null;
   if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
 
+  const preferredSource = game.trophies_source || "laps4";
+
   if (!forceRefresh) {
     const cached = await getCachedTrophies(game.url);
-    if (cached?.data) return cached.data;
+    if (cached?.data && (!game.trophies_source || cached.data.requestedSource === preferredSource || cached.data.sourceId === preferredSource)) {
+      return cached.data;
+    }
   }
 
   let data = null;
   if (game.custom_trophies_query) {
-    data = await fetchTrofeosPsnByCustomInput(game.custom_trophies_query, game.platform || "");
+    data = await fetchTrofeosPsnByCustomInput(game.custom_trophies_query, game.platform || "", {
+      preferredSource,
+      hltbData: game.hltb || null,
+    });
   } else {
     data = await fetchTrofeosPsnGuide(
       game.title || game.name || "",
       game.platform || "",
       game.english_title || "",
       Boolean(game.is_catalog_only),
+      {
+        preferredSource,
+        hltbData: game.hltb || null,
+      },
     );
   }
 
   if (data) {
+    data.requestedSource = preferredSource;
     await saveCachedTrophies(game.url, data);
   }
   return data;
 }
 
-export async function applyCustomTrophies(game, customInput) {
+export async function applyCustomTrophies(game, customInput, sourceOverride = null) {
   if (!game?.url) throw new Error("Juego no válido");
-  const clean = (customInput || "").trim();
+  const clean = customInput !== undefined ? (customInput || "").trim() : (game.custom_trophies_query || "");
+  const preferredSource = sourceOverride || game.trophies_source || "laps4";
+
   const updatedGame = {
     ...game,
     custom_trophies_query: clean || null,
+    trophies_source: preferredSource,
   };
   await persistUpdatedGameEverywhere(updatedGame);
 
   let data = null;
   if (clean) {
-    data = await fetchTrofeosPsnByCustomInput(clean, game.platform || "");
+    data = await fetchTrofeosPsnByCustomInput(clean, updatedGame.platform || "", {
+      preferredSource,
+      hltbData: updatedGame.hltb || null,
+    });
   } else {
     data = await fetchTrofeosPsnGuide(
-      game.title || game.name || "",
-      game.platform || "",
-      game.english_title || "",
-      Boolean(game.is_catalog_only),
+      updatedGame.title || updatedGame.name || "",
+      updatedGame.platform || "",
+      updatedGame.english_title || "",
+      Boolean(updatedGame.is_catalog_only),
+      {
+        preferredSource,
+        hltbData: updatedGame.hltb || null,
+      },
     );
   }
 
+  if (data) data.requestedSource = preferredSource;
   await saveCachedTrophies(game.url, data);
   return { updatedGame, trophiesData: data };
 }
@@ -1160,6 +1208,7 @@ export async function applyCustomMetacritic(game, customInput) {
       ...game,
       metacritic_score: res.metacritic_score,
       metacritic_link: res.metacritic_link,
+      metacritic_title: res.metacritic_title || game.metacritic_title || null,
       custom_metacritic_query: clean,
     };
   }
@@ -1208,5 +1257,43 @@ export async function applyCustomCoverArt(game, coverUrl) {
       cover_art: clean,
     };
   }
+  return persistUpdatedGameEverywhere(updated);
+}
+
+
+/**
+ * Permite actualizar el nombre del juego manualmente, usar exactamente el nombre oficial de Metacritic,
+ * o restaurar el nombre original si se pasa cadena vacía.
+ */
+export async function applyCustomGameTitle(game, manualTitle = "", { useMetacritic = false } = {}) {
+  if (!game?.url) throw new Error("Juego no válido");
+  const originalTitle = game.original_title || game.title;
+
+  let targetTitle = (manualTitle || "").trim();
+  let resolvedMcTitle = game.metacritic_title || null;
+
+  if (useMetacritic) {
+    const mcName = await resolveOfficialMetacriticTitle(game);
+    if (!mcName) {
+      throw new Error(
+        "No se pudo detectar automáticamente el título en Metacritic. Indica primero el nombre o URL en el bloque de Metacritic o escríbelo manualmente.",
+      );
+    }
+    targetTitle = mcName;
+    resolvedMcTitle = mcName;
+  }
+
+  const isReset = !useMetacritic && !targetTitle;
+  const finalTitle = isReset ? originalTitle : targetTitle;
+
+  const updated = {
+    ...game,
+    original_title: originalTitle,
+    custom_title: isReset ? null : finalTitle,
+    title: finalTitle,
+    metacritic_title: resolvedMcTitle,
+    updated_ts: Date.now(),
+  };
+
   return persistUpdatedGameEverywhere(updated);
 }

@@ -40,6 +40,11 @@ import {
   setSteamGridDbApiKey,
 } from "../lib/steamGridDb";
 import {
+  getGeminiApiKey,
+  setGeminiApiKey,
+  verifyGeminiApiKey,
+} from "../lib/geminiAi";
+import {
   diagnoseCloudVault,
   getCloudSyncStatus,
   loadCloudCredentials,
@@ -620,18 +625,19 @@ export default function StorageModal({
   onSyncMessage,
 }) {
   const [stats, setStats] = useState(null);
-  const [proxyUrl, setProxyUrl] = useState("");
-  const [sgdbKey, setSgdbKey] = useState("");
+  const [proxyUrl, setProxyUrl] = useState(() => getCustomProxy());
+  const [sgdbKey, setSgdbKey] = useState(() => getSteamGridDbApiKey());
   const [showSgdbKey, setShowSgdbKey] = useState(false);
-  const [geminiKey, setGeminiKey] = useState("");
+  const [geminiKey, setGeminiKey] = useState(() => getGeminiApiKey());
   const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [geminiFeedback, setGeminiFeedback] = useState(null);
   const [retentionDays, setRetentionDaysState] = useState(() => getInfoRetentionDays());
 
   // Estado de Bloque 3: Sincronización Cifrada PC <-> Móvil (Zero-Knowledge AES-256)
-  const [syncToken, setSyncToken] = useState("");
-  const [masterPass, setMasterPass] = useState("");
-  const [rememberMaster, setRememberMaster] = useState(true);
-  const [includeApis, setIncludeApis] = useState(true);
+  const [syncToken, setSyncToken] = useState(() => loadCloudCredentials().syncToken || "");
+  const [masterPass, setMasterPass] = useState(() => loadCloudCredentials().masterPass || "");
+  const [rememberMaster, setRememberMaster] = useState(() => loadCloudCredentials().rememberMaster);
+  const [includeApis, setIncludeApis] = useState(() => loadCloudCredentials().includeApis);
   const [showCloudSecrets, setShowCloudSecrets] = useState(false);
   const [syncStatus, setSyncStatus] = useState(() => getCloudSyncStatus());
   const [syncFeedback, setSyncFeedback] = useState(null);
@@ -644,10 +650,7 @@ export default function StorageModal({
   const syncSectionRef = useRef(null);
   const tokenInputRef = useRef(null);
 
-  const loadAll = async () => {
-    await purgeExpiredPlayingCaches().catch(() => {});
-    const s = await getStorageStats();
-    setStats(s);
+  const refreshLocalInputs = () => {
     setProxyUrl(getCustomProxy());
     setSgdbKey(getSteamGridDbApiKey());
     setGeminiKey(getGeminiApiKey());
@@ -661,6 +664,16 @@ export default function StorageModal({
     setSyncStatus(getCloudSyncStatus());
   };
 
+  const loadAll = async () => {
+    // 1) Cargar al instante todas las claves locales y cerraduras sin depender de IndexedDB
+    refreshLocalInputs();
+    // 2) Después calcular estadísticas de memoria IndexedDB
+    await purgeExpiredPlayingCaches().catch(() => {});
+    const s = await getStorageStats();
+    setStats(s);
+    refreshLocalInputs();
+  };
+
   useEffect(() => {
     return onCloudSyncStateChange((st) => {
       setSyncStatus(st);
@@ -670,6 +683,7 @@ export default function StorageModal({
   useEffect(() => {
     if (open) {
       setMsg(null);
+      setGeminiFeedback(null);
       setSyncFeedback(null);
       setCopied(false);
       setConfirmResetAll(false);
@@ -781,18 +795,25 @@ export default function StorageModal({
   const handleSaveGeminiKey = async () => {
     const clean = (geminiKey || "").trim();
     setGeminiApiKey(clean);
+    setGeminiKey(clean);
     if (!clean) {
-      setMsg("API Key de Google AI Studio eliminada del almacenamiento local.");
+      setGeminiFeedback({ tone: "warn", text: "API Key de Google AI Studio eliminada del almacenamiento local." });
       return;
     }
     setBusy(true);
-    setMsg("Guardando solo en local y verificando API Key de Google AI Studio…");
+    setGeminiFeedback({ tone: "info", text: "Guardando en local y verificando conexión con Google AI Studio…" });
     try {
       const modelUsed = await verifyGeminiApiKey(clean);
       onMemoryChanged?.();
-      setMsg(`✅ API Key de Google AI Studio guardada solo en local y verificada (${modelUsed}).`);
+      setGeminiFeedback({
+        tone: "ok",
+        text: `✅ API Key guardada en este navegador y verificada correctamente con Google AI Studio (${modelUsed}).`,
+      });
     } catch (err) {
-      setMsg(`Aviso al verificar clave de Google AI Studio: ${err?.message || "Revisa la clave"}`);
+      setGeminiFeedback({
+        tone: "err",
+        text: `La clave se guardó en local, pero falló la verificación: ${err?.message || "Revisa que la API Key sea correcta."}`,
+      });
     } finally {
       setBusy(false);
     }
@@ -802,7 +823,7 @@ export default function StorageModal({
     setGeminiApiKey("");
     setGeminiKey("");
     onMemoryChanged?.();
-    setMsg("API Key de Google AI Studio borrada de este navegador.");
+    setGeminiFeedback({ tone: "warn", text: "API Key de Google AI Studio borrada de este navegador." });
   };
 
   const handleSaveSgdbKey = async () => {
@@ -1132,6 +1153,27 @@ export default function StorageModal({
                 </button>
               )}
             </div>
+            {geminiFeedback ? (
+              <p
+                data-testid="gemini-key-feedback"
+                className={cn(
+                  "mt-2 rounded-xl border px-3 py-2 text-xs font-medium",
+                  geminiFeedback.tone === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : geminiFeedback.tone === "err"
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      : geminiFeedback.tone === "warn"
+                        ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
+                        : "border-cyan-500/35 bg-cyan-500/10 text-cyan-300",
+                )}
+              >
+                {geminiFeedback.text}
+              </p>
+            ) : geminiKey.trim().length >= 20 ? (
+              <p className="mt-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400">
+                <Check className="h-3.5 w-3.5" /> Clave almacenada en local en este dispositivo.
+              </p>
+            ) : null}
           </div>
 
           <div className="border-t border-cyan-500/15 pt-3">

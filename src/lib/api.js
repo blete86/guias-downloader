@@ -52,6 +52,7 @@ export {
   saveGameProgress,
 };
 import { fetchText, hasMojibake, resetProxyCooldowns } from "./http";
+import { scheduleAutoCloudSync } from "./cloudSync";
 import { fetchSectionHtmlCached, fetchSectionPlainTextOnly, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
 import {

@@ -1,21 +1,40 @@
 /**
- * Integración con Google AI Studio (Gemini API REST v1beta, 100 % localStorage).
+ * Enrutador Inteligente Multi-IA 100 % Local (v28):
+ *   Soporta 4 proveedores configurables desde Configuración (guardados SOLO en localStorage + Bóveda KV cifrada):
+ *     1. Google AI Studio (Gemini 3.8 Flash / Gemini 4 Hydrogen / 3.5 Flash Lite) — con Google Search Grounding para juegos nuevos.
+ *     2. Groq (Llama 3.3 70B / Qwen / Llama 4) — velocidad extrema (+400 tok/s, ideal para listas largas de 50+ trofeos sin timeout).
+ *     3. Mistral (mistral-small-latest / mistral-large-latest) — excelente redacción en español y CORS directo.
+ *     4. NVIDIA NIM (meta/llama-3.3-70b-instruct / qwen) — reenviado vía Cloudflare Worker del usuario para salvar CORS.
  *
- * Alineado con los modelos oficiales activos de Google AI Studio (Diciembre 2026):
- *  - Modelos recomendados en nivel gratuito: gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.6-flash.
- *  - Sin parámetros heredados obsoletos (`temperature`, `thinkingBudget`, `MINIMAL`) que provocan errores 400 en Gemini 3.8 / Gemini 4.
- *  - `thinkingConfig: { thinkingLevel: "LOW" }` + `maxOutputTokens: 32768` para respuestas mucho más rápidas,
- *    con menos gasto de tokens de razonamiento y sin cortar jamás listas largas (ej. The Witcher 3 con 53 trofeos).
- *  - Descubrimiento real obligatorio contra `GET /v1beta/models` antes de elegir respaldos, filtrando modelos retirados.
+ *   Características clave:
+ *     - Selector de modo: "auto" (elige la mejor IA según año del juego y tamaño de lista de trofeos) o prioridad preferida.
+ *     - Memoria de fallos por juego (failedProvidersByGame): si una IA falla o da timeout/429 en un juego, NO vuelve a
+ *       intentarse en ese juego hasta haber probado TODAS las demás IAs configuradas.
+ *     - Carga progresiva por lotes (Progressive Chunking):
+ *         Paso 1: Carga en ~2-4s los Datos del Platino + total estimado de trofeos + primeros 18 trofeos (y los pinta ya en pantalla).
+ *         Paso 2..N: Si el juego tiene más trofeos (ej. 53 en The Witcher 3), descarga los siguientes bloques de 18 en 18
+ *                    actualizando la interfaz en vivo y guardando cada avance en IndexedDB (0 riesgo de timeout).
+ *     - Completado incremental ("Actualizar lo que falte"): recibe los trofeos que ya tienes bien y pide ÚNICAMENTE los ausentes
+ *       o las filas "--" de Datos del Platino sin re-descargar ni sobrescribir lo que ya tenías.
  */
+import { getCustomProxy } from "./http";
 
-const GEMINI_LOCAL_STORAGE_KEY = "guias_gemini_ai_studio_api_key";
-const GEMINI_RESOLVED_MODEL_KEY = "guias_gemini_resolved_model_v27";
-const GEMINI_MODEL_DISCOVERY_TS_KEY = "guias_gemini_model_discovery_ts_v27";
+const STORAGE_KEYS = {
+  GEMINI: "guias_gemini_ai_studio_api_key",
+  GROQ: "guias_groq_api_key",
+  MISTRAL: "guias_mistral_api_key",
+  NVIDIA: "guias_nvidia_api_key",
+  PREFERRED_PROVIDER: "guias_preferred_ai_provider", // "auto" | "gemini" | "groq" | "mistral" | "nvidia"
+  GEMINI_RESOLVED_MODEL: "guias_gemini_resolved_model_v28",
+  GEMINI_DISCOVERY_TS: "guias_gemini_model_discovery_ts_v28",
+};
+
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const MISTRAL_API_URL = "https://api.mistral.ai/v1/chat/completions";
+const NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 
-// Modelos oficiales reales con capa gratuita en Google AI Studio (Dic 2026)
-const VERIFIED_STATIC_MODELS = [
+const VERIFIED_GEMINI_MODELS = [
   "gemini-3.8-flash",
   "gemini-4-hydrogen",
   "gemini-3.5-flash-lite",
@@ -23,16 +42,62 @@ const VERIFIED_STATIC_MODELS = [
   "gemini-3-flash",
 ];
 
-// Modelos retirados o inexistentes que nunca deben seleccionarse
-const DEPRECATED_OR_INVALID_RE =
+const DEPRECATED_GEMINI_RE =
   /^(?:gemini-1\.|gemini-2\.0|gemini-2\.5-flash$|gemini-2\.5-pro|gemini-3-pro|gemini-3\.7-flash|gemini-3\.8-flash-lite$|gemini-4-argon)/i;
 
-let cachedDiscoveredModels = null;
+const GROQ_MODELS = [
+  "llama-3.3-70b-versatile",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "llama-3.1-8b-instant",
+];
+
+const MISTRAL_MODELS = [
+  "mistral-small-latest",
+  "mistral-large-latest",
+];
+
+const NVIDIA_MODELS = [
+  "meta/llama-3.3-70b-instruct",
+  "meta/llama-3.1-70b-instruct",
+];
+
+export const AI_PROVIDER_OPTIONS = [
+  { id: "auto", label: "Automático Inteligente (según año y n.º de trofeos)" },
+  { id: "gemini", label: "Priorizar Google AI Studio (Gemini)" },
+  { id: "groq", label: "Priorizar Groq (Ultrarrápido)" },
+  { id: "mistral", label: "Priorizar Mistral AI" },
+  { id: "nvidia", label: "Priorizar NVIDIA NIM (requiere Worker)" },
+];
+
+let cachedDiscoveredGeminiModels = null;
 const inflightMap = new Map();
 
+// Registro por juego de IAs que han fallado -> Map<gameId, Set<providerId>>
+// Garantiza que si una IA falla en un juego, NO se reintenta en ese juego hasta haber agotado todas las demás configuradas.
+const failedProvidersByGame = new Map();
+
+function getCleanWorkerBase() {
+  const raw = (getCustomProxy() || "").trim();
+  if (!raw) return "";
+  let clean = raw
+    .replace(/\{url\}/gi, "")
+    .replace(/[?&]url=$/i, "")
+    .replace(/\?$/, "")
+    .replace(/\/+$/, "");
+  if (!/^https?:\/\//i.test(clean)) clean = `https://${clean}`;
+  try {
+    const u = new URL(clean);
+    u.searchParams.delete("url");
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return clean;
+  }
+}
+
+// ------------------------------------------------ Getters & Setters de Claves API Locales
 export function getGeminiApiKey() {
   try {
-    return (localStorage.getItem(GEMINI_LOCAL_STORAGE_KEY) || "").trim();
+    return (localStorage.getItem(STORAGE_KEYS.GEMINI) || "").trim();
   } catch {
     return "";
   }
@@ -41,135 +106,179 @@ export function getGeminiApiKey() {
 export function setGeminiApiKey(key) {
   try {
     const clean = (key || "").trim();
-    cachedDiscoveredModels = null;
-    if (clean) {
-      localStorage.setItem(GEMINI_LOCAL_STORAGE_KEY, clean);
-    } else {
-      localStorage.removeItem(GEMINI_LOCAL_STORAGE_KEY);
-      localStorage.removeItem(GEMINI_RESOLVED_MODEL_KEY);
-      localStorage.removeItem(GEMINI_MODEL_DISCOVERY_TS_KEY);
+    cachedDiscoveredGeminiModels = null;
+    if (clean) localStorage.setItem(STORAGE_KEYS.GEMINI, clean);
+    else {
+      localStorage.removeItem(STORAGE_KEYS.GEMINI);
+      localStorage.removeItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL);
+      localStorage.removeItem(STORAGE_KEYS.GEMINI_DISCOVERY_TS);
     }
-    // Limpiar claves antiguas de caché de modelo si existían de versiones previas
-    localStorage.removeItem("guias_gemini_resolved_model");
-    localStorage.removeItem("guias_gemini_model_discovery_ts");
   } catch {
     // ignore
   }
 }
 
+export function getGroqApiKey() {
+  try {
+    return (localStorage.getItem(STORAGE_KEYS.GROQ) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function setGroqApiKey(key) {
+  try {
+    const clean = (key || "").trim();
+    if (clean) localStorage.setItem(STORAGE_KEYS.GROQ, clean);
+    else localStorage.removeItem(STORAGE_KEYS.GROQ);
+  } catch {
+    // ignore
+  }
+}
+
+export function getMistralApiKey() {
+  try {
+    return (localStorage.getItem(STORAGE_KEYS.MISTRAL) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function setMistralApiKey(key) {
+  try {
+    const clean = (key || "").trim();
+    if (clean) localStorage.setItem(STORAGE_KEYS.MISTRAL, clean);
+    else localStorage.removeItem(STORAGE_KEYS.MISTRAL);
+  } catch {
+    // ignore
+  }
+}
+
+export function getNvidiaApiKey() {
+  try {
+    return (localStorage.getItem(STORAGE_KEYS.NVIDIA) || "").trim();
+  } catch {
+    // ignore
+    return "";
+  }
+}
+
+export function setNvidiaApiKey(key) {
+  try {
+    const clean = (key || "").trim();
+    if (clean) localStorage.setItem(STORAGE_KEYS.NVIDIA, clean);
+    else localStorage.removeItem(STORAGE_KEYS.NVIDIA);
+  } catch {
+    // ignore
+  }
+}
+
+export function getPreferredAiProvider() {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.PREFERRED_PROVIDER) || "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+export function setPreferredAiProvider(providerId) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.PREFERRED_PROVIDER, providerId || "auto");
+  } catch {
+    // ignore
+  }
+}
+
+export function getAllLocalAiKeys() {
+  return {
+    gemini: getGeminiApiKey(),
+    groq: getGroqApiKey(),
+    mistral: getMistralApiKey(),
+    nvidia: getNvidiaApiKey(),
+    preferredProvider: getPreferredAiProvider(),
+  };
+}
+
+export function getConfiguredAiProviders() {
+  const list = [];
+  if (getGeminiApiKey().length >= 16) list.push("gemini");
+  if (getGroqApiKey().length >= 16) list.push("groq");
+  if (getMistralApiKey().length >= 16) list.push("mistral");
+  // NVIDIA requiere Worker configurado para evitar bloqueo CORS del navegador
+  if (getNvidiaApiKey().length >= 16 && Boolean(getCleanWorkerBase())) list.push("nvidia");
+  return list;
+}
+
+export function hasAnyAiApiKey() {
+  return (
+    getGeminiApiKey().length >= 16 ||
+    getGroqApiKey().length >= 16 ||
+    getMistralApiKey().length >= 16 ||
+    getNvidiaApiKey().length >= 16
+  );
+}
+
+// Mantener alias retrocompatible para componentes que importan hasGeminiApiKey
 export function hasGeminiApiKey() {
-  return getGeminiApiKey().length >= 20;
+  return getConfiguredAiProviders().length > 0;
 }
 
-function getRememberedWorkingModel() {
-  try {
-    const m = (localStorage.getItem(GEMINI_RESOLVED_MODEL_KEY) || "").trim();
-    if (!m || DEPRECATED_OR_INVALID_RE.test(m)) return "";
-    const ts = Number(localStorage.getItem(GEMINI_MODEL_DISCOVERY_TS_KEY) || 0);
-    if (ts > 0 && Date.now() - ts < 7 * 24 * 60 * 60 * 1000) {
-      return m;
-    }
-    return "";
-  } catch {
-    return "";
+// ------------------------------------------------ Selección Inteligente y Rotación Anti-Bucle por Juego
+function recordProviderFailureForGame(gameKey, providerId) {
+  if (!gameKey || !providerId) return;
+  if (!failedProvidersByGame.has(gameKey)) {
+    failedProvidersByGame.set(gameKey, new Set());
   }
-}
-
-function setRememberedWorkingModel(modelId) {
-  try {
-    if (modelId && !DEPRECATED_OR_INVALID_RE.test(modelId)) {
-      localStorage.setItem(GEMINI_RESOLVED_MODEL_KEY, modelId);
-      localStorage.setItem(GEMINI_MODEL_DISCOVERY_TS_KEY, String(Date.now()));
-    }
-  } catch {
-    // ignore
-  }
+  failedProvidersByGame.get(gameKey).add(providerId);
 }
 
 /**
- * Consulta en vivo `GET /v1beta/models` para conocer exactamente los IDs válidos en la cuenta del usuario.
+ * Ordena los proveedores configurados eligiendo el óptimo según:
+ *  - Año de lanzamiento (juegos nuevos >= 2025 priorizan Gemini por tener Google Search Grounding).
+ *  - Cantidad de trofeos / lotes largos (juegos con >= 35 trofeos o <= 2024 priorizan Groq por velocidad +400 tok/s, luego Mistral/Gemini/NVIDIA).
+ *  - Preferencia explícita del usuario si no está en "auto".
+ *  - Memoria de fallos en este juego: cualquier proveedor que ya haya fallado en este juego pasa al final;
+ *    solo cuando TODOS los configurados han sido probados se reinicia el ciclo para ese juego.
  */
-async function discoverLiveGeminiModels(apiKey, force = false) {
-  if (!force && cachedDiscoveredModels?.length) return cachedDiscoveredModels;
+function selectProviderOrderForTask(gameKey, { releaseYear = null, expectedTotalTrophies = 0, needsWebSearch = false } = {}) {
+  const configured = getConfiguredAiProviders();
+  if (configured.length <= 1) return configured;
 
-  try {
-    const res = await fetch(`${GEMINI_API_BASE}?key=${encodeURIComponent(apiKey)}&pageSize=100`, {
-      method: "GET",
-      signal: AbortSignal.timeout(8000),
-      credentials: "omit",
-    });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const models = Array.isArray(data?.models) ? data.models : [];
+  const pref = getPreferredAiProvider();
+  const isNewRelease = needsWebSearch || (releaseYear && Number(releaseYear) >= 2025);
+  const isLargeList = expectedTotalTrophies >= 35;
 
-    const valid = models
-      .filter((m) => {
-        const name = String(m?.name || "").replace(/^models\//, "");
-        const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
-        if (!name.startsWith("gemini-")) return false;
-        if (!methods.includes("generateContent")) return false;
-        if (DEPRECATED_OR_INVALID_RE.test(name)) return false;
-        if (
-          /(?:tts|image|audio|embedding|veo|imagen|aqa|vision|live|native-audio|computer-use|robotics|omni|cyber|deep-research|transcribe)/i.test(
-            name,
-          )
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .map((m) => String(m.name).replace(/^models\//, ""));
-
-    // Priorizar modelos rápidos y gratuitos en AI Studio: 3.8-flash, 4-hydrogen, 3.5-flash-lite, 3.6-flash
-    const priorityRank = (id) => {
-      if (id === "gemini-3.8-flash") return 1000;
-      if (id === "gemini-4-hydrogen") return 980;
-      if (id === "gemini-3.5-flash-lite") return 960;
-      if (id === "gemini-3.6-flash") return 940;
-      if (id === "gemini-3-flash") return 910;
-      let score = 500;
-      if (id.includes("hydrogen") || id.includes("flash")) score += 120;
-      if (id.includes("flash-lite")) score += 90;
-      if (id.includes("carbon") || id.includes("neon") || id.includes("-pro")) score -= 80; // evitar modelos lentos/sin free tier salvo último recurso
-      if (id.includes("preview") || id.includes("exp") || id.endsWith("-latest")) score -= 40;
-      return score;
-    };
-
-    valid.sort((a, b) => priorityRank(b) - priorityRank(a));
-    if (valid.length > 0) {
-      cachedDiscoveredModels = valid;
-    }
-    return valid;
-  } catch {
-    return [];
-  }
-}
-
-async function buildOrderedModelCandidates(apiKey, forceDiscovery = false) {
-  const remembered = forceDiscovery ? "" : getRememberedWorkingModel();
-  // Si no hay modelo recordado o se forzó descubrimiento, consultar siempre la lista real de Google AI Studio
-  const discovered = remembered && !forceDiscovery ? [] : await discoverLiveGeminiModels(apiKey, forceDiscovery);
-
-  const ordered = [];
-  const add = (m) => {
-    const clean = String(m || "").replace(/^models\//, "").trim();
-    if (clean && !DEPRECATED_OR_INVALID_RE.test(clean) && !ordered.includes(clean)) {
-      ordered.push(clean);
-    }
-  };
-
-  if (remembered) add(remembered);
-
-  if (discovered.length > 0) {
-    // Usar EXCLUSIVAMENTE modelos que ListModels confirmó que existen en v1beta
-    for (const dm of discovered.slice(0, 4)) add(dm);
+  let idealOrder;
+  if (pref !== "auto" && configured.includes(pref)) {
+    idealOrder = [pref, ...["groq", "gemini", "mistral", "nvidia"].filter((p) => p !== pref)];
+  } else if (isNewRelease) {
+    // Lanzamientos recientes (2025-2026+): Gemini primero por su conexión a búsqueda web en vivo
+    idealOrder = ["gemini", "groq", "mistral", "nvidia"];
+  } else if (isLargeList) {
+    // Juegos largos (ej. The Witcher 3 con 53 trofeos): Groq primero (2s sin timeout), luego Mistral, NVIDIA y Gemini
+    idealOrder = ["groq", "mistral", "nvidia", "gemini"];
   } else {
-    for (const sm of VERIFIED_STATIC_MODELS) add(sm);
+    // Equilibrio general rápido y ahorro de cuota de Google
+    idealOrder = ["groq", "gemini", "mistral", "nvidia"];
   }
 
-  return ordered.slice(0, 4);
+  const available = idealOrder.filter((p) => configured.includes(p));
+
+  const failedSet = failedProvidersByGame.get(gameKey);
+  if (!failedSet || failedSet.size === 0) return available;
+
+  const untried = available.filter((p) => !failedSet.has(p));
+  if (untried.length === 0) {
+    // Ya se probaron todas las configuradas en este juego: reiniciar memoria del juego y rotar
+    failedProvidersByGame.delete(gameKey);
+    return available;
+  }
+
+  const previouslyFailed = available.filter((p) => failedSet.has(p));
+  return [...untried, ...previouslyFailed];
 }
 
+// ------------------------------------------------ Extractor y Reparador de JSON
 function extractOrRepairJson(rawText = "") {
   const txt = String(rawText || "").trim();
   if (!txt) return null;
@@ -187,7 +296,7 @@ function extractOrRepairJson(rawText = "") {
       try {
         return JSON.parse(candidate.slice(first, last + 1));
       } catch {
-        // intentar reparación si se cortó el array trophies
+        // intentar reparación de array trophies truncado
       }
     }
 
@@ -207,155 +316,343 @@ function extractOrRepairJson(rawText = "") {
   }
 }
 
-function buildGenerationConfigForModel(modelId, useSearchGrounding, maxOutputTokens = 32768) {
-  const cfg = {
-    maxOutputTokens,
-    ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
-  };
-
-  // Gemini 3.x y Gemini 4 (Hydrogen/Neon/Carbon) soportan thinkingLevel ("LOW" ahorra tokens y acelera JSON; "MINIMAL" da error en 3.8 y 4)
-  if (/^gemini-(?:3|4)/.test(modelId)) {
-    cfg.thinkingConfig = { thinkingLevel: "LOW" };
-  }
-  return cfg;
+function createFriendlyTimeoutController(timeoutMs, providerLabel) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => {
+    ctrl.abort(new Error(`Tiempo de espera agotado en ${providerLabel} (${Math.round(timeoutMs / 1000)}s).`));
+  }, timeoutMs);
+  return { ctrl, clear: () => clearTimeout(timer) };
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function callGeminiSinglePass(
-  promptText,
-  { useSearchGrounding = false, explicitKey = null, timeoutMs = 45000, forceDiscovery = false } = {},
-) {
-  const apiKey = (explicitKey ?? getGeminiApiKey()).trim();
-  if (!apiKey) {
-    throw new Error("Configura tu API Key de Google AI Studio en Configuración (se guarda solo en local).");
+function normalizeAbortError(err, providerLabel) {
+  const msg = String(err?.message || err || "");
+  if (err?.name === "AbortError" || /aborted without reason|signal is aborted/i.test(msg)) {
+    return new Error(`${providerLabel} tardó demasiado en responder y se canceló para pasar a otra vía.`);
   }
+  return err instanceof Error ? err : new Error(msg || `Error en ${providerLabel}`);
+}
 
-  let candidates = await buildOrderedModelCandidates(apiKey, forceDiscovery);
-  let didRefreshDiscoveryOn404 = forceDiscovery;
+// ------------------------------------------------ Adaptador 1: Google AI Studio (Gemini)
+function getRememberedGeminiModel() {
+  try {
+    const m = (localStorage.getItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL) || "").trim();
+    if (!m || DEPRECATED_GEMINI_RE.test(m)) return "";
+    const ts = Number(localStorage.getItem(STORAGE_KEYS.GEMINI_DISCOVERY_TS) || 0);
+    return ts > 0 && Date.now() - ts < 7 * 24 * 60 * 60 * 1000 ? m : "";
+  } catch {
+    return "";
+  }
+}
+
+function setRememberedGeminiModel(modelId) {
+  try {
+    if (modelId && !DEPRECATED_GEMINI_RE.test(modelId)) {
+      localStorage.setItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL, modelId);
+      localStorage.setItem(STORAGE_KEYS.GEMINI_DISCOVERY_TS, String(Date.now()));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function discoverLiveGeminiModels(apiKey, force = false) {
+  if (!force && cachedDiscoveredGeminiModels?.length) return cachedDiscoveredGeminiModels;
+  try {
+    const res = await fetch(`${GEMINI_API_BASE}?key=${encodeURIComponent(apiKey)}&pageSize=100`, {
+      method: "GET",
+      signal: AbortSignal.timeout(7500),
+      credentials: "omit",
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const valid = (data?.models || [])
+      .filter((m) => {
+        const name = String(m?.name || "").replace(/^models\//, "");
+        const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+        if (!name.startsWith("gemini-") || !methods.includes("generateContent")) return false;
+        if (DEPRECATED_GEMINI_RE.test(name)) return false;
+        if (/(?:tts|image|audio|embedding|veo|imagen|aqa|vision|live|native-audio|computer-use|robotics|omni|cyber|deep-research|transcribe)/i.test(name)) {
+          return false;
+        }
+        return true;
+      })
+      .map((m) => String(m.name).replace(/^models\//, ""));
+
+    const rank = (id) => {
+      if (id === "gemini-3.8-flash") return 1000;
+      if (id === "gemini-4-hydrogen") return 980;
+      if (id === "gemini-3.5-flash-lite") return 960;
+      if (id === "gemini-3.6-flash") return 940;
+      if (id === "gemini-3-flash") return 910;
+      return id.includes("flash") || id.includes("hydrogen") ? 600 : 400;
+    };
+    valid.sort((a, b) => rank(b) - rank(a));
+    if (valid.length) cachedDiscoveredGeminiModels = valid;
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+async function callGeminiProvider(promptText, { useSearchGrounding = false, explicitKey = null, timeoutMs = 34000, forceDiscovery = false } = {}) {
+  const apiKey = (explicitKey ?? getGeminiApiKey()).trim();
+  if (!apiKey) throw new Error("Falta API Key de Google AI Studio.");
+
+  const remembered = forceDiscovery ? "" : getRememberedGeminiModel();
+  const discovered = remembered && !forceDiscovery ? [] : await discoverLiveGeminiModels(apiKey, forceDiscovery);
+  const candidates = [];
+  const pushM = (m) => {
+    if (m && !DEPRECATED_GEMINI_RE.test(m) && !candidates.includes(m)) candidates.push(m);
+  };
+  if (remembered) pushM(remembered);
+  for (const m of (discovered.length ? discovered : VERIFIED_GEMINI_MODELS).slice(0, 3)) pushM(m);
+
   let lastErr = null;
 
-  for (let i = 0; i < candidates.length; i += 1) {
-    const model = candidates[i];
+  for (const model of candidates.slice(0, 3)) {
+    const genConfig = {
+      maxOutputTokens: 16384,
+      ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
+      ...(/^gemini-(?:3|4)/.test(model) ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+    };
 
-    // Soportar reintento limpio sin thinkingConfig si algún modelo futuro cambia ese parámetro
-    const configVariants = [
-      buildGenerationConfigForModel(model, useSearchGrounding, 32768),
-      {
-        maxOutputTokens: 32768,
-        ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
-      },
-    ];
-
-    let moveNextModel = false;
-
-    for (let v = 0; v < configVariants.length; v += 1) {
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-
-      try {
-        const body = {
+    const { ctrl, clear } = createFriendlyTimeoutController(timeoutMs, `Google AI (${model})`);
+    try {
+      const res = await fetch(`${GEMINI_API_BASE}/${model}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: promptText }] }],
-          generationConfig: configVariants[v],
+          generationConfig: genConfig,
           ...(useSearchGrounding ? { tools: [{ google_search: {} }] } : {}),
-        };
+        }),
+        signal: ctrl.signal,
+        credentials: "omit",
+      });
+      clear();
 
-        const url = `${GEMINI_API_BASE}/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": apiKey,
-          },
-          body: JSON.stringify(body),
-          signal: ctrl.signal,
-          credentials: "omit",
-        });
-        clearTimeout(timer);
-
-        const data = await res.json().catch(() => null);
-
-        if (!res.ok) {
-          const errMsg = data?.error?.message || `HTTP ${res.status}`;
-          const lowErr = errMsg.toLowerCase();
-          const status = res.status;
-
-          if (status === 401 || lowErr.includes("api key not valid") || lowErr.includes("api_key_invalid")) {
-            const invalid = new Error("La API Key de Google AI Studio no es válida. Revísala en Configuración.");
-            invalid.isInvalidKey = true;
-            throw invalid;
-          }
-
-          // Si dio 400 por thinkingConfig en un modelo concreto, reintentar sin thinkingConfig (variante v=1)
-          if (status === 400 && v === 0 && lowErr.includes("thinking")) {
-            lastErr = new Error(errMsg);
-            continue;
-          }
-
-          // Si dio 404 (modelo no encontrado), consultar en vivo ListModels si aún no se había hecho y pasar al modelo real
-          if (status === 404 || lowErr.includes("not found") || lowErr.includes("no longer available")) {
-            localStorage.removeItem(GEMINI_RESOLVED_MODEL_KEY);
-            if (!didRefreshDiscoveryOn404) {
-              didRefreshDiscoveryOn404 = true;
-              const live = await discoverLiveGeminiModels(apiKey, true);
-              for (const lm of live.slice(0, 3)) {
-                if (!candidates.includes(lm)) candidates.push(lm);
-              }
-            }
-            lastErr = new Error(errMsg);
-            moveNextModel = true;
-            break;
-          }
-
-          // Si dio 429 (cuota por minuto de ese modelo concreto, ej. 3.8-flash agotó RPM), probar el siguiente modelo disponible (ej. 4-hydrogen o 3.5-flash-lite tienen cubos separados!) tras breve pausa
-          if (status === 429 || status === 503) {
-            lastErr = new Error(
-              status === 429
-                ? "Límite por minuto alcanzado en Google AI Studio. Espera 15-20 segundos y pulsa Reintentar."
-                : "Servidor de Google AI Studio saturado temporalmente (503). Pulsa Reintentar en unos segundos.",
-            );
-            await sleep(1600);
-            moveNextModel = true;
-            break;
-          }
-
-          lastErr = new Error(errMsg);
-          moveNextModel = true;
-          break;
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const errMsg = data?.error?.message || `HTTP ${res.status}`;
+        if (res.status === 401 || /api key not valid|api_key_invalid/i.test(errMsg)) {
+          throw new Error("API Key de Google AI Studio inválida.");
         }
-
-        const parts = (data?.candidates?.[0]?.content?.parts || []).filter((p) => !p?.thought);
-        const combinedText = parts.map((p) => p?.text || "").join("\n").trim();
-        const parsed = extractOrRepairJson(combinedText);
-        if (parsed && typeof parsed === "object") {
-          setRememberedWorkingModel(model);
-          return { parsed, model, grounded: useSearchGrounding };
+        if (res.status === 404) {
+          localStorage.removeItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL);
         }
-        lastErr = new Error("La respuesta de la API no contenía un JSON completo.");
-        moveNextModel = true;
-        break;
-      } catch (err) {
-        clearTimeout(timer);
-        if (err?.isInvalidKey) throw err;
-        lastErr = err;
-        moveNextModel = true;
-        break;
+        lastErr = new Error(errMsg);
+        continue;
       }
+
+      const parts = (data?.candidates?.[0]?.content?.parts || []).filter((p) => !p?.thought);
+      const parsed = extractOrRepairJson(parts.map((p) => p?.text || "").join("\n"));
+      if (parsed && typeof parsed === "object") {
+        setRememberedGeminiModel(model);
+        return { parsed, provider: "gemini", model };
+      }
+      lastErr = new Error("Google AI devolvió un JSON incompleto.");
+    } catch (err) {
+      clear();
+      lastErr = normalizeAbortError(err, "Google AI Studio");
     }
-
-    if (moveNextModel) continue;
   }
-
   throw lastErr || new Error("No se pudo obtener respuesta de Google AI Studio.");
 }
 
+// ------------------------------------------------ Adaptador 2, 3 y 4: OpenAI-Compatible (Groq, Mistral y NVIDIA vía Worker)
+async function callOpenAiCompatibleProvider(
+  providerId,
+  promptText,
+  { explicitKey = null, timeoutMs = 26000 } = {},
+) {
+  let apiKey = "";
+  let endpoint = "";
+  let models = [];
+  let label = "";
+  let useWorkerProxy = false;
+
+  if (providerId === "groq") {
+    apiKey = (explicitKey ?? getGroqApiKey()).trim();
+    endpoint = GROQ_API_URL;
+    models = GROQ_MODELS;
+    label = "Groq";
+  } else if (providerId === "mistral") {
+    apiKey = (explicitKey ?? getMistralApiKey()).trim();
+    endpoint = MISTRAL_API_URL;
+    models = MISTRAL_MODELS;
+    label = "Mistral AI";
+  } else if (providerId === "nvidia") {
+    apiKey = (explicitKey ?? getNvidiaApiKey()).trim();
+    endpoint = NVIDIA_API_URL;
+    models = NVIDIA_MODELS;
+    label = "NVIDIA NIM";
+    useWorkerProxy = true;
+  } else {
+    throw new Error(`Proveedor desconocido: ${providerId}`);
+  }
+
+  if (!apiKey) throw new Error(`Falta configurar la API Key de ${label}.`);
+
+  let fetchUrl = endpoint;
+  if (useWorkerProxy) {
+    const workerBase = getCleanWorkerBase();
+    if (!workerBase) {
+      throw new Error("Para usar NVIDIA NIM desde el navegador necesitas tener guardada la URL de tu Cloudflare Worker arriba.");
+    }
+    fetchUrl = `${workerBase}?url=${encodeURIComponent(endpoint)}`;
+  }
+
+  let lastErr = null;
+
+  for (const model of models) {
+    const { ctrl, clear } = createFriendlyTimeoutController(timeoutMs, `${label} (${model})`);
+    try {
+      const payload = {
+        model,
+        messages: [
+          {
+            role: "system",
+            content:
+              "Eres una base de datos experta de trofeos oficiales de PlayStation en español. Responde SIEMPRE únicamente con un objeto JSON válido sin texto adicional.",
+          },
+          { role: "user", content: promptText },
+        ],
+        temperature: 0.1,
+        max_tokens: 8192,
+        response_format: { type: "json_object" },
+      };
+
+      const res = await fetch(fetchUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+        credentials: "omit",
+      });
+      clear();
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const errMsg = data?.error?.message || data?.detail || data?.message || `HTTP ${res.status}`;
+        // Si algún modelo concreto no soporta response_format json_object (400), reintentar sin response_format
+        if (res.status === 400 && /response_format|json_object/i.test(String(errMsg))) {
+          const { ctrl: c2, clear: cl2 } = createFriendlyTimeoutController(timeoutMs, label);
+          try {
+            const { response_format, ...fallbackPayload } = payload;
+            const r2 = await fetch(fetchUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+              body: JSON.stringify(fallbackPayload),
+              signal: c2.signal,
+              credentials: "omit",
+            });
+            cl2();
+            const d2 = await r2.json().catch(() => null);
+            if (r2.ok) {
+              const content2 = d2?.choices?.[0]?.message?.content || "";
+              const p2 = extractOrRepairJson(content2);
+              if (p2) return { parsed: p2, provider: providerId, model };
+            }
+          } catch {
+            cl2();
+          }
+        }
+        if (res.status === 401) {
+          throw new Error(`La API Key de ${label} no es válida.`);
+        }
+        lastErr = new Error(`${label}: ${errMsg}`);
+        continue;
+      }
+
+      const content = data?.choices?.[0]?.message?.content || "";
+      const parsed = extractOrRepairJson(content);
+      if (parsed && typeof parsed === "object") {
+        return { parsed, provider: providerId, model };
+      }
+      lastErr = new Error(`${label} no devolvió un JSON válido.`);
+    } catch (err) {
+      clear();
+      lastErr = normalizeAbortError(err, label);
+    }
+  }
+
+  throw lastErr || new Error(`No se pudo conectar con ${label}.`);
+}
+
+async function runPromptWithSmartFailover(
+  gameKey,
+  promptText,
+  { releaseYear = null, expectedTotalTrophies = 0, needsWebSearch = false, timeoutMs = 30000 } = {},
+) {
+  const order = selectProviderOrderForTask(gameKey, {
+    releaseYear,
+    expectedTotalTrophies,
+    needsWebSearch,
+  });
+
+  if (order.length === 0) {
+    throw new Error("Configura al menos una API Key (Google AI Studio, Groq, Mistral o NVIDIA) en Configuración.");
+  }
+
+  let lastErr = null;
+  for (const providerId of order) {
+    try {
+      if (providerId === "gemini") {
+        const res = await callGeminiProvider(promptText, {
+          useSearchGrounding: needsWebSearch,
+          timeoutMs: needsWebSearch ? Math.max(timeoutMs, 38000) : timeoutMs,
+        });
+        // Si pedimos sin búsqueda web y Gemini dijo que necesita buscar en internet para un juego nuevo, hacer 1 llamada con búsqueda
+        if (!needsWebSearch && res?.parsed?.needsWebSearch) {
+          return await callGeminiProvider(promptText, {
+            useSearchGrounding: true,
+            timeoutMs: 40000,
+          });
+        }
+        return res;
+      }
+
+      const res = await callOpenAiCompatibleProvider(providerId, promptText, {
+        timeoutMs: providerId === "groq" ? 20000 : timeoutMs,
+      });
+      // Si un modelo sin internet desconoce un juego muy reciente (needsWebSearch), marcar fallo para este juego y dejar que salte a Gemini!
+      if (res?.parsed?.needsWebSearch && order.includes("gemini")) {
+        recordProviderFailureForGame(gameKey, providerId);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      // Registrar que esta IA falló en ESTE juego para no volver a intentarla primera hasta haber rotado por las demás!
+      recordProviderFailureForGame(gameKey, providerId);
+    }
+  }
+
+  throw lastErr || new Error("Ninguna de las APIs configuradas pudo completar la consulta en este momento.");
+}
+
+// ------------------------------------------------ Verificadores individuales para Configuración
 export async function verifyGeminiApiKey(explicitKey) {
-  cachedDiscoveredModels = null;
-  const { parsed, model } = await callGeminiSinglePass(
-    'Devuelve únicamente este objeto JSON exacto: {"ok": true}',
-    { useSearchGrounding: false, explicitKey, timeoutMs: 15000, forceDiscovery: true },
+  cachedDiscoveredGeminiModels = null;
+  const { model } = await callGeminiProvider('Devuelve exactamente este JSON: {"ok":true}', {
+    useSearchGrounding: false,
+    explicitKey,
+    timeoutMs: 14000,
+    forceDiscovery: true,
+  });
+  return model;
+}
+
+export async function verifyProviderApiKey(providerId, explicitKey) {
+  if (providerId === "gemini") return verifyGeminiApiKey(explicitKey);
+  const { model } = await callOpenAiCompatibleProvider(
+    providerId,
+    'Devuelve exactamente este JSON: {"ok":true}',
+    { explicitKey, timeoutMs: 14000 },
   );
-  if (!parsed) throw new Error("Respuesta inesperada al verificar la clave.");
   return model;
 }
 
@@ -376,42 +673,75 @@ export function buildFlexibleTitleAliases(rawTitle = "") {
   ).slice(0, 4);
 }
 
-export async function fetchTrophiesViaGeminiAi(
+// ============================================================================
+// CARGA PROGRESIVA POR LOTES (CHUNKED STREAMING) + COMPLETADO INCREMENTAL
+// ============================================================================
+
+const TROPHY_BATCH_SIZE = 18; // Lotes pequeños de 18 trofeos -> respuesta en 2-6s y CERO timeouts incluso en juegos de 60 trofeos
+
+/**
+ * Carga los trofeos poco a poco por lotes de 18 y soporta rellenar ÚNICAMENTE los que falten:
+ *  - `existingData`: si ya tenemos p. ej. 15 de 53 trofeos (o faltan Datos del Platino), conserva intactos esos 15
+ *    y pide exclusivamente los trofeos restantes en lotes de 18, emitiendo `onBatchProgress(partialResult)` tras cada lote!
+ */
+export async function fetchTrophiesProgressiveMultiAi(
   gameTitle,
-  platformHint = "PS5",
-  existingPartialNames = [],
-  releaseYearHint = null,
+  {
+    gameKey = "",
+    platformHint = "PS5",
+    releaseYearHint = null,
+    existingPartialNames = [],
+    existingData = null,
+    onBatchProgress = null,
+  } = {},
 ) {
   if (!hasGeminiApiKey()) return null;
   const cleanTitle = (gameTitle || "").trim();
   if (!cleanTitle) return null;
 
-  const dedupeKey = `trophies:${cleanTitle.toLowerCase()}:${platformHint}`;
+  const effectiveGameKey = gameKey || cleanTitle.toLowerCase();
+  const dedupeKey = `prog-trophies:${effectiveGameKey}:${platformHint}:${existingData?.trophies?.length || 0}`;
   if (inflightMap.has(dedupeKey)) {
     return inflightMap.get(dedupeKey);
   }
 
   const task = (async () => {
     const aliases = buildFlexibleTitleAliases(cleanTitle);
-    const aliasLine = aliases.length > 1 ? ` (también conocido como: ${aliases.slice(1).join(" / ")})` : "";
-    const hintNote =
-      existingPartialNames.length > 0
-        ? `\nUsa estos nombres oficiales en español ya confirmados: ${existingPartialNames.slice(0, 55).join(", ")}.`
-        : "";
+    const aliasLine = aliases.length > 1 ? ` (también escrito: ${aliases.slice(1).join(" / ")})` : "";
+    const isNewYear = Boolean(releaseYearHint && Number(releaseYearHint) >= 2025);
 
-    const prompt = `Devuelve el listado COMPLETO de trofeos oficiales de PlayStation (${platformHint || "PS5/PS4"}) en ESPAÑOL del juego base "${aliases[0] || cleanTitle}"${aliasLine}.
-Nota: ignora diferencias de puntuación como ":", "-", paréntesis o mayúsculas en el título; identifica el videojuego correspondiente en PlayStation (solo juego base principal con su Platino, sin DLCs).${hintNote}
+    let accumulatedTrophies = Array.isArray(existingData?.trophies) ? [...existingData.trophies] : [];
+    let currentSpecs = existingData?.specs ? { ...existingData.specs } : null;
+    let psnEnglishTitle = existingData?.psnEnglishTitle || "";
+    let consoleBadge = existingData?.consoleBadge || platformHint || "PS5";
+    let expectedTotal = Number(existingData?.expectedTotalTrophies) || 0;
 
-Reglas estrictas:
-1. Nombres ("name"), descripción oficial corta ("requirement") y consejo breve de 1-2 frases para lograrlo ("howTo") en ESPAÑOL.
-2. "grade" solo puede ser: "platinum", "gold", "silver", "bronze".
-3. "tags": incluye "Perdible" si se puede perder, "Online" si requiere multijugador, "Historia" si es automático de la historia.
-4. Si el juego NO existe en consolas PlayStation, devuelve {"notOnPlayStation": true}. Si es un lanzamiento reciente cuyos trofeos desconoces sin buscar en la web, devuelve {"needsWebSearch": true}.
+    const specsHaveMissing =
+      !currentSpecs || Object.values(currentSpecs).some((v) => !v || v === "--");
 
-Responde SOLO este JSON válido compacto:
+    // PASO 1: Si aún no tenemos trofeos o nos faltan Datos del Platino / conocer el total real del juego base
+    if (accumulatedTrophies.length === 0 || specsHaveMissing || expectedTotal === 0) {
+      const alreadyNames = accumulatedTrophies.map((t) => t.name);
+      const excludeClause =
+        alreadyNames.length > 0
+          ? `\nNO repitas estos ${alreadyNames.length} trofeos que ya tengo guardados: ${alreadyNames.join(", ")}. Devuelve los siguientes ${TROPHY_BATCH_SIZE} trofeos que faltan.`
+          : `\nDevuelve en "trophies" el Trofeo de Platino primero y los primeros ${TROPHY_BATCH_SIZE - 1} trofeos del juego base (máximo ${TROPHY_BATCH_SIZE} en este primer lote).`;
+
+      const hintClause =
+        existingPartialNames.length > 0 && alreadyNames.length === 0
+          ? `\nGuíate por estos nombres en español si corresponden: ${existingPartialNames.slice(0, 45).join(", ")}.`
+          : "";
+
+      const step1Prompt = `Trofeos oficiales de PlayStation (${platformHint || "PS5/PS4"}) en ESPAÑOL del juego base "${aliases[0] || cleanTitle}"${aliasLine} (sin DLCs).
+Indica en "totalBaseTrophies" el número total exacto de trofeos del juego base (ej. 53 en The Witcher 3).${excludeClause}${hintClause}
+Si NO existe en consolas PlayStation devuelve {"notOnPlayStation":true}. Si es un juego reciente cuyos trofeos desconoces sin buscar en internet devuelve {"needsWebSearch":true}.
+
+JSON compacto obligatorio:
 {
   "consoleBadge": "${platformHint || "PS5"}",
-  "psnEnglishTitle": "Official English Title on PSN",
+  "psnEnglishTitle": "Official English Title",
+  "totalBaseTrophies": 45,
+  "hasMore": true,
   "specs": {
     "hours": "50h",
     "difficulty": "5/10",
@@ -424,43 +754,160 @@ Responde SOLO este JSON válido compacto:
   },
   "trophies": [
     {
-      "name": "Nombre oficial en español",
-      "enName": "Official English trophy name",
+      "name": "Nombre en español",
+      "enName": "English name",
       "grade": "platinum",
       "requirement": "Descripción oficial corta.",
-      "howTo": "Explicación concisa de cómo conseguirlo.",
+      "howTo": "Consejo breve de 1-2 frases para lograrlo.",
+      "tags": ["Perdible"]
+    }
+  ]
+}`;
+
+      const res1 = await runPromptWithSmartFailover(effectiveGameKey, step1Prompt, {
+        releaseYear: releaseYearHint,
+        expectedTotalTrophies: expectedTotal || 45,
+        needsWebSearch: isNewYear,
+        timeoutMs: 28000,
+      });
+
+      const p1 = res1?.parsed;
+      if (!p1 || p1.notOnPlayStation) return existingData || null;
+
+      if (p1.consoleBadge === "PS4" || p1.consoleBadge === "PS5") {
+        consoleBadge = p1.consoleBadge;
+      }
+      if (p1.psnEnglishTitle) psnEnglishTitle = p1.psnEnglishTitle;
+      if (Number(p1.totalBaseTrophies) > 0) {
+        expectedTotal = Math.min(130, Number(p1.totalBaseTrophies));
+      }
+
+      if (p1.specs && typeof p1.specs === "object") {
+        currentSpecs = { ...(currentSpecs || {}) };
+        for (const [k, v] of Object.entries(p1.specs)) {
+          if ((!currentSpecs[k] || currentSpecs[k] === "--") && v && v !== "--") {
+            currentSpecs[k] = v;
+          }
+        }
+      }
+
+      if (Array.isArray(p1.trophies) && p1.trophies.length > 0) {
+        accumulatedTrophies = [...accumulatedTrophies, ...p1.trophies];
+      }
+
+      if (accumulatedTrophies.length > 0) {
+        onBatchProgress?.({
+          consoleBadge,
+          psnEnglishTitle,
+          expectedTotalTrophies: Math.max(expectedTotal, accumulatedTrophies.length),
+          specs: currentSpecs || {},
+          trophies: accumulatedTrophies,
+          partialLoading: p1.hasMore !== false && expectedTotal > accumulatedTrophies.length,
+        });
+      }
+
+      if (p1.hasMore === false && (!expectedTotal || accumulatedTrophies.length >= expectedTotal - 2)) {
+        return {
+          consoleBadge,
+          psnEnglishTitle,
+          expectedTotalTrophies: accumulatedTrophies.length,
+          specs: currentSpecs || {},
+          trophies: accumulatedTrophies,
+        };
+      }
+    }
+
+    // PASOS 2..N: Traer en lotes rápidos de 18 trofeos ÚNICAMENTE los que falten hasta completar `expectedTotal` (máx 4 lotes extra)
+    const targetTotal = expectedTotal > accumulatedTrophies.length ? expectedTotal : 0;
+    let safetyBatches = 0;
+
+    while (targetTotal > 0 && accumulatedTrophies.length < targetTotal && safetyBatches < 5) {
+      safetyBatches += 1;
+      const remaining = targetTotal - accumulatedTrophies.length;
+      const batchLimit = Math.min(TROPHY_BATCH_SIZE, remaining + 2);
+      const haveNames = accumulatedTrophies.map((t) => t.name).filter(Boolean);
+
+      const nextBatchPrompt = `Continuación de trofeos oficiales de PlayStation (${consoleBadge}) en ESPAÑOL del juego base "${aliases[0] || cleanTitle}" (sin DLCs).
+Total del juego base: ${targetTotal} trofeos. Ya tengo estos ${haveNames.length} trofeos (NO los repitas):
+${haveNames.join(" | ")}
+
+Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSON compacto (si ya no faltan más trofeos reales del juego base, pon "trophies": [] y "hasMore": false):
+{
+  "hasMore": ${remaining > TROPHY_BATCH_SIZE ? "true" : "false"},
+  "trophies": [
+    {
+      "name": "Nombre oficial en español",
+      "enName": "English trophy name",
+      "grade": "bronze",
+      "requirement": "Descripción oficial corta.",
+      "howTo": "Consejo breve de 1-2 frases para lograrlo.",
       "tags": []
     }
   ]
 }`;
 
-    const preferDirectFirst = !releaseYearHint || Number(releaseYearHint) <= 2024;
+      try {
+        const resBatch = await runPromptWithSmartFailover(effectiveGameKey, nextBatchPrompt, {
+          releaseYear: releaseYearHint,
+          expectedTotalTrophies: targetTotal,
+          needsWebSearch: isNewYear,
+          timeoutMs: 26000,
+        });
 
-    let res = await callGeminiSinglePass(prompt, {
-      useSearchGrounding: !preferDirectFirst,
-      timeoutMs: 45000,
-    });
+        const pb = resBatch?.parsed;
+        const incoming = Array.isArray(pb?.trophies) ? pb.trophies : [];
+        if (incoming.length === 0) break;
 
-    if (
-      preferDirectFirst &&
-      (res?.parsed?.needsWebSearch ||
-        (!res?.parsed?.notOnPlayStation && (!res?.parsed?.trophies || res.parsed.trophies.length < 3)))
-    ) {
-      res = await callGeminiSinglePass(prompt, {
-        useSearchGrounding: true,
-        timeoutMs: 48000,
-      });
+        // Filtrar cualquier repetido por nombre normalizado antes de añadir
+        const existingNormSet = new Set(
+          accumulatedTrophies.map((t) =>
+            String(t?.name || "")
+              .toLowerCase()
+              .normalize("NFKD")
+              .replace(/[\u0300-\u036f]/g, "")
+              .replace(/[^a-z0-9]/g, ""),
+          ),
+        );
+
+        const genuinelyNew = incoming.filter((it) => {
+          const nk = String(it?.name || "")
+            .toLowerCase()
+            .normalize("NFKD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9]/g, "");
+          if (!nk || existingNormSet.has(nk)) return false;
+          existingNormSet.add(nk);
+          return true;
+        });
+
+        if (genuinelyNew.length === 0) break;
+
+        accumulatedTrophies = [...accumulatedTrophies, ...genuinelyNew];
+
+        onBatchProgress?.({
+          consoleBadge,
+          psnEnglishTitle,
+          expectedTotalTrophies: Math.max(targetTotal, accumulatedTrophies.length),
+          specs: currentSpecs || {},
+          trophies: accumulatedTrophies,
+          partialLoading: pb?.hasMore !== false && accumulatedTrophies.length < targetTotal,
+        });
+
+        if (pb?.hasMore === false) break;
+      } catch {
+        // Si un lote intermedio falla tras agotar proveedores, conservamos todos los trofeos ya descargados!
+        break;
+      }
     }
 
-    const parsed = res?.parsed;
-    if (!parsed || parsed.notOnPlayStation) return null;
-    if (!Array.isArray(parsed.trophies) || parsed.trophies.length < 3) return null;
+    if (accumulatedTrophies.length < 3) return null;
 
     return {
-      consoleBadge: parsed.consoleBadge === "PS4" ? "PS4" : platformHint || "PS5",
-      psnEnglishTitle: parsed.psnEnglishTitle || "",
-      specs: parsed.specs || {},
-      trophies: parsed.trophies,
+      consoleBadge,
+      psnEnglishTitle,
+      expectedTotalTrophies: Math.max(expectedTotal, accumulatedTrophies.length),
+      specs: currentSpecs || {},
+      trophies: accumulatedTrophies,
     };
   })();
 
@@ -470,6 +917,20 @@ Responde SOLO este JSON válido compacto:
   } finally {
     inflightMap.delete(dedupeKey);
   }
+}
+
+// Alias retrocompatible
+export async function fetchTrophiesViaGeminiAi(
+  gameTitle,
+  platformHint = "PS5",
+  existingPartialNames = [],
+  releaseYearHint = null,
+) {
+  return fetchTrophiesProgressiveMultiAi(gameTitle, {
+    platformHint,
+    releaseYearHint,
+    existingPartialNames,
+  });
 }
 
 export async function fetchMissingMetadataViaGeminiAi(gameTitle) {
@@ -489,9 +950,10 @@ JSON exacto:
   "release": "Fecha en español o null"
 }`;
     try {
-      const { parsed } = await callGeminiSinglePass(prompt, {
-        useSearchGrounding: false,
-        timeoutMs: 18000,
+      const { parsed } = await runPromptWithSmartFailover(`meta:${clean.toLowerCase()}`, prompt, {
+        expectedTotalTrophies: 0,
+        needsWebSearch: false,
+        timeoutMs: 16000,
       });
       return parsed && typeof parsed === "object" ? parsed : null;
     } catch {

@@ -46,9 +46,19 @@ import {
   setSteamGridDbApiKey,
 } from "../lib/steamGridDb";
 import {
+  AI_PROVIDER_OPTIONS,
   getGeminiApiKey,
+  getGroqApiKey,
+  getMistralApiKey,
+  getNvidiaApiKey,
+  getPreferredAiProvider,
   setGeminiApiKey,
+  setGroqApiKey,
+  setMistralApiKey,
+  setNvidiaApiKey,
+  setPreferredAiProvider,
   verifyGeminiApiKey,
+  verifyProviderApiKey,
 } from "../lib/geminiAi";
 import {
   diagnoseCloudVault,
@@ -522,7 +532,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v6",
+          service: "guias-downloader-worker-vault-v7",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           timestamp: new Date().toISOString(),
@@ -555,7 +565,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v6",
+          service: "guias-downloader-worker-vault-v7",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           usage: "?url=https://... | ?trophies_fast=1&q=... | ?hltb=... | ?ping=1 | ?vault=1",
@@ -576,7 +586,18 @@ export default {
       "User-Agent": BROWSER_UA,
       "Accept-Language": "es-ES,es;q=0.95,en;q=0.7",
     };
-    if (targetOrigin && !target.includes("steamgriddb.com")) {
+    let targetHostname = "";
+    try {
+      targetHostname = new URL(target).hostname.toLowerCase();
+    } catch {
+      targetHostname = "";
+    }
+    const isAllowedAiPostHost =
+      targetHostname === "integrate.api.nvidia.com" ||
+      targetHostname === "api.groq.com" ||
+      targetHostname === "api.mistral.ai";
+
+    if (targetOrigin && !target.includes("steamgriddb.com") && !isAllowedAiPostHost) {
       upstreamHeaders["Referer"] = targetOrigin;
     }
 
@@ -591,10 +612,23 @@ export default {
     const accept = request.headers.get("Accept");
     if (accept) upstreamHeaders["Accept"] = accept;
 
+    const contentType = request.headers.get("Content-Type");
+    if (contentType && request.method === "POST" && isAllowedAiPostHost) {
+      upstreamHeaders["Content-Type"] = contentType;
+    }
+
+    const forwardMethod =
+      request.method === "POST" && isAllowedAiPostHost
+        ? "POST"
+        : request.method === "HEAD"
+          ? "HEAD"
+          : "GET";
+
     try {
       const upstream = await fetch(target, {
-        method: request.method === "HEAD" ? "HEAD" : "GET",
+        method: forwardMethod,
         headers: upstreamHeaders,
+        ...(forwardMethod === "POST" ? { body: await request.text() } : {}),
         redirect: "follow",
       });
 
@@ -637,6 +671,20 @@ export default function StorageModal({
   const [geminiKey, setGeminiKey] = useState(() => getGeminiApiKey());
   const [showGeminiKey, setShowGeminiKey] = useState(false);
   const [geminiFeedback, setGeminiFeedback] = useState(null);
+
+  const [groqKey, setGroqKey] = useState(() => getGroqApiKey());
+  const [showGroqKey, setShowGroqKey] = useState(false);
+  const [groqFeedback, setGroqFeedback] = useState(null);
+
+  const [mistralKey, setMistralKey] = useState(() => getMistralApiKey());
+  const [showMistralKey, setShowMistralKey] = useState(false);
+  const [mistralFeedback, setMistralFeedback] = useState(null);
+
+  const [nvidiaKey, setNvidiaKey] = useState(() => getNvidiaApiKey());
+  const [showNvidiaKey, setShowNvidiaKey] = useState(false);
+  const [nvidiaFeedback, setNvidiaFeedback] = useState(null);
+
+  const [preferredAi, setPreferredAi] = useState(() => getPreferredAiProvider());
   const [retentionDays, setRetentionDaysState] = useState(() => getInfoRetentionDays());
 
   // Estado de Bloque 3: Sincronización Cifrada PC <-> Móvil (Zero-Knowledge AES-256)
@@ -674,6 +722,10 @@ export default function StorageModal({
     setProxyUrl(getCustomProxy());
     setSgdbKey(getSteamGridDbApiKey());
     setGeminiKey(getGeminiApiKey());
+    setGroqKey(getGroqApiKey());
+    setMistralKey(getMistralApiKey());
+    setNvidiaKey(getNvidiaApiKey());
+    setPreferredAi(getPreferredAiProvider());
     setRetentionDaysState(getInfoRetentionDays());
 
     const creds = loadCloudCredentials();
@@ -704,6 +756,9 @@ export default function StorageModal({
     if (open) {
       setMsg(null);
       setGeminiFeedback(null);
+      setGroqFeedback(null);
+      setMistralFeedback(null);
+      setNvidiaFeedback(null);
       setSyncFeedback(null);
       setBackupFeedback(null);
       setCopied(false);
@@ -845,6 +900,38 @@ export default function StorageModal({
     setGeminiKey("");
     onMemoryChanged?.();
     setGeminiFeedback({ tone: "warn", text: "API Key de Google AI Studio borrada de este navegador." });
+  };
+
+  const handlePreferredAiChange = (val) => {
+    setPreferredAi(val);
+    setPreferredAiProvider(val);
+  };
+
+  const handleSaveExtraProvider = async (providerId, rawKey, setterFn, storageFn, setFbFn, label) => {
+    const clean = (rawKey || "").trim();
+    storageFn(clean);
+    setterFn(clean);
+    if (!clean) {
+      setFbFn({ tone: "warn", text: `API Key de ${label} eliminada del almacenamiento local.` });
+      return;
+    }
+    setBusy(true);
+    setFbFn({ tone: "info", text: `Guardando en local y verificando conexión con ${label}…` });
+    try {
+      const modelUsed = await verifyProviderApiKey(providerId, clean);
+      onMemoryChanged?.();
+      setFbFn({
+        tone: "ok",
+        text: `✅ Clave guardada solo en local y verificada con ${label} (${modelUsed}).`,
+      });
+    } catch (err) {
+      setFbFn({
+        tone: "err",
+        text: `Clave guardada en local, pero falló la prueba: ${err?.message || "Revisa la clave o tu Worker."}`,
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleSaveSgdbKey = async () => {
@@ -1249,7 +1336,7 @@ export default function StorageModal({
                 onChange={(e) => setBackupIncludeKeys(e.target.checked)}
                 className="h-4 w-4 rounded accent-emerald-400"
               />
-              <span>Incluir mis claves API locales (Google AI Studio y SteamGridDB) al exportar</span>
+              <span>Incluir mis claves API locales (Google, Groq, Mistral, NVIDIA y SteamGridDB) al exportar</span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer select-none">
               <input
@@ -1426,6 +1513,277 @@ export default function StorageModal({
             ) : null}
           </div>
 
+          {/* Selector de Modo / Prioridad Multi-IA con salto automático anti-bucle */}
+          <div className="rounded-xl border border-emerald-500/25 bg-[#0b111c]/90 p-3 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="preferred-ai-select" className="text-xs font-semibold text-emerald-300">
+                Enrutador Multi-IA (salto automático si una falla):
+              </label>
+              <select
+                id="preferred-ai-select"
+                data-testid="preferred-ai-select"
+                value={preferredAi}
+                onChange={(e) => handlePreferredAiChange(e.target.value)}
+                className="max-w-full rounded-lg border border-emerald-500/35 bg-[#070a10] px-2.5 py-1.5 text-xs font-bold text-emerald-300 outline-none focus:border-emerald-400"
+              >
+                {AI_PROVIDER_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              En modo <strong>Automático</strong> elige la mejor IA según el año del juego y el total de trofeos, carga
+              por lotes rápidos sin timeout y, si una IA falla, salta a las demás antes de volver a usarla.
+            </p>
+          </div>
+
+          {/* 2.B GROQ API KEY */}
+          <div className="border-t border-cyan-500/15 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                <Zap className="h-3.5 w-3.5 text-amber-400" /> API Key de Groq (Ultrarrápida para listas largas de trofeos)
+              </label>
+              <a
+                href="https://console.groq.com/keys"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+              >
+                Obtener clave gratis en Groq <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="mt-1.5 flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <input
+                  type={showGroqKey ? "text" : "password"}
+                  data-testid="storage-groq-key-input"
+                  value={groqKey}
+                  onChange={(e) => setGroqKey(e.target.value)}
+                  placeholder="Pega tu API Key de Groq (gsk_…)…"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-amber-500/30 bg-[#0b111c] pl-3 pr-9 py-2 text-xs text-slate-100 outline-none focus:border-amber-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowGroqKey((s) => !s)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  aria-label={showGroqKey ? "Ocultar clave" : "Mostrar clave"}
+                >
+                  {showGroqKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  handleSaveExtraProvider("groq", groqKey, setGroqKey, setGroqApiKey, setGroqFeedback, "Groq")
+                }
+                className="flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-500/15 px-3.5 py-2 text-xs font-bold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> Guardar
+              </button>
+              {groqKey && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setGroqApiKey("");
+                    setGroqKey("");
+                    setGroqFeedback({ tone: "warn", text: "API Key de Groq borrada de este navegador." });
+                  }}
+                  title="Borrar API Key local"
+                  className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {groqFeedback && (
+              <p
+                className={cn(
+                  "mt-2 rounded-xl border px-3 py-2 text-xs",
+                  groqFeedback.tone === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : groqFeedback.tone === "err"
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      : "border-amber-500/35 bg-amber-500/10 text-amber-300",
+                )}
+              >
+                {groqFeedback.text}
+              </p>
+            )}
+          </div>
+
+          {/* 2.C MISTRAL AI API KEY */}
+          <div className="border-t border-cyan-500/15 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-300">
+                <Sparkles className="h-3.5 w-3.5 text-sky-400" /> API Key de Mistral AI (Respaldo directo en Español)
+              </label>
+              <a
+                href="https://console.mistral.ai/api-keys"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+              >
+                Obtener clave en Mistral <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="mt-1.5 flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <input
+                  type={showMistralKey ? "text" : "password"}
+                  data-testid="storage-mistral-key-input"
+                  value={mistralKey}
+                  onChange={(e) => setMistralKey(e.target.value)}
+                  placeholder="Pega tu API Key de Mistral AI…"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-sky-500/30 bg-[#0b111c] pl-3 pr-9 py-2 text-xs text-slate-100 outline-none focus:border-sky-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowMistralKey((s) => !s)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  aria-label={showMistralKey ? "Ocultar clave" : "Mostrar clave"}
+                >
+                  {showMistralKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  handleSaveExtraProvider(
+                    "mistral",
+                    mistralKey,
+                    setMistralKey,
+                    setMistralApiKey,
+                    setMistralFeedback,
+                    "Mistral AI",
+                  )
+                }
+                className="flex items-center gap-1.5 rounded-xl border border-sky-400/50 bg-sky-500/15 px-3.5 py-2 text-xs font-bold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> Guardar
+              </button>
+              {mistralKey && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setMistralApiKey("");
+                    setMistralKey("");
+                    setMistralFeedback({ tone: "warn", text: "API Key de Mistral borrada de este navegador." });
+                  }}
+                  title="Borrar API Key local"
+                  className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {mistralFeedback && (
+              <p
+                className={cn(
+                  "mt-2 rounded-xl border px-3 py-2 text-xs",
+                  mistralFeedback.tone === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : mistralFeedback.tone === "err"
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      : "border-sky-500/35 bg-sky-500/10 text-sky-300",
+                )}
+              >
+                {mistralFeedback.text}
+              </p>
+            )}
+          </div>
+
+          {/* 2.D NVIDIA NIM API KEY */}
+          <div className="border-t border-cyan-500/15 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-lime-300">
+                <KeyRound className="h-3.5 w-3.5 text-lime-400" /> API Key de NVIDIA NIM (Usa tu Worker v7 como pasarela CORS)
+              </label>
+              <a
+                href="https://build.nvidia.com/"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+              >
+                Obtener clave en NVIDIA NIM <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <div className="mt-1.5 flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <input
+                  type={showNvidiaKey ? "text" : "password"}
+                  data-testid="storage-nvidia-key-input"
+                  value={nvidiaKey}
+                  onChange={(e) => setNvidiaKey(e.target.value)}
+                  placeholder="Pega tu API Key de NVIDIA (nvapi-…)…"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-lime-500/30 bg-[#0b111c] pl-3 pr-9 py-2 text-xs text-slate-100 outline-none focus:border-lime-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowNvidiaKey((s) => !s)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  aria-label={showNvidiaKey ? "Ocultar clave" : "Mostrar clave"}
+                >
+                  {showNvidiaKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() =>
+                  handleSaveExtraProvider(
+                    "nvidia",
+                    nvidiaKey,
+                    setNvidiaKey,
+                    setNvidiaApiKey,
+                    setNvidiaFeedback,
+                    "NVIDIA NIM",
+                  )
+                }
+                className="flex items-center gap-1.5 rounded-xl border border-lime-400/50 bg-lime-500/15 px-3.5 py-2 text-xs font-bold text-lime-200 hover:bg-lime-500/25 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> Guardar
+              </button>
+              {nvidiaKey && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setNvidiaApiKey("");
+                    setNvidiaKey("");
+                    setNvidiaFeedback({ tone: "warn", text: "API Key de NVIDIA borrada de este navegador." });
+                  }}
+                  title="Borrar API Key local"
+                  className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            {nvidiaFeedback && (
+              <p
+                className={cn(
+                  "mt-2 rounded-xl border px-3 py-2 text-xs",
+                  nvidiaFeedback.tone === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : nvidiaFeedback.tone === "err"
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      : "border-lime-500/35 bg-lime-500/10 text-lime-300",
+                )}
+              >
+                {nvidiaFeedback.text}
+              </p>
+            )}
+          </div>
+
           <div className="border-t border-cyan-500/15 pt-3">
             <div className="flex items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
@@ -1570,7 +1928,7 @@ export default function StorageModal({
                   onChange={(e) => setIncludeApis(e.target.checked)}
                   className="h-4 w-4 rounded accent-sky-400"
                 />
-                <span>Incluir también mis claves API (Google AI Studio y SteamGridDB) en el paquete cifrado</span>
+                <span>Incluir también todas mis claves API (Google, Groq, Mistral, NVIDIA y SteamGridDB) en el paquete cifrado</span>
               </label>
 
               <button

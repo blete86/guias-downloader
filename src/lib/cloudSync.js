@@ -10,7 +10,18 @@
 import { applyVaultDatabaseSnapshot, exportVaultDatabaseSnapshot } from "./db";
 import { getCustomProxy } from "./http";
 import { getSteamGridDbApiKey, setSteamGridDbApiKey } from "./steamGridDb";
-import { getGeminiApiKey, setGeminiApiKey } from "./geminiAi";
+import {
+  getGeminiApiKey,
+  getGroqApiKey,
+  getMistralApiKey,
+  getNvidiaApiKey,
+  getPreferredAiProvider,
+  setGeminiApiKey,
+  setGroqApiKey,
+  setMistralApiKey,
+  setNvidiaApiKey,
+  setPreferredAiProvider,
+} from "./geminiAi";
 import { pinGameToPlaying } from "./api";
 import { queryClient } from "./queryClient";
 
@@ -259,6 +270,10 @@ async function buildLocalSnapshot(includeApis = true) {
     payload.apis = {
       sgdb: getSteamGridDbApiKey(),
       gemini: getGeminiApiKey(),
+      groq: getGroqApiKey(),
+      mistral: getMistralApiKey(),
+      nvidia: getNvidiaApiKey(),
+      preferredAi: getPreferredAiProvider(),
     };
   }
   return payload;
@@ -496,6 +511,10 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
   const mergedApis = {
     sgdb: localSnap.apis?.sgdb || remoteSnap.apis?.sgdb || "",
     gemini: localSnap.apis?.gemini || remoteSnap.apis?.gemini || "",
+    groq: localSnap.apis?.groq || remoteSnap.apis?.groq || "",
+    mistral: localSnap.apis?.mistral || remoteSnap.apis?.mistral || "",
+    nvidia: localSnap.apis?.nvidia || remoteSnap.apis?.nvidia || "",
+    preferredAi: localSnap.apis?.preferredAi || remoteSnap.apis?.preferredAi || "auto",
   };
 
   return {
@@ -585,11 +604,13 @@ async function applyPayloadAndRefreshUi(payload, includeApis, { replaceAll = fal
   const { missingPlayingGames } = await applyVaultDatabaseSnapshot(payload, { replaceAll });
 
   if (includeApis && payload.apis) {
-    if (payload.apis.sgdb && !getSteamGridDbApiKey()) {
-      setSteamGridDbApiKey(payload.apis.sgdb);
-    }
-    if (payload.apis.gemini && !getGeminiApiKey()) {
-      setGeminiApiKey(payload.apis.gemini);
+    if (payload.apis.sgdb && !getSteamGridDbApiKey()) setSteamGridDbApiKey(payload.apis.sgdb);
+    if (payload.apis.gemini && !getGeminiApiKey()) setGeminiApiKey(payload.apis.gemini);
+    if (payload.apis.groq && !getGroqApiKey()) setGroqApiKey(payload.apis.groq);
+    if (payload.apis.mistral && !getMistralApiKey()) setMistralApiKey(payload.apis.mistral);
+    if (payload.apis.nvidia && !getNvidiaApiKey()) setNvidiaApiKey(payload.apis.nvidia);
+    if (payload.apis.preferredAi && getPreferredAiProvider() === "auto") {
+      setPreferredAiProvider(payload.apis.preferredAi);
     }
   }
 

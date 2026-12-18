@@ -733,7 +733,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     ...current,
     original_title: current.original_title || baseGame.title,
     extras_loaded: true,
-    extras_version: 7,
+    extras_version: 8,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
@@ -991,22 +991,58 @@ export function splitZipBlobIntoParts(zipBlob, baseZipName, maxPartMb = 50) {
 
 
 // ------------------------------------------------ Trofeos PS5 / PS4 (LaPS4.com <-> GamerBase.net)
-export async function getOrFetchGameTrophies(game, forceRefresh = false) {
+/**
+ * Obtiene o completa progresivamente los trofeos del juego:
+ *  - mode = "cached" (por defecto al abrir ficha): devuelve caché local si existe; si está incompleta o vacía, carga por lotes.
+ *  - mode = "missing_only" (botón Actualizar de la sección Trofeos): NO borra lo que ya está bien; si p. ej. tienes 15 de 53 trofeos,
+ *    o falta alguna fila "--" en Datos del Platino, o faltan iconos reales de PlayStation, completa ÚNICAMENTE lo que falte!
+ *  - mode = "full_reset" (botón Actualizar de arriba del todo de la ficha): regenera la ficha y trofeos desde cero.
+ */
+export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPartialData = null } = {}) {
   if (!game?.url) return null;
   if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
 
-  if (!forceRefresh) {
-    const cached = await getCachedTrophies(game.url);
-    if (cached?.data?.trophies?.length) {
-      return cached.data;
+  const mode =
+    typeof modeOrBool === "boolean" ? (modeOrBool ? "full_reset" : "cached") : modeOrBool || "cached";
+
+  const cached = mode === "full_reset" ? null : await getCachedTrophies(game.url);
+  const cachedData = cached?.data?.trophies?.length ? cached.data : null;
+
+  if (mode === "cached" && cachedData) {
+    return cachedData;
+  }
+
+  // En modo "missing_only": comprobar si ya tenemos TODOS los trofeos esperados y TODAS las filas de Datos del Platino
+  if (mode === "missing_only" && cachedData) {
+    const haveCount = cachedData.trophies.length;
+    const expected = Number(cachedData.expectedTotalTrophies) || 0;
+    const hasMissingSpecs = Object.values(cachedData.specs || {}).some((v) => !v || v === "--");
+    const missingTrophyCount = expected > haveCount;
+
+    if (!missingTrophyCount && !hasMissingSpecs) {
+      // Todos los trofeos y Datos del Platino están completos: solo completar iconos de PlayStation que falten
+      if (!cachedData.iconsResolved) {
+        const withIcons = await enrichCachedTrophiesIconsInBackground(game, cachedData);
+        if (withIcons) return withIcons;
+      }
+      return cachedData;
     }
   }
+
+  const handlePartial = (partial) => {
+    if (partial?.trophies?.length) {
+      saveCachedTrophies(game.url, partial).catch(() => {});
+      onPartialData?.(partial);
+    }
+  };
 
   let data = null;
   if (game.custom_trophies_query) {
     data = await fetchTrofeosPsnByCustomInput(game.custom_trophies_query, game.platform || "", {
       hltbData: game.hltb || null,
       gameObj: game,
+      existingData: mode === "missing_only" ? cachedData : null,
+      onPartialData: handlePartial,
     });
   } else {
     data = await fetchTrofeosPsnGuide(
@@ -1017,6 +1053,8 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
       {
         hltbData: game.hltb || null,
         gameObj: game,
+        existingData: mode === "missing_only" ? cachedData : null,
+        onPartialData: handlePartial,
       },
     );
   }
@@ -1024,8 +1062,10 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
   if (data && data.trophies?.length) {
     await saveCachedTrophies(game.url, data);
     scheduleAutoCloudSync();
+    return data;
   }
-  return data;
+
+  return cachedData;
 }
 
 

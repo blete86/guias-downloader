@@ -52,9 +52,10 @@ import { cn } from "../lib/utils";
 const PdfViewer = lazy(() => import("./PdfViewer"));
 const sessionEnrichedUrls = new Set();
 
-export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
+export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSettings }) {
   const qc = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
+  const [fullRefreshRev, setFullRefreshRev] = useState(0);
   const [loadingExtras, setLoadingExtras] = useState(false);
   const [refreshError, setRefreshError] = useState(null);
   const [viewing, setViewing] = useState(null);
@@ -84,6 +85,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
 
   useEffect(() => {
     setCoverFailedUrls(new Set());
+    setFullRefreshRev(0);
     setPinningProgress(null);
     setCoverPickerOpen(false);
     setEditingTitle(false);
@@ -123,7 +125,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
 
     const needsEnrich =
       !game.extras_loaded ||
-      game.extras_version !== 6 ||
+      game.extras_version !== 8 ||
       (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
 
     if (!needsEnrich) return;
@@ -330,6 +332,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     try {
       const freshBase = await getGame(picked.url, true, picked.name || "");
       qc.setQueryData(["game", picked.url], freshBase);
+      setFullRefreshRev((r) => r + 1);
       await enrichGameExtras(freshBase, (updated) => {
         qc.setQueryData(["game", picked.url], updated);
       });
@@ -671,9 +674,11 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
         <TrophiesSection
           game={game}
           explicitPsConsole={explicitPsConsole}
+          fullRefreshRev={fullRefreshRev}
           completedTrophies={completedTrophies}
           onToggleTrophyItem={handleToggleTrophyItem}
           onGameUpdated={(upd) => qc.setQueryData(["game", picked.url], upd)}
+          onOpenSettings={onOpenSettings}
         />
       )}
 

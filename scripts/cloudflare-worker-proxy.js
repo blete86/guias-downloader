@@ -460,7 +460,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v6",
+          service: "guias-downloader-worker-vault-v7",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           timestamp: new Date().toISOString(),
@@ -493,7 +493,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v6",
+          service: "guias-downloader-worker-vault-v7",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           usage: "?url=https://... | ?trophies_fast=1&q=... | ?hltb=... | ?ping=1 | ?vault=1",
@@ -514,7 +514,18 @@ export default {
       "User-Agent": BROWSER_UA,
       "Accept-Language": "es-ES,es;q=0.95,en;q=0.7",
     };
-    if (targetOrigin && !target.includes("steamgriddb.com")) {
+    let targetHostname = "";
+    try {
+      targetHostname = new URL(target).hostname.toLowerCase();
+    } catch {
+      targetHostname = "";
+    }
+    const isAllowedAiPostHost =
+      targetHostname === "integrate.api.nvidia.com" ||
+      targetHostname === "api.groq.com" ||
+      targetHostname === "api.mistral.ai";
+
+    if (targetOrigin && !target.includes("steamgriddb.com") && !isAllowedAiPostHost) {
       upstreamHeaders["Referer"] = targetOrigin;
     }
 
@@ -529,10 +540,23 @@ export default {
     const accept = request.headers.get("Accept");
     if (accept) upstreamHeaders["Accept"] = accept;
 
+    const contentType = request.headers.get("Content-Type");
+    if (contentType && request.method === "POST" && isAllowedAiPostHost) {
+      upstreamHeaders["Content-Type"] = contentType;
+    }
+
+    const forwardMethod =
+      request.method === "POST" && isAllowedAiPostHost
+        ? "POST"
+        : request.method === "HEAD"
+          ? "HEAD"
+          : "GET";
+
     try {
       const upstream = await fetch(target, {
-        method: request.method === "HEAD" ? "HEAD" : "GET",
+        method: forwardMethod,
         headers: upstreamHeaders,
+        ...(forwardMethod === "POST" ? { body: await request.text() } : {}),
         redirect: "follow",
       });
 

@@ -1528,13 +1528,13 @@ export async function resolveHltbByCustomInput(customInput) {
 // =================== 9 IMÁGENES DE GAMEPLAY (NUNCA ELITEGUÍAS NI PROMOS)
 
 const NON_GAMEPLAY_IMAGE_RE =
-  /(?:\bcover\b|box[-_]?art|packshot|capsule|header\.jpg|library_600x900|library_hero|logo|icon|avatar|banner|poster|key[-_]?art|wallpaper|promo|promotional|caratula|portada|merch|edition|preorder|pre-order|soundtrack|\bost\b|amazon\.|ebay\.|walmart\.|gamestop\.|todocoleccion|vinted|wallapop|eliteguias\.com|esrb|pegi|usk[-_])/i;
+  /(?:ytimg\.com|youtube\.com|youtu\.be|dailymotion\.com|twitch\.tv|tiktok\.com|maxresdefault|hqdefault|hq720|sddefault|mqdefault|\bthumb(?:nail)?s?\b|\bcover\b|box[-_]?art|packshot|capsule|header\.jpg|library_600x900|library_hero|logo|icon|avatar|banner|poster|key[-_]?art|wallpaper|promo|promotional|caratula|portada|merch|edition|preorder|pre-order|soundtrack|\bost\b|amazon\.|ebay\.|walmart\.|gamestop\.|todocoleccion|vinted|wallapop|eliteguias\.com|esrb|pegi|usk[-_])/i;
 
 function isCleanGameplayUrl(url, titleHint = "") {
   if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
   if (/\.(?:svg|gif)(?:\?|$)/i.test(url)) return false;
   if (NON_GAMEPLAY_IMAGE_RE.test(url)) return false;
-  if (titleHint && /(?:box\s*art|cover\s*art|official\s*cover|portada|car[áa]tula|logo|wallpaper|poster|unboxing|merch)/i.test(titleHint)) {
+  if (titleHint && /(?:youtube|part\s*1|parte\s*1|#\s*1|episodio|episode|full\s*game|walkthrough|let'?s\s*play|directo|stream|reacci[óo]n|box\s*art|cover\s*art|official\s*cover|portada|car[áa]tula|logo|wallpaper|poster|unboxing|merch|thumbnail|miniatura)/i.test(titleHint)) {
     return false;
   }
   return true;
@@ -1682,12 +1682,55 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
   if (collected.length >= targetCount) return collected.slice(0, targetCount);
 
   // 3) Búsqueda panorámica de capturas de partida reales (cubre exclusivos de Nintendo Switch, PS5, PS4, clásicos y juegos sin guía)
+  // 2.5) Galería oficial de capturas in-game de PlayStation Store (ideal para exclusivos como Astro Bot, Demon's Souls, Bloodborne, Gran Turismo...)
+  if (collected.length < targetCount) {
+    try {
+      const psSearchUrl = `https://store.playstation.com/es-es/search/${encodeURIComponent(preferredEn)}`;
+      const psSearchHtml = await fetchExternalResource(psSearchUrl, { timeoutMs: 7000, allowShort: false });
+      const conceptMatches = [
+        ...psSearchHtml.matchAll(/\/(?:es-es|en-us)\/(?:concept|product)\/[A-Za-z0-9_-]+/gi),
+      ].map((m) => `https://store.playstation.com${m[0]}`);
+      const uniquePsPages = Array.from(new Set(conceptMatches)).slice(0, 2);
+
+      for (const pUrl of uniquePsPages) {
+        if (collected.length >= targetCount) break;
+        const pHtml = await fetchExternalResource(pUrl, { timeoutMs: 7500, allowShort: false });
+        const docTitle = (pHtml.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim();
+        if (
+          docTitle &&
+          !isCompatibleGameEdition(preferredEn, targetYear, docTitle.replace(/\s*[-|].*$/, ""), [], {
+            allowVerifiedYearOverride: true,
+          })
+        ) {
+          continue;
+        }
+        // Extraer únicamente objetos SCREENSHOT oficiales del JSON de medios de PlayStation Store (descartando MASTER, PORTRAIT, LOGO, HERO)
+        const mediaBlocks = [
+          ...pHtml.matchAll(/"role"\s*:\s*"SCREENSHOT"[\s\S]{0,260}?"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"/gi),
+          ...pHtml.matchAll(/"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"[\s\S]{0,180}?"role"\s*:\s*"SCREENSHOT"/gi),
+        ];
+        for (const mb of mediaBlocks) {
+          const cleanPsImg = mb[1].replace(/\\u002F/gi, "/");
+          addCandidate(cleanPsImg);
+          if (collected.length >= targetCount) break;
+        }
+      }
+    } catch {
+      // continuar con búsqueda de capturas de análisis/prensa
+    }
+  }
+
+  if (collected.length >= targetCount) return collected.slice(0, targetCount);
+
+  // 3) Búsqueda panorámica de capturas reales del juego en movimiento (análisis y galerías de prensa),
+  // EXCLUYENDO expresamente YouTube (ytimg.com / youtube.com), miniaturas con texto ("Part 1", "Full Game") y portadas!
   const yearTag = targetYear ? ` ${targetYear}` : "";
   const queries = Array.from(
     new Set([
-      `"${preferredEn}"${yearTag} gameplay screenshot -cover -boxart -poster -logo`,
-      `${preferredEn} gameplay hud screenshot`,
-      rawTitle !== preferredEn ? `"${rawTitle}" gameplay captura pantalla` : "",
+      `"${preferredEn}"${yearTag} review screenshot -site:youtube.com -site:ytimg.com -cover -boxart -poster -logo -thumbnail -"part 1"`,
+      `"${preferredEn}" in-game screenshot gallery -site:youtube.com -site:ytimg.com -wallpaper -cover -"full game"`,
+      `"${preferredEn}" análisis captura juego -site:youtube.com -site:ytimg.com -portada -caratula -"parte 1"`,
+      `${preferredEn} screenshot press kit -youtube -cover -logo`,
     ].filter(Boolean)),
   );
 
@@ -1697,62 +1740,6 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
     for (const item of bingShots) {
       addCandidate(item.url, item.key);
       if (collected.length >= targetCount) break;
-    }
-  }
-
-  if (collected.length < targetCount) {
-    const aiGameplayQuery = null; // No gastar cuota de Gemini en capturas; usar consulta directa de gameplay
-
-    const ytQueries = Array.from(
-      new Set([
-        aiGameplayQuery,
-        `${preferredEn} gameplay walkthrough part 1`,
-        `${preferredEn} gameplay español`,
-      ].filter(Boolean)),
-    );
-
-    for (const yq of ytQueries) {
-      if (collected.length >= targetCount) break;
-      try {
-        const res = await fetch(
-          `https://pipedapi.kavin.rocks/search?q=${encodeURIComponent(yq)}&filter=videos`,
-          { signal: AbortSignal.timeout(4500) },
-        );
-        if (res.ok) {
-          const data = await res.json();
-          for (const it of data?.items || []) {
-            if (collected.length >= targetCount) break;
-            const vTitle = it?.title || "";
-            if (/tr[aá]iler|teaser|promo|anuncio|reveal|ost|soundtrack|unboxing/i.test(vTitle)) continue;
-            if (typeof it?.duration === "number" && it.duration < 180) continue;
-            const vid = it?.url ? new URL(it.url, "https://www.youtube.com").searchParams.get("v") : null;
-            if (vid) {
-              addCandidate(`https://i.ytimg.com/vi/${vid}/hq720.jpg`, `yt-${vid}`);
-            }
-          }
-        }
-      } catch {
-        // continuar
-      }
-
-      if (collected.length < targetCount) {
-        try {
-          const ytHtml = await fetchExternalResource(
-            `https://www.youtube.com/results?search_query=${encodeURIComponent(yq)}`,
-            { timeoutMs: 6500, allowShort: false },
-          );
-          const re = /"videoRenderer"\s*:\s*\{"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"[\s\S]{0,600}?"title"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"]+)"/g;
-          let m;
-          while ((m = re.exec(ytHtml)) !== null && collected.length < targetCount) {
-            const vid = m[1];
-            const vTitle = m[2] || "";
-            if (/tr[aá]iler|teaser|promo|anuncio|reveal|ost|soundtrack|unboxing/i.test(vTitle)) continue;
-            addCandidate(`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`, `yt-${vid}`);
-          }
-        } catch {
-          // ignore
-        }
-      }
     }
   }
 

@@ -233,7 +233,7 @@ export default function App() {
               transition={{ duration: 0.25 }}
               className="w-full min-w-0"
             >
-              <GameDetail game={selected} syncRev={libraryRev} onBack={goHome} />
+              <GameDetail game={selected} syncRev={libraryRev} onBack={goHome} onOpenSettings={() => openSettings(false)} />
             </motion.div>
           ) : (
             <motion.section

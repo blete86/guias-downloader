@@ -296,6 +296,7 @@ function TrophyItemCard({ trophy, completed, sourceLabel, onToggleDone }) {
 export default function TrophiesSection({
   game,
   explicitPsConsole,
+  fullRefreshRev = 0,
   completedTrophies = [],
   onToggleTrophyItem,
   onGameUpdated,
@@ -304,6 +305,8 @@ export default function TrophiesSection({
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [updatingMissing, setUpdatingMissing] = useState(false);
+  const [missingNotice, setMissingNotice] = useState(null);
   const [query, setQuery] = useState("");
   const [gradeFilter, setGradeFilter] = useState("all");
 
@@ -311,25 +314,32 @@ export default function TrophiesSection({
   const [customInput, setCustomInput] = useState("");
   const [savingCustom, setSavingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState(null);
-  const [refreshTick, setRefreshTick] = useState(0);
 
-  const geminiReady = hasGeminiApiKey();
+  const aiReady = hasGeminiApiKey();
 
   useEffect(() => {
     let cancelled = false;
+    const isFullReset = fullRefreshRev > 0;
     setLoading(true);
-    setData(null);
+    if (isFullReset) setData(null);
     setLoadError(null);
+    setMissingNotice(null);
     setQuery("");
     setGradeFilter("all");
     setEditingCustom(false);
     setCustomFeedback(null);
 
-    getOrFetchGameTrophies(game, refreshTick > 0)
+    getOrFetchGameTrophies(game, isFullReset ? "full_reset" : "cached", {
+      onPartialData: (partial) => {
+        if (!cancelled && partial?.trophies?.length) {
+          setData(partial);
+          setLoading(false);
+        }
+      },
+    })
       .then((res) => {
         if (cancelled) return;
         setData(res);
-        // En segundo plano (sin bloquear las copas por defecto), cargar los iconos reales de PlayStation
         if (res && !res.iconsResolved) {
           enrichCachedTrophiesIconsInBackground(game, res).then((withIcons) => {
             if (!cancelled && withIcons) setData(withIcons);
@@ -338,7 +348,6 @@ export default function TrophiesSection({
       })
       .catch((err) => {
         if (!cancelled) {
-          setData(null);
           setLoadError(err?.message || null);
         }
       })
@@ -349,7 +358,46 @@ export default function TrophiesSection({
     return () => {
       cancelled = true;
     };
-  }, [game?.url, game?.english_title, game?.custom_trophies_query, geminiReady, refreshTick]);
+  }, [game?.url, game?.english_title, game?.custom_trophies_query, aiReady, fullRefreshRev]);
+
+  // Botón inferior "Actualizar" de Trofeos: completa ÚNICAMENTE lo que falte (trofeos restantes, Datos del Platino "--" o iconos) sin tocar lo que ya está bien
+  const handleUpdateMissingOnly = async () => {
+    if (updatingMissing || loading) return;
+    setUpdatingMissing(true);
+    setLoadError(null);
+    setMissingNotice(null);
+    const prevCount = data?.trophies?.length || 0;
+
+    try {
+      const res = await getOrFetchGameTrophies(game, "missing_only", {
+        onPartialData: (partial) => {
+          if (partial?.trophies?.length) {
+            setData(partial);
+          }
+        },
+      });
+
+      if (res) {
+        setData(res);
+        const addedCount = Math.max(0, (res.trophies?.length || 0) - prevCount);
+        if (!res.iconsResolved) {
+          const withIcons = await enrichCachedTrophiesIconsInBackground(game, res);
+          if (withIcons) setData(withIcons);
+        }
+        setMissingNotice(
+          addedCount > 0
+            ? `Completados +${addedCount} trofeos que faltaban (conservando intactos los ${prevCount} anteriores).`
+            : prevCount > 0
+              ? "La lista de trofeos y Datos del Platino ya están completos."
+              : null,
+        );
+      }
+    } catch (err) {
+      setLoadError(err?.message || "No se pudo completar la información faltante.");
+    } finally {
+      setUpdatingMissing(false);
+    }
+  };
 
   const completedSet = useMemo(() => new Set(completedTrophies), [completedTrophies]);
 
@@ -385,7 +433,7 @@ export default function TrophiesSection({
         setCustomFeedback(
           hasGeminiApiKey()
             ? "No se encontraron trofeos de PlayStation con ese nombre. Verifica que el juego tenga versión en PS5 o PS4."
-            : "Configura primero tu API Key gratuita de Google AI Studio en Configuración (solo se guarda en local).",
+            : "Configura al menos una API Key (Google AI Studio, Groq, Mistral o NVIDIA) en Configuración.",
         );
       }
     } catch (err) {
@@ -395,20 +443,15 @@ export default function TrophiesSection({
     }
   };
 
-  if (!loading && !data && !explicitPsConsole && !game?.custom_trophies_query && !editingCustom && !geminiReady) {
+  if (!loading && !data && !explicitPsConsole && !game?.custom_trophies_query && !editingCustom) {
     return null;
   }
 
-  if (loading && !explicitPsConsole && !game?.custom_trophies_query && !geminiReady) {
-    return null;
-  }
-
-  if (!loading && !data && !explicitPsConsole && !game?.custom_trophies_query && !editingCustom && geminiReady) {
+  if (loading && !data && !explicitPsConsole && !game?.custom_trophies_query && !aiReady) {
     return null;
   }
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
-  const activeSourceLabel = data?.sourceName || "Google AI Studio";
 
   const platinumRows = data
     ? [
@@ -425,7 +468,9 @@ export default function TrophiesSection({
 
   const allTrophiesList = data?.trophies || [];
   const totalTrophies = allTrophiesList.length;
+  const expectedTotal = Number(data?.expectedTotalTrophies) || totalTrophies;
   const doneCount = allTrophiesList.filter((t) => completedSet.has(t.id)).length;
+  const isStreamingMore = Boolean(data?.partialLoading || updatingMissing);
 
   return (
     <section className="space-y-5 min-w-0" data-testid="ps-trophies-section">
@@ -437,19 +482,26 @@ export default function TrophiesSection({
           <span className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-mono2 font-bold uppercase tracking-wider text-sky-300">
             {badgeConsole}
           </span>
-
+          {isStreamingMore && totalTrophies > 0 && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
+              <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
+              Cargando lote ({totalTrophies}/{expectedTotal > totalTrophies ? expectedTotal : "…"})
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!loading && data && (
+          {!loading && (
             <button
               type="button"
-              onClick={() => setRefreshTick((t) => t + 1)}
-              title="Actualizar trofeos"
-              className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs font-semibold text-slate-300 hover:border-cyan-400/50 hover:text-cyan-300 transition-colors"
+              data-testid="trophies-update-missing-button"
+              disabled={updatingMissing}
+              onClick={handleUpdateMissingOnly}
+              title="Completar únicamente los trofeos, iconos o datos del Platino que falten sin volver a descargar lo que ya está bien"
+              className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs font-semibold text-slate-300 hover:border-cyan-400/50 hover:text-cyan-300 transition-colors disabled:opacity-60"
             >
-              <RotateCcw className="h-3 w-3" />
-              <span className="hidden sm:inline">Actualizar</span>
+              <RotateCcw className={cn("h-3 w-3", updatingMissing ? "animate-spin text-cyan-300" : "")} />
+              <span>{updatingMissing ? "Completando…" : "Actualizar"}</span>
             </button>
           )}
           {!loading && (
@@ -479,6 +531,12 @@ export default function TrophiesSection({
           )}
         </div>
       </div>
+
+      {missingNotice && (
+        <p className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300">
+          {missingNotice}
+        </p>
+      )}
 
       {editingCustom && (
         <div className="panel p-4 space-y-3" data-testid="trophies-source-panel">
@@ -539,18 +597,18 @@ export default function TrophiesSection({
         </div>
       )}
 
-      {loading ? (
+      {loading && !data ? (
         <div className="panel p-5 flex items-center gap-3 text-sm text-cyan-300">
           <Loader2 className="h-5 w-5 shrink-0 animate-spin text-cyan-400" />
-          <span>Obteniendo trofeos en español y datos del Platino de {game.title}…</span>
+          <span>Obteniendo Datos del Platino y primer lote de trofeos en español de {game.title}…</span>
         </div>
       ) : !data ? (
         <div className="panel p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-slate-300">
           {!hasGeminiApiKey() ? (
             <>
               <span>
-                Añade tu API Key gratuita de <strong>Google AI Studio</strong> en Configuración (se guarda solo en local)
-                para cargar al instante los trofeos en español y los datos del Platino.
+                Añade al menos una API Key gratuita (<strong>Google AI Studio, Groq, Mistral o NVIDIA</strong>) en
+                Configuración (solo en local) para cargar los trofeos en español.
               </span>
               {onOpenSettings && (
                 <button
@@ -558,7 +616,7 @@ export default function TrophiesSection({
                   onClick={onOpenSettings}
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 transition-colors"
                 >
-                  Configurar API en local
+                  Configurar APIs en local
                 </button>
               )}
             </>
@@ -569,10 +627,11 @@ export default function TrophiesSection({
               </span>
               <button
                 type="button"
-                onClick={() => setRefreshTick((t) => t + 1)}
+                onClick={handleUpdateMissingOnly}
+                disabled={updatingMissing}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-cyan-500/40 px-3.5 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/15"
               >
-                <RotateCcw className="h-3.5 w-3.5" /> Reintentar
+                <RotateCcw className={cn("h-3.5 w-3.5", updatingMissing ? "animate-spin" : "")} /> Reintentar
               </button>
             </>
           )}
@@ -656,7 +715,7 @@ export default function TrophiesSection({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
-                    { id: "all", label: `Todos (${totalTrophies})` },
+                    { id: "all", label: `Todos (${totalTrophies}${expectedTotal > totalTrophies ? `/${expectedTotal}` : ""})` },
                     { id: "platinum", label: "Platino", cup: "platinum" },
                     { id: "gold", label: "Oro", cup: "gold" },
                     { id: "silver", label: "Plata", cup: "silver" },
@@ -692,7 +751,7 @@ export default function TrophiesSection({
                       key={t.id}
                       trophy={t}
                       completed={completedSet.has(t.id)}
-                      sourceLabel={activeSourceLabel}
+                      sourceLabel="Eliteguías"
                       onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
                     />
                   ))}

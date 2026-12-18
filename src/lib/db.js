@@ -54,7 +54,7 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 15;
+const DB_VERSION = 16;
 export const PLAYING_PDF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 días para PDFs fuera de Jugando
 
 const INFO_RETENTION_DAYS_KEY = "guias_info_retention_days";
@@ -103,6 +103,19 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("games")) {
         db.createObjectStore("games", { keyPath: "url" });
+      } else if (event.oldVersion > 0 && event.oldVersion < 16) {
+        // Limpiar miniaturas de YouTube (ytimg.com) que hubieran quedado en screenshots de fichas como Astro Bot
+        const gStore = req.transaction.objectStore("games");
+        gStore.openCursor().onsuccess = (ev) => {
+          const cur = ev.target.result;
+          if (cur) {
+            const v = cur.value;
+            if (Array.isArray(v?.screenshots) && v.screenshots.some((u) => /ytimg\.com|youtube\.com/i.test(u))) {
+              cur.update({ ...v, screenshots: [], extras_loaded: false, extras_version: 0 });
+            }
+            cur.continue();
+          }
+        };
       }
       if (!db.objectStoreNames.contains("pdfs")) {
         const pdfStore = db.createObjectStore("pdfs", { keyPath: "url" });
@@ -1179,6 +1192,10 @@ export async function buildFullAppBackupJson({ includeLocalKeys = false } = {}) 
   if (includeLocalKeys) {
     payload.localKeys = {
       geminiApiKey: localStorage.getItem("guias_gemini_ai_studio_api_key") || "",
+      groqApiKey: localStorage.getItem("guias_groq_api_key") || "",
+      mistralApiKey: localStorage.getItem("guias_mistral_api_key") || "",
+      nvidiaApiKey: localStorage.getItem("guias_nvidia_api_key") || "",
+      preferredAiProvider: localStorage.getItem("guias_preferred_ai_provider") || "auto",
       steamGridDbApiKey: localStorage.getItem("guias_steamgriddb_api_key") || "",
     };
   }
@@ -1209,6 +1226,18 @@ export async function restoreFullAppBackupJson(parsedJson, { replaceExisting = f
   if (parsedJson.localKeys) {
     if (parsedJson.localKeys.geminiApiKey && !localStorage.getItem("guias_gemini_ai_studio_api_key")) {
       localStorage.setItem("guias_gemini_ai_studio_api_key", parsedJson.localKeys.geminiApiKey);
+    }
+    if (parsedJson.localKeys.groqApiKey && !localStorage.getItem("guias_groq_api_key")) {
+      localStorage.setItem("guias_groq_api_key", parsedJson.localKeys.groqApiKey);
+    }
+    if (parsedJson.localKeys.mistralApiKey && !localStorage.getItem("guias_mistral_api_key")) {
+      localStorage.setItem("guias_mistral_api_key", parsedJson.localKeys.mistralApiKey);
+    }
+    if (parsedJson.localKeys.nvidiaApiKey && !localStorage.getItem("guias_nvidia_api_key")) {
+      localStorage.setItem("guias_nvidia_api_key", parsedJson.localKeys.nvidiaApiKey);
+    }
+    if (parsedJson.localKeys.preferredAiProvider) {
+      localStorage.setItem("guias_preferred_ai_provider", parsedJson.localKeys.preferredAiProvider);
     }
     if (parsedJson.localKeys.steamGridDbApiKey && !localStorage.getItem("guias_steamgriddb_api_key")) {
       localStorage.setItem("guias_steamgriddb_api_key", parsedJson.localKeys.steamGridDbApiKey);

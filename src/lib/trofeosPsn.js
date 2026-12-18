@@ -8,7 +8,7 @@
  *    actualiza los trofeos en vivo y los guarda en IndexedDB para que en próximas visitas aparezcan al instante.
  */
 import { fetchExternalResource, fetchText, repairMojibake } from "./http";
-import { buildFlexibleTitleAliases, fetchTrophiesViaGeminiAi, hasGeminiApiKey } from "./geminiAi";
+import { buildFlexibleTitleAliases, fetchTrophiesProgressiveMultiAi, hasGeminiApiKey } from "./geminiAi";
 import { ELITEGUIAS_BASE, parseHtml } from "./scrapers";
 import { extractNumeralTokens, normalize, tokenizeGameTitle } from "./utils";
 
@@ -378,7 +378,7 @@ export async function fetchTrofeosPsnGuide(
   platformText = "",
   englishTitle = "",
   isCatalogOnly = false,
-  { hltbData = null, gameObj = null } = {},
+  { hltbData = null, gameObj = null, existingData = null, onPartialData = null } = {},
 ) {
   const explicitPs = detectPlayStationPlatform(platformText);
   if (!explicitPs && !isCatalogOnly && !shouldCheckTrophiesForGame(gameObj)) return null;
@@ -392,32 +392,53 @@ export async function fetchTrofeosPsnGuide(
   const eliteData = await fetchEliteguiasTrophiesForGame(gameObj, lookupTitle);
   const partialNames = eliteData.list.map((t) => t.name);
 
+  // Conservar iconos reales de PlayStation que ya tuviéramos resueltos en existingData al completar trofeos faltantes
+  const existingMapByKey = new Map(eliteData.mapByKey);
+  for (const prevT of existingData?.trophies || []) {
+    const k = trophyKey(prevT?.name || "");
+    if (k) existingMapByKey.set(k, prevT);
+  }
+
+  const buildFormattedResult = (aiPayload, isPartial = false) => {
+    const mergedTrophies = finalizeTrophyArray(aiPayload.trophies || [], existingMapByKey);
+    const specs = normalizeSpecsObject(aiPayload.specs || {}, mergedTrophies, hltbData);
+    const counts = tallyCounts(mergedTrophies);
+    return {
+      sourceId: "psn_verified",
+      psnEnglishTitle: aiPayload.psnEnglishTitle || cleanEnTitle || lookupTitle,
+      sourceUrl: eliteData.sourceUrl || null,
+      consoleBadge: explicitPs || aiPayload.consoleBadge || "PS5",
+      expectedTotalTrophies: aiPayload.expectedTotalTrophies || mergedTrophies.length,
+      partialLoading: isPartial,
+      specs,
+      counts,
+      trophies: mergedTrophies,
+      iconsResolved: mergedTrophies.length > 0 && mergedTrophies.every((t) => Boolean(t.iconUrl)),
+      roadmap: [],
+    };
+  };
+
   if (hasGeminiApiKey()) {
-    const aiRes = await fetchTrophiesViaGeminiAi(
+    const aiRes = await fetchTrophiesProgressiveMultiAi(
       cleanEnTitle && cleanEnTitle.toLowerCase() !== lookupTitle.toLowerCase()
         ? `${lookupTitle} (${cleanEnTitle})`
         : lookupTitle,
-      explicitPs || "PS5",
-      partialNames,
-      releaseYear,
+      {
+        gameKey: gameObj?.url || lookupTitle.toLowerCase(),
+        platformHint: explicitPs || "PS5",
+        releaseYearHint: releaseYear,
+        existingPartialNames: partialNames,
+        existingData,
+        onBatchProgress: (partialAi) => {
+          if (onPartialData && partialAi?.trophies?.length) {
+            onPartialData(buildFormattedResult(partialAi, Boolean(partialAi.partialLoading)));
+          }
+        },
+      },
     );
 
     if (aiRes && aiRes.trophies?.length >= 3) {
-      const mergedTrophies = finalizeTrophyArray(aiRes.trophies, eliteData.mapByKey);
-      const specs = normalizeSpecsObject(aiRes.specs, mergedTrophies, hltbData);
-      const counts = tallyCounts(mergedTrophies);
-
-      return {
-        sourceId: "psn_verified",
-        psnEnglishTitle: aiRes.psnEnglishTitle || cleanEnTitle || lookupTitle,
-        sourceUrl: eliteData.sourceUrl || null,
-        consoleBadge: explicitPs || aiRes.consoleBadge || "PS5",
-        specs,
-        counts,
-        trophies: mergedTrophies,
-        iconsResolved: mergedTrophies.every((t) => Boolean(t.iconUrl)),
-        roadmap: [],
-      };
+      return buildFormattedResult(aiRes, false);
     }
   }
 
@@ -445,7 +466,7 @@ export async function fetchTrofeosPsnGuide(
 export async function fetchTrofeosPsnByCustomInput(
   customInput,
   platformText = "",
-  { hltbData = null, gameObj = null } = {},
+  { hltbData = null, gameObj = null, existingData = null, onPartialData = null } = {},
 ) {
   const input = (customInput || "").trim();
   if (!input) return null;
@@ -476,7 +497,7 @@ export async function fetchTrofeosPsnByCustomInput(
     }
   }
 
-  return fetchTrofeosPsnGuide(input, explicitPs, input, true, { hltbData, gameObj });
+  return fetchTrofeosPsnGuide(input, explicitPs, input, true, { hltbData, gameObj, existingData, onPartialData });
 }
 
 // ============================================================================

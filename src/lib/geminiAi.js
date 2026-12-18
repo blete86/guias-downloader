@@ -1,29 +1,33 @@
 /**
- * Integración Optimizada de Cuota con Google AI Studio (Gemini API REST directa, 100 % localStorage).
+ * Integración con Google AI Studio (Gemini API REST v1beta, 100 % localStorage).
  *
- * Optimizaciones críticas contra consumo excesivo (429 / 404 / 503):
- *  1. Deduplicación en vuelo (inflightRequests): si React o el usuario lanza la misma consulta dos veces, comparte 1 única llamada.
- *  2. Cero cascada de llamadas: 1 petición por juego usando JSON directo de la memoria entrenada del modelo primero
- *     (evitando el coste extra y lentitud de Google Search Grounding salvo para lanzamientos nuevos desconocidos).
- *  3. maxOutputTokens: 16384 explícito + thinkingBudget ligero para que juegos largos (como The Witcher 3 con 53 trofeos)
- *     JAMÁS corten el JSON a mitad ni fallen al parsear.
- *  4. Espera inteligente breve si Google devuelve 429 (Rate Limit por minuto) o 503 (sobrecarga puntual) en vez de quemar 10 reintentos seguidos.
+ * Alineado con los modelos oficiales activos de Google AI Studio (Diciembre 2026):
+ *  - Modelos recomendados en nivel gratuito: gemini-4-hydrogen, gemini-3.8-flash, gemini-3.5-flash-lite, gemini-3.6-flash.
+ *  - Sin parámetros heredados obsoletos (`temperature`, `thinkingBudget`, `MINIMAL`) que provocan errores 400 en Gemini 3.8 / Gemini 4.
+ *  - `thinkingConfig: { thinkingLevel: "LOW" }` + `maxOutputTokens: 32768` para respuestas mucho más rápidas,
+ *    con menos gasto de tokens de razonamiento y sin cortar jamás listas largas (ej. The Witcher 3 con 53 trofeos).
+ *  - Descubrimiento real obligatorio contra `GET /v1beta/models` antes de elegir respaldos, filtrando modelos retirados.
  */
 
 const GEMINI_LOCAL_STORAGE_KEY = "guias_gemini_ai_studio_api_key";
-const GEMINI_RESOLVED_MODEL_KEY = "guias_gemini_resolved_model";
-const GEMINI_MODEL_DISCOVERY_TS_KEY = "guias_gemini_model_discovery_ts";
+const GEMINI_RESOLVED_MODEL_KEY = "guias_gemini_resolved_model_v27";
+const GEMINI_MODEL_DISCOVERY_TS_KEY = "guias_gemini_model_discovery_ts_v27";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
-const STATIC_MODEL_CANDIDATES = [
+// Modelos oficiales reales con capa gratuita en Google AI Studio (Dic 2026)
+const VERIFIED_STATIC_MODELS = [
   "gemini-3.8-flash",
-  "gemini-3.8-flash-lite",
-  "gemini-3.7-flash",
+  "gemini-4-hydrogen",
+  "gemini-3.5-flash-lite",
   "gemini-3.6-flash",
   "gemini-3-flash",
 ];
 
-let cachedDynamicModels = null;
+// Modelos retirados o inexistentes que nunca deben seleccionarse
+const DEPRECATED_OR_INVALID_RE =
+  /^(?:gemini-1\.|gemini-2\.0|gemini-2\.5-flash$|gemini-2\.5-pro|gemini-3-pro|gemini-3\.7-flash|gemini-3\.8-flash-lite$|gemini-4-argon)/i;
+
+let cachedDiscoveredModels = null;
 const inflightMap = new Map();
 
 export function getGeminiApiKey() {
@@ -37,7 +41,7 @@ export function getGeminiApiKey() {
 export function setGeminiApiKey(key) {
   try {
     const clean = (key || "").trim();
-    cachedDynamicModels = null;
+    cachedDiscoveredModels = null;
     if (clean) {
       localStorage.setItem(GEMINI_LOCAL_STORAGE_KEY, clean);
     } else {
@@ -45,6 +49,9 @@ export function setGeminiApiKey(key) {
       localStorage.removeItem(GEMINI_RESOLVED_MODEL_KEY);
       localStorage.removeItem(GEMINI_MODEL_DISCOVERY_TS_KEY);
     }
+    // Limpiar claves antiguas de caché de modelo si existían de versiones previas
+    localStorage.removeItem("guias_gemini_resolved_model");
+    localStorage.removeItem("guias_gemini_model_discovery_ts");
   } catch {
     // ignore
   }
@@ -57,12 +64,12 @@ export function hasGeminiApiKey() {
 function getRememberedWorkingModel() {
   try {
     const m = (localStorage.getItem(GEMINI_RESOLVED_MODEL_KEY) || "").trim();
+    if (!m || DEPRECATED_OR_INVALID_RE.test(m)) return "";
     const ts = Number(localStorage.getItem(GEMINI_MODEL_DISCOVERY_TS_KEY) || 0);
-    // Si ya verificamos un modelo activo en los últimos 7 días, usarlo directamente sin llamar a /models cada vez
-    if (m && ts > 0 && Date.now() - ts < 7 * 24 * 60 * 60 * 1000) {
+    if (ts > 0 && Date.now() - ts < 7 * 24 * 60 * 60 * 1000) {
       return m;
     }
-    return m;
+    return "";
   } catch {
     return "";
   }
@@ -70,7 +77,7 @@ function getRememberedWorkingModel() {
 
 function setRememberedWorkingModel(modelId) {
   try {
-    if (modelId) {
+    if (modelId && !DEPRECATED_OR_INVALID_RE.test(modelId)) {
       localStorage.setItem(GEMINI_RESOLVED_MODEL_KEY, modelId);
       localStorage.setItem(GEMINI_MODEL_DISCOVERY_TS_KEY, String(Date.now()));
     }
@@ -79,12 +86,11 @@ function setRememberedWorkingModel(modelId) {
   }
 }
 
-async function discoverAvailableGeminiTextModels(apiKey, force = false) {
-  if (!force && cachedDynamicModels?.length) return cachedDynamicModels;
-  const remembered = getRememberedWorkingModel();
-  if (!force && remembered) {
-    return [remembered, ...STATIC_MODEL_CANDIDATES.filter((x) => x !== remembered)];
-  }
+/**
+ * Consulta en vivo `GET /v1beta/models` para conocer exactamente los IDs válidos en la cuenta del usuario.
+ */
+async function discoverLiveGeminiModels(apiKey, force = false) {
+  if (!force && cachedDiscoveredModels?.length) return cachedDiscoveredModels;
 
   try {
     const res = await fetch(`${GEMINI_API_BASE}?key=${encodeURIComponent(apiKey)}&pageSize=100`, {
@@ -102,29 +108,36 @@ async function discoverAvailableGeminiTextModels(apiKey, force = false) {
         const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
         if (!name.startsWith("gemini-")) return false;
         if (!methods.includes("generateContent")) return false;
-        if (/(?:tts|image|audio|embedding|veo|imagen|aqa|vision|live|native-audio|computer-use|robotics)/i.test(name)) {
+        if (DEPRECATED_OR_INVALID_RE.test(name)) return false;
+        if (
+          /(?:tts|image|audio|embedding|veo|imagen|aqa|vision|live|native-audio|computer-use|robotics|omni|cyber|deep-research|transcribe)/i.test(
+            name,
+          )
+        ) {
           return false;
         }
-        if (/^gemini-(?:1\.|2\.0|2\.5)/.test(name)) return false;
         return true;
       })
       .map((m) => String(m.name).replace(/^models\//, ""));
 
-    const scoreModel = (id) => {
-      let score = 0;
-      const verMatch = id.match(/^gemini-(\d+(?:\.\d+)?)/);
-      if (verMatch) score += parseFloat(verMatch[1]) * 100;
-      if (id.includes("-flash") && !id.includes("-lite")) score += 45;
-      else if (id.includes("-flash-lite")) score += 35;
-      else if (id.includes("-pro")) score += 10;
-      if (!id.includes("preview") && !id.includes("exp")) score += 12;
-      if (id.endsWith("-latest")) score -= 25;
+    // Priorizar modelos rápidos y gratuitos en AI Studio: 3.8-flash, 4-hydrogen, 3.5-flash-lite, 3.6-flash
+    const priorityRank = (id) => {
+      if (id === "gemini-3.8-flash") return 1000;
+      if (id === "gemini-4-hydrogen") return 980;
+      if (id === "gemini-3.5-flash-lite") return 960;
+      if (id === "gemini-3.6-flash") return 940;
+      if (id === "gemini-3-flash") return 910;
+      let score = 500;
+      if (id.includes("hydrogen") || id.includes("flash")) score += 120;
+      if (id.includes("flash-lite")) score += 90;
+      if (id.includes("carbon") || id.includes("neon") || id.includes("-pro")) score -= 80; // evitar modelos lentos/sin free tier salvo último recurso
+      if (id.includes("preview") || id.includes("exp") || id.endsWith("-latest")) score -= 40;
       return score;
     };
 
-    valid.sort((a, b) => scoreModel(b) - scoreModel(a));
+    valid.sort((a, b) => priorityRank(b) - priorityRank(a));
     if (valid.length > 0) {
-      cachedDynamicModels = valid;
+      cachedDiscoveredModels = valid;
     }
     return valid;
   } catch {
@@ -133,25 +146,30 @@ async function discoverAvailableGeminiTextModels(apiKey, force = false) {
 }
 
 async function buildOrderedModelCandidates(apiKey, forceDiscovery = false) {
-  const remembered = getRememberedWorkingModel();
-  const discovered = await discoverAvailableGeminiTextModels(apiKey, forceDiscovery);
-  const merged = [];
+  const remembered = forceDiscovery ? "" : getRememberedWorkingModel();
+  // Si no hay modelo recordado o se forzó descubrimiento, consultar siempre la lista real de Google AI Studio
+  const discovered = remembered && !forceDiscovery ? [] : await discoverLiveGeminiModels(apiKey, forceDiscovery);
+
+  const ordered = [];
   const add = (m) => {
     const clean = String(m || "").replace(/^models\//, "").trim();
-    if (clean && !merged.includes(clean)) merged.push(clean);
+    if (clean && !DEPRECATED_OR_INVALID_RE.test(clean) && !ordered.includes(clean)) {
+      ordered.push(clean);
+    }
   };
 
-  if (remembered && (!forceDiscovery || !discovered.length || discovered.includes(remembered))) {
-    add(remembered);
+  if (remembered) add(remembered);
+
+  if (discovered.length > 0) {
+    // Usar EXCLUSIVAMENTE modelos que ListModels confirmó que existen en v1beta
+    for (const dm of discovered.slice(0, 4)) add(dm);
+  } else {
+    for (const sm of VERIFIED_STATIC_MODELS) add(sm);
   }
-  for (const dm of discovered.slice(0, 3)) add(dm);
-  for (const sm of STATIC_MODEL_CANDIDATES.slice(0, 3)) add(sm);
-  return merged.slice(0, 3); // Máximo 3 candidatos para no disparar ráfagas de errores 404/429
+
+  return ordered.slice(0, 4);
 }
 
-/**
- * Extrae y repara JSON incluso si un juego con >50 trofeos quedó truncado al final de la salida.
- */
 function extractOrRepairJson(rawText = "") {
   const txt = String(rawText || "").trim();
   if (!txt) return null;
@@ -169,19 +187,17 @@ function extractOrRepairJson(rawText = "") {
       try {
         return JSON.parse(candidate.slice(first, last + 1));
       } catch {
-        // intentar reparación de array trophies truncado
+        // intentar reparación si se cortó el array trophies
       }
     }
 
-    // Si el modelo cortó el array "trophies" por límite de salida tras 45 trofeos, cerrar limpiamente en el último objeto completo `},`
     const sub = candidate.slice(first);
     const trophiesIdx = sub.indexOf('"trophies"');
     if (trophiesIdx !== -1) {
       const lastCompleteObj = sub.lastIndexOf("}");
       if (lastCompleteObj > trophiesIdx) {
-        const repaired = `${sub.slice(0, lastCompleteObj + 1)}]}`;
         try {
-          return JSON.parse(repaired);
+          return JSON.parse(`${sub.slice(0, lastCompleteObj + 1)}]}`);
         } catch {
           return null;
         }
@@ -191,121 +207,158 @@ function extractOrRepairJson(rawText = "") {
   }
 }
 
+function buildGenerationConfigForModel(modelId, useSearchGrounding, maxOutputTokens = 32768) {
+  const cfg = {
+    maxOutputTokens,
+    ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
+  };
+
+  // Gemini 3.x y Gemini 4 (Hydrogen/Neon/Carbon) soportan thinkingLevel ("LOW" ahorra tokens y acelera JSON; "MINIMAL" da error en 3.8 y 4)
+  if (/^gemini-(?:3|4)/.test(modelId)) {
+    cfg.thinkingConfig = { thinkingLevel: "LOW" };
+  }
+  return cfg;
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function callGeminiSinglePass(
   promptText,
-  { useSearchGrounding = false, explicitKey = null, timeoutMs = 42000, forceDiscovery = false } = {},
+  { useSearchGrounding = false, explicitKey = null, timeoutMs = 45000, forceDiscovery = false } = {},
 ) {
   const apiKey = (explicitKey ?? getGeminiApiKey()).trim();
   if (!apiKey) {
     throw new Error("Configura tu API Key de Google AI Studio en Configuración (se guarda solo en local).");
   }
 
-  const candidates = await buildOrderedModelCandidates(apiKey, forceDiscovery);
+  let candidates = await buildOrderedModelCandidates(apiKey, forceDiscovery);
+  let didRefreshDiscoveryOn404 = forceDiscovery;
   let lastErr = null;
 
   for (let i = 0; i < candidates.length; i += 1) {
     const model = candidates[i];
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
 
-    try {
-      const body = {
-        contents: [{ role: "user", parts: [{ text: promptText }] }],
-        generationConfig: {
-          temperature: 0.1,
-          maxOutputTokens: 16384,
-          ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
-        },
-        ...(useSearchGrounding ? { tools: [{ google_search: {} }] } : {}),
-      };
+    // Soportar reintento limpio sin thinkingConfig si algún modelo futuro cambia ese parámetro
+    const configVariants = [
+      buildGenerationConfigForModel(model, useSearchGrounding, 32768),
+      {
+        maxOutputTokens: 32768,
+        ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
+      },
+    ];
 
-      const url = `${GEMINI_API_BASE}/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-        credentials: "omit",
-      });
-      clearTimeout(timer);
+    let moveNextModel = false;
 
-      const data = await res.json().catch(() => null);
+    for (let v = 0; v < configVariants.length; v += 1) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
 
-      if (!res.ok) {
-        const errMsg = data?.error?.message || `HTTP ${res.status}`;
-        const lowErr = errMsg.toLowerCase();
-        const status = res.status;
+      try {
+        const body = {
+          contents: [{ role: "user", parts: [{ text: promptText }] }],
+          generationConfig: configVariants[v],
+          ...(useSearchGrounding ? { tools: [{ google_search: {} }] } : {}),
+        };
 
-        if (status === 401 || lowErr.includes("api key not valid") || lowErr.includes("api_key_invalid")) {
-          const invalid = new Error("La API Key de Google AI Studio no es válida. Revísala en Configuración.");
-          invalid.isInvalidKey = true;
-          throw invalid;
-        }
+        const url = `${GEMINI_API_BASE}/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+          credentials: "omit",
+        });
+        clearTimeout(timer);
 
-        const suggestedMatch = errMsg.match(/models\/(gemini-[a-z0-9.-]+)/i);
-        if (suggestedMatch?.[1] && !candidates.includes(suggestedMatch[1])) {
-          candidates.push(suggestedMatch[1]);
-        }
+        const data = await res.json().catch(() => null);
 
-        // Si el modelo estaba memorizado y ahora devuelve 404, limpiar memoria y pasar al siguiente
-        if (status === 404 || lowErr.includes("no longer available") || lowErr.includes("not found")) {
-          localStorage.removeItem(GEMINI_RESOLVED_MODEL_KEY);
-          lastErr = new Error(errMsg);
-          continue;
-        }
+        if (!res.ok) {
+          const errMsg = data?.error?.message || `HTTP ${res.status}`;
+          const lowErr = errMsg.toLowerCase();
+          const status = res.status;
 
-        // Si es 429 (límite por minuto del plan gratuito) o 503 (pico de carga), esperar 3.5s y hacer UN único reintento suave en lite
-        if (status === 429 || status === 503) {
-          lastErr = new Error(
-            status === 429
-              ? "Límite temporal por minuto de Google AI Studio alcanzado (espera unos segundos y pulsa Reintentar)."
-              : "Servidor de Google AI Studio ocupado temporalmente (503). Pulsa Reintentar en unos segundos.",
-          );
-          if (i === 0) {
-            await sleep(3200);
+          if (status === 401 || lowErr.includes("api key not valid") || lowErr.includes("api_key_invalid")) {
+            const invalid = new Error("La API Key de Google AI Studio no es válida. Revísala en Configuración.");
+            invalid.isInvalidKey = true;
+            throw invalid;
+          }
+
+          // Si dio 400 por thinkingConfig en un modelo concreto, reintentar sin thinkingConfig (variante v=1)
+          if (status === 400 && v === 0 && lowErr.includes("thinking")) {
+            lastErr = new Error(errMsg);
             continue;
           }
-          break; // No quemar más peticiones si la cuota por minuto está llena
+
+          // Si dio 404 (modelo no encontrado), consultar en vivo ListModels si aún no se había hecho y pasar al modelo real
+          if (status === 404 || lowErr.includes("not found") || lowErr.includes("no longer available")) {
+            localStorage.removeItem(GEMINI_RESOLVED_MODEL_KEY);
+            if (!didRefreshDiscoveryOn404) {
+              didRefreshDiscoveryOn404 = true;
+              const live = await discoverLiveGeminiModels(apiKey, true);
+              for (const lm of live.slice(0, 3)) {
+                if (!candidates.includes(lm)) candidates.push(lm);
+              }
+            }
+            lastErr = new Error(errMsg);
+            moveNextModel = true;
+            break;
+          }
+
+          // Si dio 429 (cuota por minuto de ese modelo concreto, ej. 3.8-flash agotó RPM), probar el siguiente modelo disponible (ej. 4-hydrogen o 3.5-flash-lite tienen cubos separados!) tras breve pausa
+          if (status === 429 || status === 503) {
+            lastErr = new Error(
+              status === 429
+                ? "Límite por minuto alcanzado en Google AI Studio. Espera 15-20 segundos y pulsa Reintentar."
+                : "Servidor de Google AI Studio saturado temporalmente (503). Pulsa Reintentar en unos segundos.",
+            );
+            await sleep(1600);
+            moveNextModel = true;
+            break;
+          }
+
+          lastErr = new Error(errMsg);
+          moveNextModel = true;
+          break;
         }
 
-        lastErr = new Error(errMsg);
-        continue;
+        const parts = (data?.candidates?.[0]?.content?.parts || []).filter((p) => !p?.thought);
+        const combinedText = parts.map((p) => p?.text || "").join("\n").trim();
+        const parsed = extractOrRepairJson(combinedText);
+        if (parsed && typeof parsed === "object") {
+          setRememberedWorkingModel(model);
+          return { parsed, model, grounded: useSearchGrounding };
+        }
+        lastErr = new Error("La respuesta de la API no contenía un JSON completo.");
+        moveNextModel = true;
+        break;
+      } catch (err) {
+        clearTimeout(timer);
+        if (err?.isInvalidKey) throw err;
+        lastErr = err;
+        moveNextModel = true;
+        break;
       }
-
-      const parts = (data?.candidates?.[0]?.content?.parts || []).filter((p) => !p?.thought);
-      const combinedText = parts.map((p) => p?.text || "").join("\n").trim();
-      const parsed = extractOrRepairJson(combinedText);
-      if (parsed && typeof parsed === "object") {
-        setRememberedWorkingModel(model);
-        return { parsed, model, grounded: useSearchGrounding };
-      }
-      lastErr = new Error("La respuesta no pudo interpretarse como JSON completo.");
-    } catch (err) {
-      clearTimeout(timer);
-      if (err?.isInvalidKey) throw err;
-      lastErr = err;
     }
+
+    if (moveNextModel) continue;
   }
 
-  throw lastErr || new Error("No se pudo conectar con Google AI Studio.");
+  throw lastErr || new Error("No se pudo obtener respuesta de Google AI Studio.");
 }
 
 export async function verifyGeminiApiKey(explicitKey) {
-  cachedDynamicModels = null;
+  cachedDiscoveredModels = null;
   const { parsed, model } = await callGeminiSinglePass(
-    '{"ok":true} -> Devuelve exactamente ese objeto JSON.',
-    { useSearchGrounding: false, explicitKey, timeoutMs: 14000, forceDiscovery: true },
+    'Devuelve únicamente este objeto JSON exacto: {"ok": true}',
+    { useSearchGrounding: false, explicitKey, timeoutMs: 15000, forceDiscovery: true },
   );
   if (!parsed) throw new Error("Respuesta inesperada al verificar la clave.");
   return model;
 }
 
-/**
- * Construye variantes flexibles del nombre del juego (con ":", "-", sin puntuación, sin subtítulo o sin paréntesis)
- * para que la IA identifique siempre el juego exacto aunque Eliteguías lo escriba distinto.
- */
 export function buildFlexibleTitleAliases(rawTitle = "") {
   const base = String(rawTitle || "")
     .replace(/\s*\((?:19|20)\d{2}\)\s*/g, " ")
@@ -323,11 +376,6 @@ export function buildFlexibleTitleAliases(rawTitle = "") {
   ).slice(0, 4);
 }
 
-/**
- * Obtiene en UNA SOLA llamada rápida y compacta los trofeos oficiales de PlayStation en español.
- * Usa deduplicación en vuelo para evitar llamadas duplicadas y solo activa Google Search si el modelo
- * declara desconocer un lanzamiento muy reciente (reduciendo un ~80 % el gasto de cuota).
- */
 export async function fetchTrophiesViaGeminiAi(
   gameTitle,
   platformHint = "PS5",
@@ -345,20 +393,20 @@ export async function fetchTrophiesViaGeminiAi(
 
   const task = (async () => {
     const aliases = buildFlexibleTitleAliases(cleanTitle);
-    const aliasLine = aliases.length > 1 ? ` (también escrito como: ${aliases.slice(1).join(" / ")})` : "";
+    const aliasLine = aliases.length > 1 ? ` (también conocido como: ${aliases.slice(1).join(" / ")})` : "";
     const hintNote =
       existingPartialNames.length > 0
         ? `\nUsa estos nombres oficiales en español ya confirmados: ${existingPartialNames.slice(0, 55).join(", ")}.`
         : "";
 
     const prompt = `Devuelve el listado COMPLETO de trofeos oficiales de PlayStation (${platformHint || "PS5/PS4"}) en ESPAÑOL del juego base "${aliases[0] || cleanTitle}"${aliasLine}.
-Nota: ignora diferencias de puntuación como ":", "-", paréntesis o mayúsculas en el título; identifica el videojuego correspondiente en PlayStation (sin DLCs/expansiones, solo el juego principal con su Platino).${hintNote}
+Nota: ignora diferencias de puntuación como ":", "-", paréntesis o mayúsculas en el título; identifica el videojuego correspondiente en PlayStation (solo juego base principal con su Platino, sin DLCs).${hintNote}
 
 Reglas estrictas:
 1. Nombres ("name"), descripción oficial corta ("requirement") y consejo breve de 1-2 frases para lograrlo ("howTo") en ESPAÑOL.
 2. "grade" solo puede ser: "platinum", "gold", "silver", "bronze".
 3. "tags": incluye "Perdible" si se puede perder, "Online" si requiere multijugador, "Historia" si es automático de la historia.
-4. Si el juego NO existe en consolas PlayStation, devuelve {"notOnPlayStation": true}. Si es un lanzamiento muy nuevo cuyos trofeos desconoces sin buscar en internet, devuelve {"needsWebSearch": true}.
+4. Si el juego NO existe en consolas PlayStation, devuelve {"notOnPlayStation": true}. Si es un lanzamiento reciente cuyos trofeos desconoces sin buscar en la web, devuelve {"needsWebSearch": true}.
 
 Responde SOLO este JSON válido compacto:
 {
@@ -386,22 +434,21 @@ Responde SOLO este JSON válido compacto:
   ]
 }`;
 
-    // Si es un juego de 2025-2027, activar búsqueda directamente; para juegos <= 2024 usar modo JSON directo ultrarrápido (0 cuota de Search!)
     const preferDirectFirst = !releaseYearHint || Number(releaseYearHint) <= 2024;
 
     let res = await callGeminiSinglePass(prompt, {
       useSearchGrounding: !preferDirectFirst,
-      timeoutMs: 42000,
+      timeoutMs: 45000,
     });
 
-    // Si en modo directo el modelo indicó que necesita búsqueda web o devolvió vacío, hacer 1 única consulta con Google Search
     if (
       preferDirectFirst &&
-      (res?.parsed?.needsWebSearch || (!res?.parsed?.notOnPlayStation && (!res?.parsed?.trophies || res.parsed.trophies.length < 3)))
+      (res?.parsed?.needsWebSearch ||
+        (!res?.parsed?.notOnPlayStation && (!res?.parsed?.trophies || res.parsed.trophies.length < 3)))
     ) {
       res = await callGeminiSinglePass(prompt, {
         useSearchGrounding: true,
-        timeoutMs: 45000,
+        timeoutMs: 48000,
       });
     }
 
@@ -425,10 +472,6 @@ Responde SOLO este JSON válido compacto:
   }
 }
 
-/**
- * Solo se invoca si las 3 fuentes gratuitas (Wikidata, Steam y Wikipedia) dejaron vacío
- * algún dato técnico esencial, con deduplicación estricta en vuelo para no gastar cuota.
- */
 export async function fetchMissingMetadataViaGeminiAi(gameTitle) {
   if (!hasGeminiApiKey() || !gameTitle) return null;
   const clean = gameTitle.trim();
@@ -448,7 +491,7 @@ JSON exacto:
     try {
       const { parsed } = await callGeminiSinglePass(prompt, {
         useSearchGrounding: false,
-        timeoutMs: 16000,
+        timeoutMs: 18000,
       });
       return parsed && typeof parsed === "object" ? parsed : null;
     } catch {

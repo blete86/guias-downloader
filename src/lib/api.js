@@ -733,7 +733,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     ...current,
     original_title: current.original_title || baseGame.title,
     extras_loaded: true,
-    extras_version: 8,
+    extras_version: 9,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
@@ -1008,11 +1008,23 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
   const cached = mode === "full_reset" ? null : await getCachedTrophies(game.url);
   const cachedData = cached?.data?.trophies?.length ? cached.data : null;
 
-  if (mode === "cached" && cachedData) {
+  const wasInterruptedPartial =
+    Boolean(cachedData) &&
+    (Boolean(cachedData.partialLoading) ||
+      (!cachedData.completedAllBatches &&
+        Number(cachedData.expectedTotalTrophies) > cachedData.trophies.length));
+
+  if (mode === "cached" && cachedData && !wasInterruptedPartial) {
     return cachedData;
   }
 
-  // En modo "missing_only": comprobar si ya tenemos TODOS los trofeos esperados y TODAS las filas de Datos del Platino
+  if (wasInterruptedPartial && mode === "cached") {
+    onPartialData?.(cachedData);
+  }
+
+  const effectiveExistingData =
+    mode === "missing_only" || (mode === "cached" && wasInterruptedPartial) ? cachedData : null;
+
   if (mode === "missing_only" && cachedData) {
     const haveCount = cachedData.trophies.length;
     const expected = Number(cachedData.expectedTotalTrophies) || 0;
@@ -1020,52 +1032,75 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
     const missingTrophyCount = expected > haveCount;
 
     if (!missingTrophyCount && !hasMissingSpecs) {
-      // Todos los trofeos y Datos del Platino están completos: solo completar iconos de PlayStation que falten
-      if (!cachedData.iconsResolved) {
-        const withIcons = await enrichCachedTrophiesIconsInBackground(game, cachedData);
+      const cleanComplete = { ...cachedData, partialLoading: false, completedAllBatches: true };
+      if (cachedData.partialLoading) {
+        await saveCachedTrophies(game.url, cleanComplete);
+      }
+      if (!cleanComplete.iconsResolved) {
+        const withIcons = await enrichCachedTrophiesIconsInBackground(game, cleanComplete);
         if (withIcons) return withIcons;
       }
-      return cachedData;
+      return cleanComplete;
     }
   }
 
   const handlePartial = (partial) => {
     if (partial?.trophies?.length) {
-      saveCachedTrophies(game.url, partial).catch(() => {});
+      saveCachedTrophies(game.url, { ...partial, partialLoading: Boolean(partial.partialLoading) }).catch(() => {});
       onPartialData?.(partial);
     }
   };
 
   let data = null;
-  if (game.custom_trophies_query) {
-    data = await fetchTrofeosPsnByCustomInput(game.custom_trophies_query, game.platform || "", {
-      hltbData: game.hltb || null,
-      gameObj: game,
-      existingData: mode === "missing_only" ? cachedData : null,
-      onPartialData: handlePartial,
-    });
-  } else {
-    data = await fetchTrofeosPsnGuide(
-      game.title || game.name || "",
-      game.platform || "",
-      game.english_title || "",
-      Boolean(game.is_catalog_only),
-      {
+  try {
+    if (game.custom_trophies_query) {
+      data = await fetchTrofeosPsnByCustomInput(game.custom_trophies_query, game.platform || "", {
         hltbData: game.hltb || null,
         gameObj: game,
-        existingData: mode === "missing_only" ? cachedData : null,
+        existingData: effectiveExistingData,
         onPartialData: handlePartial,
-      },
-    );
+      });
+    } else {
+      data = await fetchTrofeosPsnGuide(
+        game.title || game.name || "",
+        game.platform || "",
+        game.english_title || "",
+        Boolean(game.is_catalog_only),
+        {
+          hltbData: game.hltb || null,
+          gameObj: game,
+          existingData: effectiveExistingData,
+          onPartialData: handlePartial,
+        },
+      );
+    }
+  } catch (err) {
+    if (cachedData) {
+      const settledFallback = { ...cachedData, partialLoading: false };
+      await saveCachedTrophies(game.url, settledFallback).catch(() => {});
+      return settledFallback;
+    }
+    throw err;
   }
 
   if (data && data.trophies?.length) {
-    await saveCachedTrophies(game.url, data);
+    const finalClean = {
+      ...data,
+      partialLoading: false,
+      completedAllBatches: (Number(data.expectedTotalTrophies) || 0) <= data.trophies.length,
+    };
+    await saveCachedTrophies(game.url, finalClean);
     scheduleAutoCloudSync();
-    return data;
+    return finalClean;
   }
 
-  return cachedData;
+  if (cachedData) {
+    const settledFallback = { ...cachedData, partialLoading: false };
+    await saveCachedTrophies(game.url, settledFallback).catch(() => {});
+    return settledFallback;
+  }
+
+  return null;
 }
 
 

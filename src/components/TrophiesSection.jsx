@@ -358,7 +358,7 @@ export default function TrophiesSection({
     return () => {
       cancelled = true;
     };
-  }, [game?.url, game?.english_title, game?.custom_trophies_query, aiReady, fullRefreshRev]);
+  }, [game?.url, game?.custom_trophies_query, aiReady, fullRefreshRev]);
 
   // Botón inferior "Actualizar" de Trofeos: completa ÚNICAMENTE lo que falte (trofeos restantes, Datos del Platino "--" o iconos) sin tocar lo que ya está bien
   const handleUpdateMissingOnly = async () => {

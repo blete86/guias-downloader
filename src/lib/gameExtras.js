@@ -1525,19 +1525,59 @@ export async function resolveHltbByCustomInput(customInput) {
 }
 
 
-// =================== 9 IMÁGENES DE GAMEPLAY (NUNCA ELITEGUÍAS NI PROMOS)
+// =================== 9 IMÁGENES DE GAMEPLAY REALES Y VERIFICADAS DEL JUEGO
 
 const NON_GAMEPLAY_IMAGE_RE =
-  /(?:ytimg\.com|youtube\.com|youtu\.be|dailymotion\.com|twitch\.tv|tiktok\.com|maxresdefault|hqdefault|hq720|sddefault|mqdefault|\bthumb(?:nail)?s?\b|\bcover\b|box[-_]?art|packshot|capsule|header\.jpg|library_600x900|library_hero|logo|icon|avatar|banner|poster|key[-_]?art|wallpaper|promo|promotional|caratula|portada|merch|edition|preorder|pre-order|soundtrack|\bost\b|amazon\.|ebay\.|walmart\.|gamestop\.|todocoleccion|vinted|wallapop|eliteguias\.com|esrb|pegi|usk[-_])/i;
+  /(?:ytimg\.com|youtube\.com|youtu\.be|dailymotion\.com|twitch\.tv|tiktok\.com|pinterest\.|shutterstock\.|freepik\.|unsplash\.|pexels\.|pixabay\.|istockphoto\.|gettyimages\.|wikimedia\.org\/wikipedia\/commons\/thumb\/[^/]+\/[^/]+\/(?:Logo|Icon)|maxresdefault|hqdefault|hq720|sddefault|mqdefault|\bthumb(?:nail)?s?\b|\bcover\b|box[-_]?art|packshot|capsule|header\.jpg|library_600x900|library_hero|logo|icon|avatar|banner|poster|key[-_]?art|wallpaper|promo|promotional|caratula|portada|merch|edition|preorder|pre-order|soundtrack|\bost\b|amazon\.|ebay\.|walmart\.|gamestop\.|todocoleccion|vinted|wallapop|eliteguias\.com|esrb|pegi|usk[-_])/i;
+
+const BAD_TITLE_OVERLAY_RE =
+  /(?:youtube|youtuber|part\s*\d+|parte\s*\d+|#\s*\d+|ep\.?\s*\d+|episodio|episode|full\s*game|juego\s*completo|walkthrough|playthrough|let'?s\s*play|directo|stream|reacci[óo]n|reaction|box\s*art|cover\s*art|official\s*cover|portada|car[áa]tula|logo|wallpaper|fondo\s+de\s+pantalla|poster|unboxing|merch|thumbnail|miniatura|chatgpt|ai\s+generated|google\s+images|seo|stock\s+photo)/i;
+
+// Dominios de prensa y portales de videojuegos de alta fiabilidad para priorizar capturas reales de partida
+const TRUSTED_GAMING_MEDIA_RE =
+  /(?:playstation\.com|xbox\.com|nintendo\.com|steampowered\.com|steamstatic\.com|gog\.com|gog-statics\.com|rockstargames\.com|ign\.com|IGNimgs\.com|eurogamer\.|gamer-network\.net|vandal\.elespanol\.com|3djuegos\.com|hobbyconsolas\.com|meristation\.com|gamespot\.com|polygon\.com|kotaku\.com|pushsquare\.com|purexbox\.com|nintendolife\.com|gematsu\.com|gamerant\.com|ScreenRant\.com|pcgamer\.com|gamesradar\.com|mos\.cms\.futurecdn\.net|destructoid\.com|siliconera\.com|rpgsite\.net|wccftech\.com|dsogaming\.com|videogameschronicle\.com|mp1st\.com)/i;
 
 function isCleanGameplayUrl(url, titleHint = "") {
   if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
   if (/\.(?:svg|gif)(?:\?|$)/i.test(url)) return false;
   if (NON_GAMEPLAY_IMAGE_RE.test(url)) return false;
-  if (titleHint && /(?:youtube|part\s*1|parte\s*1|#\s*1|episodio|episode|full\s*game|walkthrough|let'?s\s*play|directo|stream|reacci[óo]n|box\s*art|cover\s*art|official\s*cover|portada|car[áa]tula|logo|wallpaper|poster|unboxing|merch|thumbnail|miniatura)/i.test(titleHint)) {
-    return false;
-  }
+  if (titleHint && BAD_TITLE_OVERLAY_RE.test(titleHint)) return false;
   return true;
+}
+
+/**
+ * Verifica rigurosamente que una imagen encontrada en la web pertenezca DE VERDAD al videojuego buscado
+ * (evitando imágenes genéricas de Bing como "ChatGPT Images", paisajes o de otro juego distinto como "Astro's Playroom" en vez de "Astro Bot").
+ */
+function imageContextMatchesTargetGame(gameTitleVariants, contextText) {
+  const normCtx = normalize(contextText || "");
+  if (!normCtx || normCtx.length < 3) return false;
+  const ctxTokens = tokenizeGameTitle(contextText, { dropConnectors: true });
+
+  for (const variant of gameTitleVariants) {
+    const reqNums = extractNumeralTokens(variant);
+    const candNums = extractNumeralTokens(contextText);
+    // Si el juego tiene un número de entrega (ej. GTA VI = 6, Witcher 3 = 3), exigir que ese número esté presente en el contexto de la imagen!
+    if (reqNums.length > 0 && !reqNums.every((n) => candNums.includes(n))) {
+      continue;
+    }
+
+    const baseToks = tokenizeGameTitle(variant, { dropConnectors: true }).filter((t) => !/^\d+$/.test(t));
+    if (baseToks.length === 0) continue;
+
+    // Evitar confusión conocida "Astro Bot" vs "Astro's Playroom"
+    if (baseToks.includes("astro") && baseToks.includes("bot") && !baseToks.includes("playroom")) {
+      if (ctxTokens.includes("playroom")) continue;
+    }
+
+    const matched = baseToks.filter((bt) =>
+      ctxTokens.some((ct) => ct === bt || (bt.length >= 4 && (ct.startsWith(bt) || bt.startsWith(ct)))),
+    );
+    if (matched.length >= Math.ceil(baseToks.length * 0.75)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function canonicalImageKey(url) {
@@ -1558,16 +1598,15 @@ async function fetchGogGameplayScreenshots(queryTitle, targetYear) {
     const products = data?.products || [];
     for (const prod of products) {
       const pYear = extractYear(prod.releaseDate || "");
-      if (!isCompatibleGameEdition(queryTitle, targetYear, prod.title || "", pYear ? [pYear] : [], { allowVerifiedYearOverride: true })) {
+      if (
+        !isCompatibleGameEdition(queryTitle, targetYear, prod.title || "", pYear ? [pYear] : [], {
+          allowVerifiedYearOverride: true,
+        })
+      ) {
         continue;
       }
       const shots = (prod.screenshots || [])
-        .map((s) => {
-          if (typeof s !== "string") return "";
-          return s.includes("{formatter}")
-            ? s.replace("{formatter}", "ggvgl_2x")
-            : s;
-        })
+        .map((s) => (typeof s === "string" ? (s.includes("{formatter}") ? s.replace("{formatter}", "ggvgl_2x") : s) : ""))
         .filter((u) => isCleanGameplayUrl(u));
       if (shots.length > 0) return shots;
     }
@@ -1577,15 +1616,68 @@ async function fetchGogGameplayScreenshots(queryTitle, targetYear) {
   return [];
 }
 
-async function fetchBingWidescreenGameplayScreenshots(searchQuery) {
-  if (!searchQuery) return [];
+/**
+ * Extrae imágenes horizontales de partida directamente de los artículos de Wikipedia (EN/ES) del juego si existen.
+ */
+async function fetchWikipediaArticleScreenshots(wdInfo) {
   const out = [];
+  const candidates = [
+    wdInfo?.enwikiTitle ? ["en", wdInfo.enwikiTitle] : null,
+    wdInfo?.eswikiTitle ? ["es", wdInfo.eswikiTitle] : null,
+  ].filter(Boolean);
+
+  for (const [lang, title] of candidates) {
+    try {
+      const apiUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(
+        title,
+      )}&prop=images&imlimit=20&format=json&origin=*`;
+      const res = await fetch(apiUrl, { signal: AbortSignal.timeout(4500) });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const pages = Object.values(data?.query?.pages || {});
+      const imgTitles = (pages[0]?.images || [])
+        .map((im) => im?.title || "")
+        .filter(
+          (t) =>
+            /\.(?:jpg|jpeg|png|webp)$/i.test(t) &&
+            !/\b(?:logo|cover|box|packshot|icon|symbol|flag|commons-logo|wiki|folder|star|padlock|question)\b/i.test(t),
+        );
+
+      if (!imgTitles.length) continue;
+
+      const infoUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&titles=${encodeURIComponent(
+        imgTitles.slice(0, 12).join("|"),
+      )}&prop=imageinfo&iiprop=url|size&format=json&origin=*`;
+      const infoRes = await fetch(infoUrl, { signal: AbortSignal.timeout(4500) });
+      if (!infoRes.ok) continue;
+      const infoData = await infoRes.json();
+      for (const p of Object.values(infoData?.query?.pages || {})) {
+        const ii = p?.imageinfo?.[0];
+        if (!ii?.url) continue;
+        // Exigir formato horizontal panorámico real (ancho > alto * 1.25 y ancho >= 500px)
+        if ((ii.width || 0) >= 500 && (ii.height || 0) > 0 && ii.width > ii.height * 1.25) {
+          if (isCleanGameplayUrl(ii.url, p?.title || "")) {
+            out.push(ii.url);
+          }
+        }
+      }
+    } catch {
+      // opcional
+    }
+  }
+  return out;
+}
+
+async function fetchVerifiedBingGameplayScreenshots(searchQuery, validTitleVariants) {
+  if (!searchQuery) return [];
+  const trusted = [];
+  const general = [];
+
   try {
-    // filterui:aspect-wide fuerza formato horizontal 16:9 de captura de partida
     const bingUrl = `https://www.bing.com/images/search?q=${encodeURIComponent(
       searchQuery,
     )}&qft=+filterui:aspect-wide+filterui:imagesize-large&form=IRFLTR`;
-    const html = await fetchExternalResource(bingUrl, { timeoutMs: 9000, allowShort: false });
+    const html = await fetchExternalResource(bingUrl, { timeoutMs: 8500, allowShort: false });
     const doc = new DOMParser().parseFromString(html, "text/html");
 
     for (const a of doc.querySelectorAll("a.iusc[m]")) {
@@ -1593,49 +1685,54 @@ async function fetchBingWidescreenGameplayScreenshots(searchQuery) {
         const meta = JSON.parse(a.getAttribute("m") || "{}");
         const murl = meta.murl || "";
         const turl = meta.turl || "";
+        const purl = meta.purl || "";
         const titleHint = `${meta.t || ""} ${meta.desc || ""}`;
-        if (!isCleanGameplayUrl(murl, titleHint)) continue;
 
-        // Usar wsrv.nl sobre la imagen original con respaldo a turl de Bing CDN para evitar enlaces caídos o bloqueos hotlink
+        // 1) Descartar miniaturas de YouTube, portadas, logos o SEO basura
+        if (!isCleanGameplayUrl(murl, `${titleHint} ${purl}`)) continue;
+
+        // 2) VERIFICACIÓN OBLIGATORIA DE JUEGO: el título/URL de la página o imagen DEBE coincidir con el juego buscado!
+        if (!imageContextMatchesTargetGame(validTitleVariants, `${titleHint} ${purl} ${murl}`)) {
+          continue;
+        }
+
         const safeFull = turl
           ? `https://wsrv.nl/?url=${encodeURIComponent(murl)}&w=1280&output=webp&q=86&default=${encodeURIComponent(turl)}`
           : `https://wsrv.nl/?url=${encodeURIComponent(murl)}&w=1280&output=webp&q=86`;
 
-        out.push({ key: canonicalImageKey(murl), url: safeFull });
+        const entry = { key: canonicalImageKey(murl), url: safeFull };
+        if (TRUSTED_GAMING_MEDIA_RE.test(`${murl} ${purl}`)) {
+          trusted.push(entry);
+        } else {
+          general.push(entry);
+        }
       } catch {
         // continuar
       }
-      if (out.length >= 18) break;
-    }
-
-    // Fallback por regex si Bing sirvió HTML escapado sin nodos a.iusc estándar
-    if (out.length === 0) {
-      const matches = [...html.matchAll(/murl(?:&quot;|")\s*:\s*(?:&quot;|")(https?:\/\/[^"&]+)(?:&quot;|")/gi)];
-      for (const m of matches) {
-        const rawUrl = m[1].replace(/\\u002f/gi, "/");
-        if (!isCleanGameplayUrl(rawUrl)) continue;
-        out.push({
-          key: canonicalImageKey(rawUrl),
-          url: `https://wsrv.nl/?url=${encodeURIComponent(rawUrl)}&w=1280&output=webp&q=86`,
-        });
-        if (out.length >= 18) break;
-      }
+      if (trusted.length >= 12) break;
     }
   } catch {
     // ignore
   }
-  return out;
+
+  return [...trusted, ...general];
 }
 
 /**
- * Obtiene SIEMPRE 9 imágenes horizontales de estilo Gameplay para cualquier juego (con o sin guía),
- * sin usar nunca Eliteguías y descartando portadas, logos o imágenes promocionales.
+ * Obtiene hasta 9 imágenes horizontales reales del juego en acción para cualquier título (con o sin guía),
+ * verificando siempre la correspondencia exacta con el juego y excluyendo YouTube, portadas y resultados ajenos.
  */
 export async function resolveGameplayScreenshots(baseGame, wdInfo = null, targetCount = 9) {
   const rawTitle = baseGame?.title || "";
   const targetYear = extractYear(rawTitle) || extractYear(baseGame?.release || "");
   const variants = cleanGameTitleVariants(rawTitle);
   const preferredEn = wdInfo?.englishTitle || variants[0] || rawTitle;
+
+  // Incluir también siglas reconocidas si el título original las traía entre paréntesis, ej. "Grand Theft Auto VI (GTA VI)" -> "GTA 6" / "GTA VI"
+  const acronymMatch = rawTitle.match(/\(([A-Z0-9\s]{3,12})\)/);
+  const validTitleVariants = Array.from(
+    new Set([preferredEn, ...variants, acronymMatch ? acronymMatch[1].trim() : ""].filter(Boolean)),
+  );
 
   const collected = [];
   const seenKeys = new Set();
@@ -1681,62 +1778,65 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
 
   if (collected.length >= targetCount) return collected.slice(0, targetCount);
 
-  // 3) Búsqueda panorámica de capturas de partida reales (cubre exclusivos de Nintendo Switch, PS5, PS4, clásicos y juegos sin guía)
-  // 2.5) Galería oficial de capturas in-game de PlayStation Store (ideal para exclusivos como Astro Bot, Demon's Souls, Bloodborne, Gran Turismo...)
-  if (collected.length < targetCount) {
-    try {
-      const psSearchUrl = `https://store.playstation.com/es-es/search/${encodeURIComponent(preferredEn)}`;
-      const psSearchHtml = await fetchExternalResource(psSearchUrl, { timeoutMs: 7000, allowShort: false });
-      const conceptMatches = [
-        ...psSearchHtml.matchAll(/\/(?:es-es|en-us)\/(?:concept|product)\/[A-Za-z0-9_-]+/gi),
-      ].map((m) => `https://store.playstation.com${m[0]}`);
-      const uniquePsPages = Array.from(new Set(conceptMatches)).slice(0, 2);
+  // 3) Galería oficial de capturas SCREENSHOT de PlayStation Store (exclusivos de PS5/PS4 como Astro Bot o GTA VI)
+  try {
+    const psSearchUrl = `https://store.playstation.com/es-es/search/${encodeURIComponent(preferredEn)}`;
+    const psSearchHtml = await fetchExternalResource(psSearchUrl, { timeoutMs: 7000, allowShort: false });
+    const conceptMatches = [
+      ...psSearchHtml.matchAll(/\/(?:es-es|en-us)\/(?:concept|product)\/[A-Za-z0-9_-]+/gi),
+    ].map((m) => `https://store.playstation.com${m[0]}`);
+    const uniquePsPages = Array.from(new Set(conceptMatches)).slice(0, 3);
 
-      for (const pUrl of uniquePsPages) {
-        if (collected.length >= targetCount) break;
-        const pHtml = await fetchExternalResource(pUrl, { timeoutMs: 7500, allowShort: false });
-        const docTitle = (pHtml.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim();
-        if (
-          docTitle &&
-          !isCompatibleGameEdition(preferredEn, targetYear, docTitle.replace(/\s*[-|].*$/, ""), [], {
-            allowVerifiedYearOverride: true,
-          })
-        ) {
-          continue;
-        }
-        // Extraer únicamente objetos SCREENSHOT oficiales del JSON de medios de PlayStation Store (descartando MASTER, PORTRAIT, LOGO, HERO)
-        const mediaBlocks = [
-          ...pHtml.matchAll(/"role"\s*:\s*"SCREENSHOT"[\s\S]{0,260}?"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"/gi),
-          ...pHtml.matchAll(/"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"[\s\S]{0,180}?"role"\s*:\s*"SCREENSHOT"/gi),
-        ];
-        for (const mb of mediaBlocks) {
-          const cleanPsImg = mb[1].replace(/\\u002F/gi, "/");
-          addCandidate(cleanPsImg);
-          if (collected.length >= targetCount) break;
-        }
+    for (const pUrl of uniquePsPages) {
+      if (collected.length >= targetCount) break;
+      const pHtml = await fetchExternalResource(pUrl, { timeoutMs: 7500, allowShort: false });
+      const docTitle = (pHtml.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim();
+      if (
+        docTitle &&
+        !isCompatibleGameEdition(preferredEn, targetYear, docTitle.replace(/\s*[-|].*$/, ""), [], {
+          allowVerifiedYearOverride: true,
+        })
+      ) {
+        continue;
       }
-    } catch {
-      // continuar con búsqueda de capturas de análisis/prensa
+      const mediaBlocks = [
+        ...pHtml.matchAll(
+          /"role"\s*:\s*"SCREENSHOT"[\s\S]{0,260}?"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"/gi,
+        ),
+        ...pHtml.matchAll(
+          /"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"[\s\S]{0,180}?"role"\s*:\s*"SCREENSHOT"/gi,
+        ),
+      ];
+      for (const mb of mediaBlocks) {
+        addCandidate(mb[1].replace(/\\u002F/gi, "/"));
+        if (collected.length >= targetCount) break;
+      }
     }
+  } catch {
+    // continuar
   }
 
   if (collected.length >= targetCount) return collected.slice(0, targetCount);
 
-  // 3) Búsqueda panorámica de capturas reales del juego en movimiento (análisis y galerías de prensa),
-  // EXCLUYENDO expresamente YouTube (ytimg.com / youtube.com), miniaturas con texto ("Part 1", "Full Game") y portadas!
-  const yearTag = targetYear ? ` ${targetYear}` : "";
-  const queries = Array.from(
-    new Set([
-      `"${preferredEn}"${yearTag} review screenshot -site:youtube.com -site:ytimg.com -cover -boxart -poster -logo -thumbnail -"part 1"`,
-      `"${preferredEn}" in-game screenshot gallery -site:youtube.com -site:ytimg.com -wallpaper -cover -"full game"`,
-      `"${preferredEn}" análisis captura juego -site:youtube.com -site:ytimg.com -portada -caratula -"parte 1"`,
-      `${preferredEn} screenshot press kit -youtube -cover -logo`,
-    ].filter(Boolean)),
-  );
+  // 4) Capturas in-game verificadas del artículo de Wikipedia (EN/ES)
+  const wikiShots = await fetchWikipediaArticleScreenshots(wdInfo);
+  for (const ws of wikiShots) {
+    addCandidate(ws);
+  }
 
-  for (const q of queries) {
+  if (collected.length >= targetCount) return collected.slice(0, targetCount);
+
+  // 5) Búsqueda limpia (SIN operadores negativos que rompen Bing!) en prensa de videojuegos verificando el título en cada imagen
+  const yearTag = targetYear ? ` ${targetYear}` : "";
+  const cleanBingQueries = [
+    `"${preferredEn}"${yearTag} video game gameplay screenshot`,
+    `"${preferredEn}" review screenshots ign eurogamer vandal gamespot`,
+    `"${preferredEn}" ps5 gameplay screenshot`,
+  ];
+
+  for (const q of cleanBingQueries) {
     if (collected.length >= targetCount) break;
-    const bingShots = await fetchBingWidescreenGameplayScreenshots(q);
+    const bingShots = await fetchVerifiedBingGameplayScreenshots(q, validTitleVariants);
     for (const item of bingShots) {
       addCandidate(item.url, item.key);
       if (collected.length >= targetCount) break;

@@ -31,6 +31,8 @@ import {
   cleanNonFavoriteCache,
   clearCacheStores,
   clearSelectiveCache,
+  deleteSpecificGameData,
+  getAllStoredGamesList,
   getInfoRetentionDays,
   getStorageStats,
   purgeExpiredPlayingCaches,
@@ -68,6 +70,7 @@ import {
   runEncryptedCloudSync,
   saveCloudCredentials,
 } from "../lib/cloudSync";
+import { queryClient } from "../lib/queryClient";
 import { cn } from "../lib/utils";
 
 export const WORKER_SNIPPET = `/**
@@ -709,6 +712,19 @@ export default function StorageModal({
     recents: false,
   });
 
+  // Estado para Eliminar Datos o Ficha de un Juego Concreto elegido de un desplegable
+  const [storedGames, setStoredGames] = useState([]);
+  const [selectedGameUrl, setSelectedGameUrl] = useState("");
+  const [perGameOpts, setPerGameOpts] = useState({
+    images: true,
+    video: false,
+    trophies: false,
+    pdfs: false,
+    progress: false,
+    all: false,
+  });
+  const [perGameFeedback, setPerGameFeedback] = useState(null);
+
   // Estado de Backup JSON Local (Exportar / Importar)
   const [backupIncludeKeys, setBackupIncludeKeys] = useState(false);
   const [backupReplaceMode, setBackupReplaceMode] = useState(false);
@@ -741,8 +757,10 @@ export default function StorageModal({
     refreshLocalInputs();
     // 2) Después calcular estadísticas de memoria IndexedDB
     await purgeExpiredPlayingCaches().catch(() => {});
-    const s = await getStorageStats();
+    const [s, gamesList] = await Promise.all([getStorageStats(), getAllStoredGamesList()]);
     setStats(s);
+    setStoredGames(gamesList);
+    setSelectedGameUrl((prev) => (prev && gamesList.some((g) => g.url === prev) ? prev : gamesList[0]?.url || ""));
     refreshLocalInputs();
   };
 
@@ -761,6 +779,7 @@ export default function StorageModal({
       setNvidiaFeedback(null);
       setSyncFeedback(null);
       setBackupFeedback(null);
+      setPerGameFeedback(null);
       setCopied(false);
       setConfirmResetAll(false);
       setShowCloudSecrets(false);
@@ -1066,6 +1085,61 @@ export default function StorageModal({
     }
   };
 
+  const handleDeleteSelectedGameParts = async () => {
+    if (!selectedGameUrl) {
+      setPerGameFeedback({ tone: "warn", text: "Selecciona primero un juego del desplegable." });
+      return;
+    }
+    const { images, video, trophies, pdfs, progress, all } = perGameOpts;
+    if (!all && !images && !video && !trophies && !pdfs && !progress) {
+      setPerGameFeedback({ tone: "warn", text: "Marca qué deseas borrar del juego seleccionado (Imágenes, Vídeo, Trofeos, Todo…)." });
+      return;
+    }
+
+    const targetInfo = storedGames.find((g) => g.url === selectedGameUrl);
+    const gameLabel = targetInfo?.title || "Juego seleccionado";
+
+    setBusy(true);
+    setPerGameFeedback(null);
+    try {
+      await deleteSpecificGameData(selectedGameUrl, {
+        clearImages: images,
+        clearVideo: video,
+        clearTrophies: trophies,
+        clearPdfs: pdfs,
+        clearProgress: progress,
+        deleteAll: all,
+      });
+      queryClient.invalidateQueries();
+      await loadAll();
+      onMemoryChanged?.();
+
+      const deletedParts = all
+        ? "ficha completa eliminada de la app"
+        : [
+            images ? "imágenes" : null,
+            video ? "vídeo" : null,
+            trophies ? "trofeos" : null,
+            pdfs ? "PDFs" : null,
+            progress ? "progreso" : null,
+          ]
+            .filter(Boolean)
+            .join(", ");
+
+      setPerGameFeedback({
+        tone: "ok",
+        text: `✅ «${gameLabel}»: ${deletedParts}.`,
+      });
+    } catch (err) {
+      setPerGameFeedback({
+        tone: "err",
+        text: err?.message || "No se pudieron eliminar los datos del juego seleccionado.",
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleExportJsonBackup = async () => {
     setBusy(true);
     setBackupFeedback(null);
@@ -1292,6 +1366,135 @@ export default function StorageModal({
                 Limpieza rápida
               </button>
             </div>
+          </div>
+
+          {/* Sub-sección para eliminar fichas o partes concretas de un juego elegido desde un desplegable */}
+          <div className="rounded-xl border border-rose-500/25 bg-[#0b111c]/90 p-3 space-y-2.5" data-testid="per-game-cleanup-panel">
+            <p className="text-[11px] font-mono2 font-bold uppercase tracking-wider text-rose-300">
+              Eliminar ficha o datos de un juego concreto ({storedGames.length} en la app):
+            </p>
+
+            {storedGames.length === 0 ? (
+              <p className="text-xs text-slate-400">Aún no hay fichas de juegos almacenadas en la memoria local.</p>
+            ) : (
+              <>
+                <select
+                  data-testid="per-game-select"
+                  value={selectedGameUrl}
+                  onChange={(e) => {
+                    setSelectedGameUrl(e.target.value);
+                    setPerGameFeedback(null);
+                  }}
+                  className="w-full rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs font-semibold text-slate-100 outline-none focus:border-cyan-400"
+                >
+                  {storedGames.map((g) => {
+                    const tags = [
+                      g.inPlaying ? "Jugando" : null,
+                      g.inFavorites ? "Favorito" : null,
+                      g.screenshotsCount > 0 ? `${g.screenshotsCount} img` : null,
+                      g.hasVideo ? "vídeo" : null,
+                      g.trophiesCount > 0 ? `${g.trophiesCount} trof.` : null,
+                      g.pdfsCount > 0 ? `${g.pdfsCount} PDF` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <option key={g.url} value={g.url}>
+                        {g.title}{tags ? ` (${tags})` : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs text-slate-300 pt-0.5">
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={perGameOpts.all}
+                      checked={perGameOpts.all || perGameOpts.images}
+                      onChange={(e) => setPerGameOpts((o) => ({ ...o, images: e.target.checked }))}
+                      className="h-4 w-4 rounded accent-rose-400"
+                    />
+                    <span>Imágenes</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={perGameOpts.all}
+                      checked={perGameOpts.all || perGameOpts.video}
+                      onChange={(e) => setPerGameOpts((o) => ({ ...o, video: e.target.checked }))}
+                      className="h-4 w-4 rounded accent-rose-400"
+                    />
+                    <span>Vídeo</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={perGameOpts.all}
+                      checked={perGameOpts.all || perGameOpts.trophies}
+                      onChange={(e) => setPerGameOpts((o) => ({ ...o, trophies: e.target.checked }))}
+                      className="h-4 w-4 rounded accent-rose-400"
+                    />
+                    <span>Trofeos</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={perGameOpts.all}
+                      checked={perGameOpts.all || perGameOpts.pdfs}
+                      onChange={(e) => setPerGameOpts((o) => ({ ...o, pdfs: e.target.checked }))}
+                      className="h-4 w-4 rounded accent-rose-400"
+                    />
+                    <span>Guías PDF</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      disabled={perGameOpts.all}
+                      checked={perGameOpts.all || perGameOpts.progress}
+                      onChange={(e) => setPerGameOpts((o) => ({ ...o, progress: e.target.checked }))}
+                      className="h-4 w-4 rounded accent-rose-400"
+                    />
+                    <span>Progreso</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none font-bold text-rose-300">
+                    <input
+                      type="checkbox"
+                      checked={perGameOpts.all}
+                      onChange={(e) => setPerGameOpts((o) => ({ ...o, all: e.target.checked }))}
+                      className="h-4 w-4 rounded accent-rose-500"
+                    />
+                    <span>Todo (Ficha entera)</span>
+                  </label>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="per-game-delete-button"
+                  disabled={busy || !selectedGameUrl}
+                  onClick={handleDeleteSelectedGameParts}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-rose-400/50 bg-rose-500/15 px-3.5 py-2 text-xs font-bold text-rose-200 hover:bg-rose-500/25 transition-colors disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-rose-300" />
+                  {perGameOpts.all ? "Eliminar ficha completa del juego elegido" : "Borrar elementos seleccionados de este juego"}
+                </button>
+              </>
+            )}
+
+            {perGameFeedback && (
+              <p
+                className={cn(
+                  "rounded-xl border px-3 py-2 text-xs",
+                  perGameFeedback.tone === "ok"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : perGameFeedback.tone === "err"
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                      : "border-amber-500/35 bg-amber-500/10 text-amber-300",
+                )}
+              >
+                {perGameFeedback.text}
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -1620,7 +1823,7 @@ export default function StorageModal({
           <div className="border-t border-cyan-500/15 pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-300">
-                <Sparkles className="h-3.5 w-3.5 text-sky-400" /> API Key de Mistral AI (Respaldo directo en Español)
+                <Sparkles className="h-3.5 w-3.5 text-sky-400" /> API Key de Mistral AI (Opcional — requiere plan activo en Mistral)
               </label>
               <a
                 href="https://console.mistral.ai/api-keys"

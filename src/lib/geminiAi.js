@@ -77,6 +77,7 @@ export const AI_PROVIDER_OPTIONS = [
 const liveCatalogCache = new Map();
 const inflightMap = new Map();
 const failedProvidersByGame = new Map();
+const providerCooldownUntil = new Map();
 
 function getCleanWorkerBase() {
   const raw = (getCustomProxy() || "").trim();
@@ -290,7 +291,10 @@ function selectProviderOrderForTask(gameKey, { releaseYear = null, expectedTotal
     idealOrder = ["groq", "gemini", "nvidia", "mistral"];
   }
 
-  const available = idealOrder.filter((p) => configured.includes(p));
+  const allConfiguredOrdered = idealOrder.filter((p) => configured.includes(p));
+  const nowTs = Date.now();
+  const nonCooled = allConfiguredOrdered.filter((p) => (providerCooldownUntil.get(p) || 0) <= nowTs);
+  const available = nonCooled.length > 0 ? nonCooled : allConfiguredOrdered;
 
   const failedSet = failedProvidersByGame.get(gameKey);
   if (!failedSet || failedSet.size === 0) return available;
@@ -545,6 +549,15 @@ async function callGeminiProvider(promptText, { useSearchGrounding = false, expl
         }
         if (res.status === 404 || /not found|no longer available/i.test(errMsg)) {
           clearRememberedModel("gemini");
+          lastErr = new Error(errMsg);
+          continue;
+        }
+        if (res.status === 429 || /exceeded your current quota|resource_exhausted|rate limit/i.test(errMsg)) {
+          // Si este modelo concreto agotó cuota por minuto/día, probar el siguiente modelo de Gemini (ej. 4-hydrogen o 3.5-flash-lite tienen cuota independiente!)
+          lastErr = new Error(
+            "Cuota temporal alcanzada en Google AI Studio (límite gratuito por minuto/día). Espera unos segundos o añade tu clave gratuita de Groq / NVIDIA en Configuración para salto automático.",
+          );
+          continue;
         }
         lastErr = new Error(errMsg);
         continue;
@@ -561,6 +574,9 @@ async function callGeminiProvider(promptText, { useSearchGrounding = false, expl
       clear();
       lastErr = normalizeAbortError(err, "Google AI Studio");
     }
+  }
+  if (/Cuota temporal alcanzada|quota|429/i.test(lastErr?.message || "")) {
+    providerCooldownUntil.set("gemini", Date.now() + 60 * 1000);
   }
   throw lastErr || new Error("No se pudo obtener respuesta de Google AI Studio.");
 }
@@ -710,11 +726,15 @@ async function callOpenAiCompatibleProvider(
           continue;
         }
 
-        // Caso especial Mistral (desde nov-2026 Mistral desactivó el uso gratuito de API en cuentas sin plan/facturación activa)
-        if (/not available in your subscription tier|subscription tier|billing/i.test(errStr)) {
+        // Caso especial Mistral ("You need a subscription to access this API" / "not available in your subscription tier")
+        if (/need a subscription|subscription to access|not available in your subscription tier|subscription tier|billing/i.test(errStr)) {
           subscriptionBlockedCount += 1;
+          providerCooldownUntil.set("mistral", Date.now() + 30 * 60 * 1000);
           lastErr = new Error(errStr);
-          continue;
+          break;
+        }
+        if (res.status === 429 || /rate limit|quota/i.test(errStr)) {
+          providerCooldownUntil.set(providerId, Date.now() + 45 * 1000);
         }
 
         lastErr = new Error(`${label}: ${errStr}`);
@@ -737,7 +757,7 @@ async function callOpenAiCompatibleProvider(
 
   if (providerId === "mistral" && subscriptionBlockedCount > 0) {
     throw new Error(
-      "Tu cuenta de Mistral indica «This model is not available in your subscription tier»: Mistral cerró recientemente su API gratuita sin plan activo en console.mistral.ai/billing. Puedes dejarla vacía y usar Google AI Studio, Groq y NVIDIA NIM (que sí son gratuitas).",
+      "Mistral AI ya no ofrece API gratuita sin suscripción/facturación activa («You need a subscription to access this API»). Puedes borrarla con la papelera: con Google AI Studio + Groq + NVIDIA NIM tienes 3 APIs gratuitas activas con salto automático.",
     );
   }
 
@@ -1009,7 +1029,6 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
 
         const pb = resBatch?.parsed;
         const incoming = Array.isArray(pb?.trophies) ? pb.trophies : [];
-        if (incoming.length === 0) break;
 
         const existingNormSet = new Set(
           accumulatedTrophies.map((t) =>
@@ -1032,20 +1051,27 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
           return true;
         });
 
-        if (genuinelyNew.length === 0) break;
+        if (genuinelyNew.length === 0) {
+          if (accumulatedTrophies.length < targetTotal - 2 && resBatch?.provider && safetyBatches < 5) {
+            recordProviderFailureForGame(effectiveGameKey, resBatch.provider);
+            continue;
+          }
+          break;
+        }
 
         accumulatedTrophies = [...accumulatedTrophies, ...genuinelyNew];
 
+        const stillMore = accumulatedTrophies.length < targetTotal && pb?.hasMore !== false;
         onBatchProgress?.({
           consoleBadge,
           psnEnglishTitle,
           expectedTotalTrophies: Math.max(targetTotal, accumulatedTrophies.length),
           specs: currentSpecs || {},
           trophies: accumulatedTrophies,
-          partialLoading: pb?.hasMore !== false && accumulatedTrophies.length < targetTotal,
+          partialLoading: stillMore,
         });
 
-        if (pb?.hasMore === false) break;
+        if (!stillMore) break;
       } catch {
         break;
       }
@@ -1053,13 +1079,16 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
 
     if (accumulatedTrophies.length < 3) return null;
 
-    return {
+    const finalPayload = {
       consoleBadge,
       psnEnglishTitle,
       expectedTotalTrophies: Math.max(expectedTotal, accumulatedTrophies.length),
       specs: currentSpecs || {},
       trophies: accumulatedTrophies,
+      partialLoading: false,
     };
+    onBatchProgress?.(finalPayload);
+    return finalPayload;
   })();
 
   inflightMap.set(dedupeKey, task);

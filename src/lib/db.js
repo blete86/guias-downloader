@@ -54,7 +54,7 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 16;
+const DB_VERSION = 17;
 export const PLAYING_PDF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 días para PDFs fuera de Jugando
 
 const INFO_RETENTION_DAYS_KEY = "guias_info_retention_days";
@@ -103,14 +103,17 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("games")) {
         db.createObjectStore("games", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 16) {
-        // Limpiar miniaturas de YouTube (ytimg.com) que hubieran quedado en screenshots de fichas como Astro Bot
+      } else if (event.oldVersion > 0 && event.oldVersion < 17) {
+        // Limpiar capturas antiguas procedentes de Bing sin filtro o YouTube (wsrv.nl / ytimg) en fichas como Astro Bot o GTA VI
         const gStore = req.transaction.objectStore("games");
         gStore.openCursor().onsuccess = (ev) => {
           const cur = ev.target.result;
           if (cur) {
             const v = cur.value;
-            if (Array.isArray(v?.screenshots) && v.screenshots.some((u) => /ytimg\.com|youtube\.com/i.test(u))) {
+            if (
+              Array.isArray(v?.screenshots) &&
+              v.screenshots.some((u) => /ytimg\.com|youtube\.com|wsrv\.nl|bing\.net/i.test(decodeURIComponent(u || "")))
+            ) {
               cur.update({ ...v, screenshots: [], extras_loaded: false, extras_version: 0 });
             }
             cur.continue();
@@ -140,8 +143,18 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("trophies")) {
         db.createObjectStore("trophies", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 14) {
-        req.transaction.objectStore("trophies").clear();
+      } else if (event.oldVersion > 0 && event.oldVersion < 17) {
+        const tStore = req.transaction.objectStore("trophies");
+        tStore.openCursor().onsuccess = (ev) => {
+          const cur = ev.target.result;
+          if (cur) {
+            const rec = cur.value;
+            if (rec?.data?.partialLoading) {
+              cur.update({ ...rec, data: { ...rec.data, partialLoading: false } });
+            }
+            cur.continue();
+          }
+        };
       }
       if (!db.objectStoreNames.contains("section_texts")) {
         const stStore = db.createObjectStore("section_texts", { keyPath: "url" });
@@ -1271,4 +1284,202 @@ export async function restoreFullAppBackupJson(parsedJson, { replaceExisting = f
     progressCount: Object.keys(snap.progress).length,
     missingPlayingGames,
   };
+}
+
+
+// ------------------------------------------------------------ Gestor Individual de Fichas Almacenadas (Eliminar partes o ficha completa)
+export async function getAllStoredGamesList() {
+  const db = await openDb();
+  const tx = db.transaction(
+    ["games", "playing", "favorites", "recent_games", "trophies", "progress", "pdfs"],
+    "readonly",
+  );
+  const [games, playing, favorites, recents, trophies, progress, pdfs] = await Promise.all([
+    reqPromise(tx.objectStore("games").getAll()),
+    reqPromise(tx.objectStore("playing").getAll()),
+    reqPromise(tx.objectStore("favorites").getAll()),
+    reqPromise(tx.objectStore("recent_games").getAll()),
+    reqPromise(tx.objectStore("trophies").getAll()),
+    reqPromise(tx.objectStore("progress").getAll()),
+    reqPromise(tx.objectStore("pdfs").getAll()),
+  ]);
+
+  const byUrl = new Map();
+  const ensure = (url, fallbackTitle = "") => {
+    if (!url) return null;
+    if (!byUrl.has(url)) {
+      byUrl.set(url, {
+        url,
+        title: fallbackTitle || url,
+        inPlaying: false,
+        inFavorites: false,
+        inRecents: false,
+        hasScreenshots: false,
+        screenshotsCount: 0,
+        hasCustomCover: false,
+        hasVideo: false,
+        hasTrophies: false,
+        trophiesCount: 0,
+        hasPdfs: false,
+        pdfsCount: 0,
+        hasProgress: false,
+      });
+    }
+    const item = byUrl.get(url);
+    if (fallbackTitle && (!item.title || item.title === url)) item.title = fallbackTitle;
+    return item;
+  };
+
+  const sectionUrlToGameUrl = new Map();
+  for (const g of games || []) {
+    const rec = ensure(g.url, g.title || g.name);
+    if (!rec) continue;
+    rec.screenshotsCount = Array.isArray(g.screenshots) ? g.screenshots.length : 0;
+    rec.hasScreenshots = rec.screenshotsCount > 0;
+    rec.hasCustomCover = Boolean(g.custom_cover_art);
+    rec.hasVideo = Boolean(g.youtube_embed);
+    for (const grp of g.sections || []) {
+      for (const it of grp.items || []) {
+        if (it?.url) sectionUrlToGameUrl.set(it.url, g.url);
+      }
+    }
+  }
+
+  for (const p of playing || []) {
+    const rec = ensure(p.url, p.name);
+    if (rec) rec.inPlaying = true;
+  }
+  for (const f of favorites || []) {
+    const rec = ensure(f.url, f.name);
+    if (rec) rec.inFavorites = true;
+  }
+  for (const r of recents || []) {
+    const rec = ensure(r.url, r.name);
+    if (rec) rec.inRecents = true;
+  }
+  for (const tr of trophies || []) {
+    const rec = ensure(tr.url);
+    if (rec && tr.data?.trophies?.length) {
+      rec.hasTrophies = true;
+      rec.trophiesCount = tr.data.trophies.length;
+    }
+  }
+  for (const pr of progress || []) {
+    const hasAny = (pr.completedSections?.length || 0) > 0 || (pr.completedTrophies?.length || 0) > 0;
+    if (hasAny) {
+      const rec = ensure(pr.url);
+      if (rec) rec.hasProgress = true;
+    }
+  }
+  for (const pdf of pdfs || []) {
+    const gUrl = pdf.gameUrl || sectionUrlToGameUrl.get(pdf.url);
+    if (gUrl && byUrl.has(gUrl)) {
+      const rec = byUrl.get(gUrl);
+      rec.pdfsCount += 1;
+      rec.hasPdfs = true;
+    }
+  }
+
+  return Array.from(byUrl.values()).sort((a, b) =>
+    (a.title || "").localeCompare(b.title || "", "es", { sensitivity: "base" }),
+  );
+}
+
+export async function deleteSpecificGameData(
+  gameUrl,
+  {
+    clearImages = false,
+    clearVideo = false,
+    clearTrophies = false,
+    clearPdfs = false,
+    clearProgress = false,
+    deleteAll = false,
+  } = {},
+) {
+  if (!gameUrl) return;
+  const db = await openDb();
+  const tx = db.transaction(
+    ["games", "playing", "favorites", "recent_games", "trophies", "progress", "pdfs", "section_texts", "meta"],
+    "readwrite",
+  );
+
+  const gameStore = tx.objectStore("games");
+  const gameObj = await reqPromise(gameStore.get(gameUrl));
+  const sectionUrls = new Set();
+  for (const grp of gameObj?.sections || []) {
+    for (const it of grp.items || []) {
+      if (it?.url) sectionUrls.add(it.url);
+    }
+  }
+
+  if (deleteAll || clearPdfs) {
+    const pdfStore = tx.objectStore("pdfs");
+    const allPdfs = (await reqPromise(pdfStore.getAll())) || [];
+    for (const p of allPdfs) {
+      if (p.gameUrl === gameUrl || sectionUrls.has(p.url)) {
+        pdfStore.delete(p.url);
+      }
+    }
+    const txtStore = tx.objectStore("section_texts");
+    const allTxts = (await reqPromise(txtStore.getAll())) || [];
+    for (const t of allTxts) {
+      if (t.gameUrl === gameUrl || sectionUrls.has(t.url)) {
+        txtStore.delete(t.url);
+      }
+    }
+  }
+
+  if (deleteAll || clearTrophies) {
+    tx.objectStore("trophies").delete(gameUrl);
+  }
+
+  if (deleteAll || clearProgress) {
+    tx.objectStore("progress").delete(gameUrl);
+  }
+
+  if (deleteAll) {
+    gameStore.delete(gameUrl);
+    tx.objectStore("playing").delete(gameUrl);
+    tx.objectStore("favorites").delete(gameUrl);
+    tx.objectStore("recent_games").delete(gameUrl);
+    markTombstone("playing", gameUrl);
+    markTombstone("favorites", gameUrl);
+    markTombstone("recents", gameUrl);
+
+    const expMeta = (await reqPromise(tx.objectStore("meta").get("playing_expiry_map"))) || { id: "playing_expiry_map", map: {} };
+    if (expMeta.map?.[gameUrl]) {
+      delete expMeta.map[gameUrl];
+      tx.objectStore("meta").put(expMeta);
+    }
+  } else if (gameObj) {
+    const nextGame = { ...gameObj };
+    if (clearImages) {
+      nextGame.screenshots = [];
+      nextGame.custom_cover_art = null;
+      nextGame.cover_art = null;
+      nextGame.extras_loaded = false;
+      nextGame.extras_version = 0;
+    }
+    if (clearVideo) {
+      nextGame.youtube_embed = null;
+      nextGame.extras_loaded = false;
+      nextGame.extras_version = 0;
+    }
+    nextGame.updated_ts = Date.now();
+    gameStore.put(nextGame);
+
+    // Actualizar contadores en Jugando si se borraron sus PDFs o Trofeos
+    const playStore = tx.objectStore("playing");
+    const playRec = await reqPromise(playStore.get(gameUrl));
+    if (playRec) {
+      playStore.put({
+        ...playRec,
+        ...(clearPdfs ? { cached_pdfs: 0, offline_ready: (playRec.total_sections || 0) === 0 } : {}),
+        ...(clearTrophies ? { trophies_cached: false } : {}),
+        ...(clearImages ? { cover: gameObj.cover || gameObj.banner || null } : {}),
+      });
+    }
+  }
+
+  await txDone(tx);
 }

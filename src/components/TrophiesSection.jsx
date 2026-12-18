@@ -306,12 +306,12 @@ export default function TrophiesSection({
 
   const [editingCustom, setEditingCustom] = useState(false);
   const [customInput, setCustomInput] = useState("");
-  const [selectedSource, setSelectedSource] = useState(game?.trophies_source || "psn_es");
+  const [selectedSource, setSelectedSource] = useState(game?.trophies_source || "laps4");
   const [savingCustom, setSavingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState(null);
 
   useEffect(() => {
-    setSelectedSource(game?.trophies_source || "psn_es");
+    setSelectedSource(game?.trophies_source || "laps4");
   }, [game?.url, game?.trophies_source]);
 
   useEffect(() => {
@@ -393,7 +393,7 @@ export default function TrophiesSection({
   }
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
-  const activeSourceId = data?.sourceId || selectedSource || "psn_es";
+  const activeSourceId = data?.sourceId || selectedSource || "laps4";
   const activeSourceLabel =
     data?.sourceName || (activeSourceId === "gamerbase" ? "GamerBase.net" : activeSourceId === "psn_es" ? "PSN Oficial (ES)" : "LaPS4.com");
 

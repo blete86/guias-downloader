@@ -980,7 +980,7 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
   if (!game?.url) return null;
   if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
 
-  const preferredSource = game.trophies_source || "psn_es";
+  const preferredSource = game.trophies_source || "laps4";
 
   if (!forceRefresh) {
     const cached = await getCachedTrophies(game.url);
@@ -1018,7 +1018,7 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
 export async function applyCustomTrophies(game, customInput, sourceOverride = null) {
   if (!game?.url) throw new Error("Juego no válido");
   const clean = customInput !== undefined ? (customInput || "").trim() : (game.custom_trophies_query || "");
-  const preferredSource = sourceOverride || game.trophies_source || "psn_es";
+  const preferredSource = sourceOverride || game.trophies_source || "laps4";
 
   const updatedGame = {
     ...game,

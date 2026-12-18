@@ -1,9 +1,10 @@
 /**
- * Guías Downloader — Cloudflare Worker Unificado v5:
+ * Guías Downloader — Cloudflare Worker Unificado v6:
  *   1. Proxy CORS de alta velocidad con Referer inteligente y soporte es-ES.
- *   2. Endpoint Turbo de Trofeos en Español (?trophies_fast=1&q=...): resuelve en ~1-2s desde el borde
- *      la lista oficial PSN España (Exophase ES) + Guía en español (GamerBase / LaPS4 / TrofeosPSN)
- *      + Datos del Platino completos (PSNProfiles Guide / PowerPyx).
+ *   2. Agregador Rápido de Trofeos en Español (?trophies_fast=1&q=...):
+ *      sondea en paralelo directo LaPS4 (/trofeos/<slug>-ps5|-ps4/), GamerBase (/guias/...),
+ *      TrofeosPSN, PSNProfiles (?lang=es) y roadmaps de Datos del Platino con tiempo suficiente
+ *      para páginas grandes (guías de +100 trofeos).
  *   3. Buscador directo de HowLongToBeat (?hltb=...).
  *   4. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil en Cloudflare KV (AES-256-GCM):
  *      - Binding KV requerido en Settings → Bindings: GUIAS_KV
@@ -60,7 +61,7 @@ function getVaultKv(env) {
   return env.GUIAS_KV || env.VAULT_KV || env.GAMESLIST_KV || null;
 }
 
-async function fetchWithEdgeTimeout(url, options = {}, timeoutMs = 3200) {
+async function fetchWithEdgeTimeout(url, options = {}, timeoutMs = 6000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -230,11 +231,11 @@ async function handleHltbSearch(gameTitle, corsHeaders) {
     try {
       const homeResp = await fetchWithEdgeTimeout("https://howlongtobeat.com/", {
         headers: { "User-Agent": BROWSER_UA },
-      }, 2800);
+      }, 3000);
       const html = await homeResp.text();
       const scriptMatch = html.match(/src="(\/_next\/static\/chunks\/pages\/_app-[^"]+\.js)"/);
       if (scriptMatch) {
-        const jsResp = await fetchWithEdgeTimeout(`https://howlongtobeat.com${scriptMatch[1]}`, {}, 2800);
+        const jsResp = await fetchWithEdgeTimeout(`https://howlongtobeat.com${scriptMatch[1]}`, {}, 3000);
         const jsText = await jsResp.text();
         const endpointMatch = jsText.match(/fetch\s*\(\s*["'](\/api\/[a-zA-Z0-9_/]+)["']/);
         if (endpointMatch && endpointMatch[1]) apiPath = endpointMatch[1];
@@ -252,7 +253,7 @@ async function handleHltbSearch(gameTitle, corsHeaders) {
         "User-Agent": BROWSER_UA,
       },
       body: JSON.stringify(payload),
-    }, 3500);
+    }, 3800);
 
     if (!resp.ok) return jsonResponse({ ok: false, status: resp.status }, 200, corsHeaders);
     const data = await resp.json();
@@ -291,126 +292,122 @@ function toSlug(text) {
     .replace(/^-+|-+$/g, "");
 }
 
-async function quickYahooSearchLinks(query, timeoutMs = 2300) {
+async function quickSearchEngineLinks(query, timeoutMs = 3200) {
   const found = [];
   const seen = new Set();
-  try {
-    const r = await fetchWithEdgeTimeout(
-      `https://es.search.yahoo.com/search?p=${encodeURIComponent(query)}`,
-      {
-        headers: {
-          "User-Agent": BROWSER_UA,
-          "Accept-Language": "es-ES,es;q=0.95",
-        },
-      },
-      timeoutMs,
-    );
-    if (!r.ok) return found;
-    const html = await r.text();
-    for (const m of html.matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
-      try {
-        const u = new URL(decodeURIComponent(m[1]));
-        const clean = `${u.origin}${u.pathname}`;
-        if (!seen.has(clean)) {
-          seen.add(clean);
-          found.push(clean);
-        }
-      } catch {
-        // ignore
+  const add = (raw) => {
+    try {
+      const u = new URL(raw);
+      const clean = `${u.origin}${u.pathname}`;
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        found.push(clean);
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
+  };
+
+  await Promise.allSettled([
+    (async () => {
+      const r = await fetchWithEdgeTimeout(
+        `https://es.search.yahoo.com/search?p=${encodeURIComponent(query)}`,
+        { headers: { "User-Agent": BROWSER_UA, "Accept-Language": "es-ES,es;q=0.95" } },
+        timeoutMs,
+      );
+      if (!r.ok) return;
+      const html = await r.text();
+      for (const m of html.matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+        try {
+          add(decodeURIComponent(m[1]));
+        } catch {
+          // ignore
+        }
+      }
+    })(),
+    (async () => {
+      const r = await fetchWithEdgeTimeout(
+        `https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=es`,
+        { headers: { "User-Agent": BROWSER_UA, "Accept-Language": "es-ES,es;q=0.95" } },
+        timeoutMs,
+      );
+      if (!r.ok) return;
+      const html = await r.text();
+      for (const m of html.matchAll(/https?:\/\/(?:www\.)?(?:laps4\.com|gamerbase\.net|trofeospsn\.com|psnprofiles\.com|powerpyx\.com|vandal\.elespanol\.com)\/[^"'\s<>)]+/gi)) {
+        add(m[0]);
+      }
+    })(),
+  ]);
+
   return found;
 }
 
 async function handleTrophiesFastBundle(gameTitle, corsHeaders) {
   const cleanTitle = (gameTitle || "").trim();
-  if (!cleanTitle) return jsonResponse({ ok: false }, 200, corsHeaders);
+  if (!cleanTitle) return jsonResponse({ ok: false, bundleVersion: 6 }, 200, corsHeaders);
 
   const slug = toSlug(cleanTitle);
   const out = {
     ok: true,
+    bundleVersion: 6,
     exophase: null,
     spanishGuides: [],
     roadmapHtmls: [],
   };
 
-  const exoTask = (async () => {
-    try {
-      const exoRes = await fetchWithEdgeTimeout(
-        `https://api.exophase.com/public/archive/games?q=${encodeURIComponent(cleanTitle)}`,
-        { headers: { "User-Agent": BROWSER_UA, Accept: "application/json" } },
-        2400,
+  // 1) Sondeo directo inmediato de LaPS4 (/trofeos/<slug>-ps5/, -ps4/, <slug>/) y TrofeosPSN (/guia-platino/<slug>/)
+  const directUrls = [
+    `https://www.laps4.com/trofeos/${slug}-ps5/`,
+    `https://www.laps4.com/trofeos/${slug}-ps4/`,
+    `https://www.laps4.com/trofeos/${slug}/`,
+    `https://trofeospsn.com/guia-platino/${slug}/`,
+  ];
+
+  const directProbeTask = Promise.allSettled(
+    directUrls.map(async (u) => {
+      const r = await fetchWithEdgeTimeout(
+        u,
+        { headers: { "User-Agent": BROWSER_UA, "Accept-Language": "es-ES,es;q=0.95" }, redirect: "follow" },
+        5800,
       );
-      if (!exoRes.ok) return;
-      const exoJson = await exoRes.json();
-      const list = exoJson?.games?.list || exoJson?.list || [];
-      const psCandidates = [];
-      for (const g of list) {
-        const rawUrl = g?.url || "";
-        if (!rawUrl.includes("exophase.com/game/")) continue;
-        const plat = `${rawUrl} ${JSON.stringify(g?.platforms || g?.console || "")}`.toLowerCase();
-        if (!/ps5|ps4|psn|playstation/.test(plat)) continue;
-        const esUrl = rawUrl.includes("/trophies")
-          ? rawUrl.replace(/\/trophies\/?.*$/i, "/trophies/es/")
-          : `${rawUrl.replace(/\/+$/, "")}/trophies/es/`;
-        psCandidates.push({ title: g?.title || "", url: esUrl, isPs5: /ps5/.test(plat) });
-      }
-      psCandidates.sort((a, b) => Number(b.isPs5) - Number(a.isPs5));
-      const chosen = psCandidates[0];
-      if (chosen) {
-        const pageRes = await fetchWithEdgeTimeout(
-          chosen.url,
-          { headers: { "User-Agent": BROWSER_UA, "Accept-Language": "es-ES,es;q=0.95" } },
-          2800,
-        );
-        if (pageRes.ok) {
-          out.exophase = {
-            title: chosen.title,
-            url: chosen.url,
-            html: await pageRes.text(),
-          };
+      if (r.ok) {
+        const html = await r.text();
+        if (html.length > 2000 && !/error 404|p[áa]gina no encontrada/i.test(html.slice(0, 3000))) {
+          out.spanishGuides.push({ url: r.url || u, html });
         }
       }
-    } catch {
-      // opcional
-    }
-  })();
+    }),
+  );
 
-  const esGuidesTask = (async () => {
-    const candidateUrls = [
-      `https://trofeospsn.com/guia-platino/${slug}/`,
-      `https://www.laps4.com/trofeos/${slug}-ps5/`,
-      `https://www.laps4.com/trofeos/${slug}-ps4/`,
-    ];
-
-    const searchLinks = await quickYahooSearchLinks(
-      `("guía de trofeos" OR "datos del platino") "${cleanTitle}" (site:gamerbase.net/guias OR site:trofeospsn.com/guia-platino OR site:laps4.com OR site:vandal.elespanol.com/guias)`,
-      2200,
+  // 2) Búsqueda paralela de GamerBase (/guias/<slug>-<id>), hilos del foro LaPS4 y PSNProfiles (?lang=es)
+  const searchGuidesTask = (async () => {
+    const links = await quickSearchEngineLinks(
+      `"${cleanTitle}" trofeos (site:gamerbase.net/guias OR site:laps4.com/trofeos OR site:laps4.com/comunidad/threads OR site:trofeospsn.com/guia-platino OR site:psnprofiles.com/trophies)`,
+      3200,
     );
-    for (const u of searchLinks) {
-      if (
-        /(?:gamerbase\.net\/guias\/|trofeospsn\.com\/guia-platino\/|laps4\.com\/(?:trofeos|comunidad\/threads)\/|vandal\.elespanol\.com\/guias\/.*trofeos)/i.test(
-          u,
-        ) &&
-        !candidateUrls.includes(u)
+    const toFetch = [];
+    for (const u of links) {
+      if (directUrls.includes(u)) continue;
+      if (/psnprofiles\.com\/trophies\//i.test(u)) {
+        toFetch.push(`${u.split("?")[0]}?lang=es`);
+      } else if (
+        /(?:gamerbase\.net\/guias\/|laps4\.com\/(?:trofeos|comunidad\/threads)\/|trofeospsn\.com\/guia-platino\/)/i.test(u)
       ) {
-        candidateUrls.unshift(u);
+        toFetch.push(u);
       }
+      if (toFetch.length >= 3) break;
     }
 
     await Promise.allSettled(
-      candidateUrls.slice(0, 3).map(async (u) => {
+      toFetch.map(async (u) => {
         const r = await fetchWithEdgeTimeout(
           u,
           { headers: { "User-Agent": BROWSER_UA, "Accept-Language": "es-ES,es;q=0.95" }, redirect: "follow" },
-          2700,
+          5800,
         );
         if (r.ok) {
           const html = await r.text();
-          if (html.length > 1500 && !/error 404|p[áa]gina no encontrada/i.test(html.slice(0, 2500))) {
+          if (html.length > 2000 && !/error 404|p[áa]gina no encontrada|attention required/i.test(html.slice(0, 3000))) {
             out.spanishGuides.push({ url: r.url || u, html });
           }
         }
@@ -418,19 +415,16 @@ async function handleTrophiesFastBundle(gameTitle, corsHeaders) {
     );
   })();
 
+  // 3) Roadmap de Datos del Platino (PowerPyx / PSNProfiles Guide) para Dificultad X/10, Horas y Partidas
   const roadmapTask = (async () => {
-    const links = await quickYahooSearchLinks(
+    const links = await quickSearchEngineLinks(
       `"${cleanTitle}" ("trophy guide" OR "estimated trophy difficulty") (site:powerpyx.com OR site:psnprofiles.com/guide)`,
-      2200,
+      2800,
     );
     const valid = links.filter((u) => /(?:powerpyx\.com\/.*trophy-guide|psnprofiles\.com\/guide\/)/i.test(u));
     if (valid[0]) {
       try {
-        const r = await fetchWithEdgeTimeout(
-          valid[0],
-          { headers: { "User-Agent": BROWSER_UA } },
-          2500,
-        );
+        const r = await fetchWithEdgeTimeout(valid[0], { headers: { "User-Agent": BROWSER_UA } }, 4500);
         if (r.ok) {
           out.roadmapHtmls.push({ url: valid[0], html: await r.text() });
         }
@@ -440,7 +434,7 @@ async function handleTrophiesFastBundle(gameTitle, corsHeaders) {
     }
   })();
 
-  await Promise.allSettled([exoTask, esGuidesTask, roadmapTask]);
+  await Promise.allSettled([directProbeTask, searchGuidesTask, roadmapTask]);
   return jsonResponse(out, 200, corsHeaders);
 }
 
@@ -466,7 +460,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v5",
+          service: "guias-downloader-worker-vault-v6",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           timestamp: new Date().toISOString(),
@@ -499,7 +493,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v5",
+          service: "guias-downloader-worker-vault-v6",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           usage: "?url=https://... | ?trophies_fast=1&q=... | ?hltb=... | ?ping=1 | ?vault=1",

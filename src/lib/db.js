@@ -54,7 +54,7 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 13;
+const DB_VERSION = 14;
 export const PLAYING_PDF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 días
 
 let dbPromise = null;
@@ -96,7 +96,7 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("trophies")) {
         db.createObjectStore("trophies", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 13) {
+      } else if (event.oldVersion > 0 && event.oldVersion < 14) {
         req.transaction.objectStore("trophies").clear();
       }
       if (!db.objectStoreNames.contains("section_texts")) {

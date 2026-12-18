@@ -102,11 +102,22 @@ function TrophyItemCard({ trophy, completed, sourceLabel, onToggleDone }) {
   const [extraText, setExtraText] = useState(null);
   const [loadingExtra, setLoadingExtra] = useState(false);
   const [iconFailed, setIconFailed] = useState(false);
+  const [iconLoaded, setIconLoaded] = useState(false);
 
   const meta = GRADE_META[trophy.grade] || GRADE_META.bronze;
 
   useEffect(() => {
     setIconFailed(false);
+    setIconLoaded(false);
+    if (!trophy.iconUrl) return undefined;
+    // Si un icono externo tarda más de 3.5s, mantener directamente la copa metálica sin hacer esperar al usuario
+    const timer = setTimeout(() => {
+      setIconLoaded((loaded) => {
+        if (!loaded) setIconFailed(true);
+        return loaded;
+      });
+    }, 3500);
+    return () => clearTimeout(timer);
   }, [trophy.iconUrl]);
 
   const handleExpand = async () => {
@@ -161,23 +172,24 @@ function TrophyItemCard({ trophy, completed, sourceLabel, onToggleDone }) {
             )}
           </button>
 
-          {/* Icono propio oficial del trofeo igual que en LaPS4 / GamerBase (con respaldo de seguridad si una imagen remota cae) */}
-          <div className="shrink-0">
-            {trophy.iconUrl && !iconFailed ? (
-              <div className="h-11 w-11 sm:h-12 sm:w-12 overflow-hidden rounded-xl border border-cyan-400/25 bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center">
-                <SafeCoverImage
-                  src={trophy.iconUrl}
-                  width={128}
-                  alt={trophy.name}
-                  loading="lazy"
-                  onAllFailed={() => setIconFailed(true)}
-                  className="h-full w-full object-cover"
-                />
-              </div>
-            ) : (
-              <div className="flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-xl border border-cyan-500/20 bg-[#070a10]">
-                <TrophyCupIcon grade={trophy.grade} className="h-7 w-7" />
-              </div>
+          {/* Icono propio del trofeo con copa metálica instantánea de respaldo si tarda o no está disponible */}
+          <div className="relative h-11 w-11 sm:h-12 sm:w-12 shrink-0 overflow-hidden rounded-xl border border-cyan-400/25 bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center">
+            {(!trophy.iconUrl || iconFailed || !iconLoaded) && (
+              <TrophyCupIcon grade={trophy.grade} className="h-7 w-7" />
+            )}
+            {trophy.iconUrl && !iconFailed && (
+              <SafeCoverImage
+                src={trophy.iconUrl}
+                width={128}
+                alt={trophy.name}
+                loading="lazy"
+                onLoad={() => setIconLoaded(true)}
+                onAllFailed={() => setIconFailed(true)}
+                className={cn(
+                  "absolute inset-0 h-full w-full object-cover transition-opacity duration-200",
+                  iconLoaded ? "opacity-100" : "opacity-0",
+                )}
+              />
             )}
           </div>
 
@@ -294,12 +306,12 @@ export default function TrophiesSection({
 
   const [editingCustom, setEditingCustom] = useState(false);
   const [customInput, setCustomInput] = useState("");
-  const [selectedSource, setSelectedSource] = useState(game?.trophies_source || "laps4");
+  const [selectedSource, setSelectedSource] = useState(game?.trophies_source || "psn_es");
   const [savingCustom, setSavingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState(null);
 
   useEffect(() => {
-    setSelectedSource(game?.trophies_source || "laps4");
+    setSelectedSource(game?.trophies_source || "psn_es");
   }, [game?.url, game?.trophies_source]);
 
   useEffect(() => {
@@ -381,7 +393,7 @@ export default function TrophiesSection({
   }
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
-  const activeSourceId = data?.sourceId || selectedSource || "laps4";
+  const activeSourceId = data?.sourceId || selectedSource || "psn_es";
   const activeSourceLabel =
     data?.sourceName || (activeSourceId === "gamerbase" ? "GamerBase.net" : activeSourceId === "psn_es" ? "PSN Oficial (ES)" : "LaPS4.com");
 
@@ -563,7 +575,7 @@ export default function TrophiesSection({
       {loading ? (
         <div className="panel p-5 flex items-center gap-3 text-sm text-cyan-300">
           <Loader2 className="h-5 w-5 shrink-0 animate-spin text-cyan-400" />
-          <span>Consultando trofeos e iconos de {game.title} en LaPS4.com y GamerBase.net…</span>
+          <span>Cargando trofeos verificados en español de {game.title}…</span>
         </div>
       ) : !data ? (
         <div className="panel p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-slate-400">

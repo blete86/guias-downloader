@@ -10,7 +10,7 @@
 import { applyVaultDatabaseSnapshot, exportVaultDatabaseSnapshot } from "./db";
 import { getCustomProxy } from "./http";
 import { getSteamGridDbApiKey, setSteamGridDbApiKey } from "./steamGridDb";
-import { pinGameToFavorites } from "./api";
+import { pinGameToPlaying } from "./api";
 import { queryClient } from "./queryClient";
 
 const PBKDF2_ITERATIONS = 250000;
@@ -356,7 +356,11 @@ function mergeGameFicha(loc, rem) {
   return {
     ...older,
     ...newer,
+    custom_title: newer.custom_title ?? older.custom_title ?? null,
+    title: newer.custom_title || newer.title || older.custom_title || older.title,
     custom_cover_art: newer.custom_cover_art ?? older.custom_cover_art ?? null,
+    custom_trophies_query: newer.custom_trophies_query ?? older.custom_trophies_query ?? null,
+    trophies_source: newer.trophies_source ?? older.trophies_source ?? null,
     cover_art: newer.custom_cover_art || newer.cover_art || older.custom_cover_art || older.cover_art || null,
     custom_metacritic_query: newer.custom_metacritic_query ?? older.custom_metacritic_query ?? null,
     metacritic_score: newer.metacritic_score ?? older.metacritic_score ?? null,
@@ -370,6 +374,11 @@ function mergeGameFicha(loc, rem) {
 }
 
 export function smartMergeSnapshots(localSnap, remoteSnap) {
+  const mergedPlayTombs = { ...(remoteSnap.tombstones?.playing || {}) };
+  for (const [u, ts] of Object.entries(localSnap.tombstones?.playing || {})) {
+    if (!mergedPlayTombs[u] || ts > mergedPlayTombs[u]) mergedPlayTombs[u] = ts;
+  }
+
   const mergedFavTombs = { ...(remoteSnap.tombstones?.favorites || {}) };
   for (const [u, ts] of Object.entries(localSnap.tombstones?.favorites || {})) {
     if (!mergedFavTombs[u] || ts > mergedFavTombs[u]) mergedFavTombs[u] = ts;
@@ -380,7 +389,34 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
     if (!mergedRecTombs[u] || ts > mergedRecTombs[u]) mergedRecTombs[u] = ts;
   }
 
-  // 1) Fusionar Favoritos respetando bajas recientes (tombstones)
+  const allPlayUrls = new Set([
+    ...Object.keys(localSnap.playing || {}),
+    ...Object.keys(remoteSnap.playing || {}),
+  ]);
+  const mergedPlaying = {};
+  let playingAddedFromCloud = 0;
+
+  for (const url of allPlayUrls) {
+    const loc = localSnap.playing?.[url] || null;
+    const rem = remoteSnap.playing?.[url] || null;
+    const tombTs = Number(mergedPlayTombs[url]) || 0;
+    const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem));
+
+    if (tombTs > newestTs) continue;
+
+    if (loc && !rem) {
+      mergedPlaying[url] = loc;
+    } else if (!loc && rem) {
+      mergedPlaying[url] = rem;
+      playingAddedFromCloud += 1;
+    } else {
+      const remWins = toTimestamp(rem) > toTimestamp(loc);
+      mergedPlaying[url] = remWins
+        ? { ...loc, ...rem, cover: rem.cover || loc.cover || null }
+        : { ...rem, ...loc, cover: loc.cover || rem.cover || null };
+    }
+  }
+
   const allFavUrls = new Set([
     ...Object.keys(localSnap.favorites || {}),
     ...Object.keys(remoteSnap.favorites || {}),
@@ -411,7 +447,6 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
     }
   }
 
-  // 2) Fusionar Recientes
   const allRecUrls = new Set([
     ...Object.keys(localSnap.recents || {}),
     ...Object.keys(remoteSnap.recents || {}),
@@ -428,7 +463,6 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
     mergedRecents[url] = remTs > locTs ? { ...loc, ...rem } : { ...rem, ...loc };
   }
 
-  // 3) Fusionar Progreso (capítulos leídos + trofeos conseguidos)
   const allProgUrls = new Set([
     ...Object.keys(localSnap.progress || {}),
     ...Object.keys(remoteSnap.progress || {}),
@@ -443,7 +477,6 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
     mergedProgress[url] = mergeProgressEntry(loc, rem);
   }
 
-  // 4) Fusionar Fichas de juegos y personalizaciones
   const allGameUrls = new Set([
     ...Object.keys(localSnap.games || {}),
     ...Object.keys(remoteSnap.games || {}),
@@ -453,33 +486,35 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
     mergedGames[url] = mergeGameFicha(localSnap.games?.[url], remoteSnap.games?.[url]);
   }
 
-  // 5) Fusionar caché de Trofeos de favoritos
   const mergedTrophies = {
     ...(remoteSnap.trophies || {}),
     ...(localSnap.trophies || {}),
   };
 
-  // 6) Claves API
   const mergedApis = {
     sgdb: localSnap.apis?.sgdb || remoteSnap.apis?.sgdb || "",
   };
 
   return {
     mergedPayload: {
-      schema: "guias-downloader-vault-v1",
+      schema: "guias-downloader-vault-v2",
       exportedAt: Date.now(),
+      playing: mergedPlaying,
       favorites: mergedFavorites,
       recents: mergedRecents,
       progress: mergedProgress,
       games: mergedGames,
       trophies: mergedTrophies,
       tombstones: {
+        playing: mergedPlayTombs,
         favorites: mergedFavTombs,
         recents: mergedRecTombs,
       },
       apis: mergedApis,
     },
     stats: {
+      totalPlaying: Object.keys(mergedPlaying).length,
+      playingAddedFromCloud,
       totalFavorites: Object.keys(mergedFavorites).length,
       favsAddedFromCloud,
       favsUpdatedFromCloud,
@@ -544,7 +579,7 @@ export async function diagnoseCloudVault(overrideCreds = null) {
 }
 
 async function applyPayloadAndRefreshUi(payload, includeApis, { replaceAll = false } = {}) {
-  const { missingPdfFavorites } = await applyVaultDatabaseSnapshot(payload, { replaceAll });
+  const { missingPlayingGames } = await applyVaultDatabaseSnapshot(payload, { replaceAll });
 
   if (includeApis && payload.apis?.sgdb && !getSteamGridDbApiKey()) {
     setSteamGridDbApiKey(payload.apis.sgdb);
@@ -552,13 +587,11 @@ async function applyPayloadAndRefreshUi(payload, includeApis, { replaceAll = fal
 
   queryClient.invalidateQueries();
 
-  // Si llegaron nuevos Favoritos desde el otro dispositivo cuyos PDFs aún no estaban descargados en este,
-  // pre-guardarlos silenciosamente en segundo plano para que queden accesibles offline sin regenerar.
-  if (missingPdfFavorites.length > 0) {
+  if (missingPlayingGames.length > 0) {
     (async () => {
-      for (const favGame of missingPdfFavorites.slice(0, 5)) {
+      for (const playGame of missingPlayingGames.slice(0, 6)) {
         try {
-          await pinGameToFavorites(favGame);
+          await pinGameToPlaying(playGame);
           queryClient.invalidateQueries();
           emitSyncState();
         } catch {
@@ -625,7 +658,7 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
       const nowIso = new Date().toISOString();
       localStorage.setItem(SYNC_KEYS.LAST_SYNC, nowIso);
       emitSyncState({ syncing: false });
-      return `⬆️ Subida cifrada completada (${Object.keys(localSnap.favorites).length} favoritos y ${Object.keys(localSnap.progress).length} progresos guardados en KV).`;
+      return `⬆️ Subida cifrada completada (${Object.keys(localSnap.playing || {}).length} jugando, ${Object.keys(localSnap.favorites).length} favoritos y ${Object.keys(localSnap.progress).length} progresos guardados en KV).`;
     }
 
     // Descargar paquete cifrado desde Cloudflare KV
@@ -674,7 +707,7 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
 
       localStorage.setItem(SYNC_KEYS.LAST_SYNC, new Date().toISOString());
       emitSyncState({ syncing: false });
-      return `🔒 Primera bóveda cifrada creada en Cloudflare KV (${Object.keys(localSnap.favorites).length} favoritos). Ahora ya puedes pulsar Sincronizar en tu otro dispositivo.`;
+      return `🔒 Primera bóveda cifrada creada en Cloudflare KV (${Object.keys(localSnap.playing || {}).length} jugando · ${Object.keys(localSnap.favorites).length} favoritos). Ya puedes pulsar Sincronizar en tu otro dispositivo.`;
     }
 
     // Descifrar localmente con AES-256-GCM
@@ -712,7 +745,7 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
 
     localStorage.setItem(SYNC_KEYS.LAST_SYNC, new Date().toISOString());
     emitSyncState({ syncing: false });
-    return `☁️ Sincronizado PC ↔ Móvil (${stats.totalFavorites} favoritos, +${stats.favsAddedFromCloud} nuevos · ${stats.totalProgress} juegos con progreso).`;
+    return `☁️ Sincronizado PC ↔ Móvil (${stats.totalPlaying} jugando · ${stats.totalFavorites} favoritos · ${stats.totalProgress} con progreso).`;
   } finally {
     syncingNow = false;
     emitSyncState({ syncing: false });

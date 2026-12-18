@@ -4,6 +4,7 @@ import {
   deleteCachedPdf,
   getAllFavorites,
   getAllGuidesIndex,
+  getAllPlaying,
   getAllProgressMap,
   getAllRecentGames,
   getCachedGame,
@@ -12,9 +13,12 @@ import {
   getFavorite,
   getGameProgress,
   getMeta,
+  getPlaying,
   getSectionText,
+  purgeExpiredPlayingCaches,
   recordRecentGame,
   removeFavorite,
+  removePlaying,
   removeRecentGame,
   saveCachedGame,
   saveCachedPdf,
@@ -22,17 +26,22 @@ import {
   saveFavorite,
   saveGameProgress,
   saveGuidesIndex,
+  savePlaying,
   saveSectionText,
   upsertGuidesEntries,
 } from "./db";
 export {
   countCachedPdfsForGame,
   getAllFavorites,
+  getAllPlaying,
   getAllProgressMap,
   getAllRecentGames,
   getFavorite,
   getGameProgress,
+  getPlaying,
+  purgeExpiredPlayingCaches,
   removeFavorite,
+  removePlaying,
   removeRecentGame,
   saveGameProgress,
 };
@@ -715,16 +724,32 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
   };
   await saveCachedGame(current);
   recordRecentGame(current).catch(() => {});
+  const bestCover = current.custom_cover_art || current.cover_art || current.cover || current.banner || null;
   getFavorite(current.url)
     .then((fav) => {
       if (fav) {
         return saveFavorite({
           ...fav,
           name: current.title || fav.name,
-          cover: current.cover_art || current.cover || current.banner || fav.cover,
+          cover: bestCover || fav.cover,
           platform: current.platform || fav.platform,
           metacritic_score: current.metacritic_score ?? fav.metacritic_score,
           hltb_main: current.hltb?.main ?? fav.hltb_main,
+        });
+      }
+      return null;
+    })
+    .catch(() => {});
+  getPlaying(current.url)
+    .then((play) => {
+      if (play) {
+        return savePlaying({
+          ...play,
+          name: current.title || play.name,
+          cover: bestCover || play.cover,
+          platform: current.platform || play.platform,
+          metacritic_score: current.metacritic_score ?? play.metacritic_score,
+          hltb_main: current.hltb?.main ?? play.hltb_main,
         });
       }
       return null;
@@ -955,7 +980,7 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
   if (!game?.url) return null;
   if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
 
-  const preferredSource = game.trophies_source || "laps4";
+  const preferredSource = game.trophies_source || "psn_es";
 
   if (!forceRefresh) {
     const cached = await getCachedTrophies(game.url);
@@ -993,7 +1018,7 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
 export async function applyCustomTrophies(game, customInput, sourceOverride = null) {
   if (!game?.url) throw new Error("Juego no válido");
   const clean = customInput !== undefined ? (customInput || "").trim() : (game.custom_trophies_query || "");
-  const preferredSource = sourceOverride || game.trophies_source || "laps4";
+  const preferredSource = sourceOverride || game.trophies_source || "psn_es";
 
   const updatedGame = {
     ...game,
@@ -1026,62 +1051,91 @@ export async function applyCustomTrophies(game, customInput, sourceOverride = nu
   return { updatedGame, trophiesData: data };
 }
 
-// ------------------------------------------------ Favoritos con acceso Offline sin regenerar
-export async function pinGameToFavorites(game, onProgress) {
+// ------------------------------------------------ Favoritos (ligeros e instantáneos, sin descargar guías PDF)
+export async function saveGameAsFavorite(game) {
   if (!game?.url) throw new Error("Juego no válido");
 
   const textSections = (game.sections || [])
     .flatMap((g) => g.items || [])
     .filter((i) => i.kind !== "video" && i.kind !== "external_web");
 
-  // 1) Guardar inmediatamente en Favoritos
-  const baseFav = {
+  const favRecord = {
     url: game.url,
     name: game.title || "Juego",
     slug: game.slug || "",
-    cover: game.cover_art || game.cover || game.banner || null,
+    cover: game.custom_cover_art || game.cover_art || game.cover || game.banner || null,
     platform: game.platform || null,
     metacritic_score: game.metacritic_score ?? null,
     hltb_main: game.hltb?.main ?? null,
     has_guide: !game.is_catalog_only && textSections.length > 0,
     total_sections: textSections.length,
-    cached_pdfs: await countCachedPdfsForGame(game),
-    offline_ready: textSections.length === 0,
+    offline_ready: false,
   };
-  await saveFavorite(baseFav);
+  await saveFavorite(favRecord);
+  await saveCachedGame(game);
+  return favRecord;
+}
+
+// ------------------------------------------------ Jugando (descarga todas las guías PDF + guarda trofeos en local)
+export async function pinGameToPlaying(game, onProgress) {
+  if (!game?.url) throw new Error("Juego no válido");
+
+  const textSections = (game.sections || [])
+    .flatMap((g) => g.items || [])
+    .filter((i) => i.kind !== "video" && i.kind !== "external_web");
+
+  const initialCached = await countCachedPdfsForGame(game);
+  const basePlay = {
+    url: game.url,
+    name: game.title || "Juego",
+    slug: game.slug || "",
+    cover: game.custom_cover_art || game.cover_art || game.cover || game.banner || null,
+    platform: game.platform || null,
+    metacritic_score: game.metacritic_score ?? null,
+    hltb_main: game.hltb?.main ?? null,
+    has_guide: !game.is_catalog_only && textSections.length > 0,
+    total_sections: textSections.length,
+    cached_pdfs: initialCached,
+    trophies_cached: false,
+    offline_ready: textSections.length === 0 || initialCached >= textSections.length,
+  };
+  await savePlaying(basePlay);
   await saveCachedGame(game);
 
-  // 2) Si es de PS5/PS4, asegurar que sus trofeos también queden guardados en local
-  if (shouldCheckTrophiesForGame(game)) {
-    getOrFetchGameTrophies(game, false).catch(() => {});
-  }
+  const trophiesTask =
+    shouldCheckTrophiesForGame(game) || game.custom_trophies_query
+      ? getOrFetchGameTrophies(game, false)
+          .then((tr) => Boolean(tr))
+          .catch(() => false)
+      : Promise.resolve(false);
 
-  // 3) Pre-generar y fijar en IndexedDB todos los PDFs que aún no estén guardados para acceso inmediato sin volver a generar
-  if (textSections.length > 0) {
-    await generateSelectedSectionPdfs(
-      textSections,
-      game.title || "",
-      (p) => {
-        onProgress?.({
-          done: p.done,
-          total: p.total,
-          current: p.current,
-        });
-      },
-      { gameUrl: game.url },
-    );
+  const pdfsTask =
+    textSections.length > 0
+      ? generateSelectedSectionPdfs(
+          textSections,
+          game.title || "",
+          (p) => {
+            onProgress?.({
+              done: p.done,
+              total: p.total,
+              current: p.current,
+            });
+          },
+          { gameUrl: game.url },
+        )
+      : Promise.resolve();
 
-    const finalCached = await countCachedPdfsForGame(game);
-    const updatedFav = {
-      ...baseFav,
-      cached_pdfs: finalCached,
-      offline_ready: finalCached >= textSections.length,
-    };
-    await saveFavorite(updatedFav);
-    return updatedFav;
-  }
+  const [trophiesSaved] = await Promise.all([trophiesTask, pdfsTask]);
+  const finalCached = await countCachedPdfsForGame(game);
 
-  return baseFav;
+  const updatedPlay = {
+    ...basePlay,
+    cached_pdfs: finalCached,
+    trophies_cached: trophiesSaved,
+    offline_ready: textSections.length === 0 || finalCached >= textSections.length,
+  };
+  await savePlaying(updatedPlay);
+  return updatedPlay;
 }
 
 // ------------------------------------------------ Buscador interno en toda la guía (Idea 5)
@@ -1175,17 +1229,36 @@ export async function searchInsideGameGuide(game, rawQuery, onProgress) {
 async function persistUpdatedGameEverywhere(updatedGame) {
   await saveCachedGame(updatedGame);
   recordRecentGame(updatedGame).catch(() => {});
-  const fav = await getFavorite(updatedGame.url).catch(() => null);
+  const bestCover =
+    updatedGame.custom_cover_art || updatedGame.cover_art || updatedGame.cover || updatedGame.banner || null;
+
+  const [fav, play] = await Promise.all([
+    getFavorite(updatedGame.url).catch(() => null),
+    getPlaying(updatedGame.url).catch(() => null),
+  ]);
+
   if (fav) {
     await saveFavorite({
       ...fav,
       name: updatedGame.title || fav.name,
-      cover: updatedGame.custom_cover_art || updatedGame.cover_art || updatedGame.cover || updatedGame.banner || fav.cover,
+      cover: bestCover || fav.cover,
       platform: updatedGame.platform || fav.platform,
       metacritic_score: updatedGame.metacritic_score ?? fav.metacritic_score,
       hltb_main: updatedGame.hltb?.main ?? fav.hltb_main,
     }).catch(() => {});
   }
+
+  if (play) {
+    await savePlaying({
+      ...play,
+      name: updatedGame.title || play.name,
+      cover: bestCover || play.cover,
+      platform: updatedGame.platform || play.platform,
+      metacritic_score: updatedGame.metacritic_score ?? play.metacritic_score,
+      hltb_main: updatedGame.hltb?.main ?? play.hltb_main,
+    }).catch(() => {});
+  }
+
   return updatedGame;
 }
 

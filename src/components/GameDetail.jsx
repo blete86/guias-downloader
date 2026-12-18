@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   Edit3,
   ExternalLink,
+  Gamepad2,
   Globe,
   Heart,
   ImagePlus,
@@ -27,9 +28,12 @@ import {
   getFavorite,
   getGame,
   getGameProgress,
-  pinGameToFavorites,
+  getPlaying,
+  pinGameToPlaying,
   preloadPdfFonts,
   removeFavorite,
+  removePlaying,
+  saveGameAsFavorite,
   saveGameProgress,
   shouldCheckTrophiesForGame,
 } from "../lib/api";
@@ -65,6 +69,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
   const [titleFeedback, setTitleFeedback] = useState(null);
 
   const [favoriteRecord, setFavoriteRecord] = useState(null);
+  const [playingRecord, setPlayingRecord] = useState(null);
   const [pinningProgress, setPinningProgress] = useState(null);
   const [completedSections, setCompletedSections] = useState([]);
   const [completedTrophies, setCompletedTrophies] = useState([]);
@@ -86,6 +91,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     getFavorite(picked.url)
       .then((fav) => setFavoriteRecord(fav || null))
       .catch(() => setFavoriteRecord(null));
+    getPlaying(picked.url)
+      .then((play) => setPlayingRecord(play || null))
+      .catch(() => setPlayingRecord(null));
     getGameProgress(picked.url)
       .then((prog) => {
         setCompletedSections(prog.completedSections || []);
@@ -193,23 +201,38 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
     }
   };
 
+  // Favorito: independiente y ligero (añade/quita de Favoritos al instante SIN descargar las guías PDF)
   const handleToggleFavorite = async () => {
+    if (!game) return;
+    try {
+      if (favoriteRecord) {
+        await removeFavorite(game.url);
+        setFavoriteRecord(null);
+      } else {
+        const savedFav = await saveGameAsFavorite(game);
+        setFavoriteRecord(savedFav);
+      }
+    } catch (err) {
+      setRefreshError(apiErrorMessage(err));
+    }
+  };
+
+  // Jugando: independiente (descarga todas las guías PDF + guarda los trofeos en local; al quitarlo caducan los PDFs tras 7 días)
+  const handleTogglePlaying = async () => {
     if (!game || pinningProgress) return;
-    if (favoriteRecord) {
-      await removeFavorite(game.url);
-      setFavoriteRecord(null);
+    if (playingRecord) {
+      await removePlaying(game.url);
+      setPlayingRecord(null);
       return;
     }
 
-    setPinningProgress({
-      done: 0,
-      total: allItems.filter((i) => i.kind !== "video" && i.kind !== "external_web").length,
-    });
+    const totalTextSecs = allItems.filter((i) => i.kind !== "video" && i.kind !== "external_web").length;
+    setPinningProgress({ done: 0, total: totalTextSecs });
     try {
-      const savedFav = await pinGameToFavorites(game, (p) => {
+      const savedPlay = await pinGameToPlaying(game, (p) => {
         setPinningProgress({ done: p.done, total: p.total, current: p.current });
       });
-      setFavoriteRecord(savedFav);
+      setPlayingRecord(savedPlay);
     } catch (err) {
       setRefreshError(apiErrorMessage(err));
     } finally {
@@ -427,38 +450,61 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
                   </button>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+                  {/* Botón JUGANDO: en móvil solo icono del mando; descarga guías PDF y almacena trofeos en local */}
+                  <button
+                    type="button"
+                    data-testid="playing-toggle-button"
+                    onClick={handleTogglePlaying}
+                    disabled={!!pinningProgress}
+                    aria-label={playingRecord ? "Quitar de Jugando" : "Marcar como Jugando"}
+                    title={
+                      playingRecord
+                        ? "En Jugando: guías PDF y trofeos guardados en local (clic para quitar; los PDFs se borran tras 7 días)"
+                        : "Añadir a Jugando: descarga las guías PDF y guarda los trofeos en local"
+                    }
+                    className={cn(
+                      "flex items-center justify-center gap-2 rounded-full border p-2.5 sm:px-4 sm:py-2 text-sm font-semibold transition-colors disabled:opacity-75",
+                      playingRecord
+                        ? "border-emerald-400/65 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                        : "border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15",
+                    )}
+                  >
+                    {pinningProgress ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
+                        <span className="hidden sm:inline text-xs">
+                          Descargando ({pinningProgress.done}/{pinningProgress.total})…
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Gamepad2 className={cn("h-4 w-4", playingRecord ? "text-emerald-300" : "")} />
+                        <span className="hidden sm:inline">Jugando</span>
+                      </>
+                    )}
+                  </button>
+
+                  {/* Botón FAVORITO: en móvil solo corazón; añade a Favoritos al instante sin descargar guías PDF */}
                   <button
                     type="button"
                     data-testid="favorite-toggle-button"
                     onClick={handleToggleFavorite}
-                    disabled={!!pinningProgress}
                     aria-label={favoriteRecord ? "Quitar de favoritos" : "Guardar favorito"}
                     title={
                       favoriteRecord
-                        ? "Guardado en Favoritos con PDFs listos en memoria local (clic para quitar)"
-                        : "Guardar en Favoritos y pre-guardar todos los PDFs para acceso instantáneo sin regenerar"
+                        ? "En Favoritos (clic para quitar)"
+                        : "Añadir a Favoritos (sin descargar guías PDF)"
                     }
                     className={cn(
-                      "flex items-center justify-center gap-2 rounded-full border p-2.5 sm:px-4 sm:py-2 text-sm font-semibold transition-colors disabled:opacity-70",
+                      "flex items-center justify-center gap-2 rounded-full border p-2.5 sm:px-4 sm:py-2 text-sm font-semibold transition-colors",
                       favoriteRecord
                         ? "border-pink-400/60 bg-pink-500/20 text-pink-200 hover:bg-pink-500/30"
                         : "border-pink-500/40 text-pink-300 hover:bg-pink-500/15",
                     )}
                   >
-                    {pinningProgress ? (
-                      <>
-                        <Loader2 className="h-4 w-4 animate-spin text-pink-300" />
-                        <span className="text-xs">
-                          <span className="hidden sm:inline">Guardando PDF </span>({pinningProgress.done}/{pinningProgress.total})
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <Heart className={cn("h-4 w-4", favoriteRecord ? "fill-pink-400 text-pink-400" : "")} />
-                        <span className="hidden sm:inline">{favoriteRecord ? "Favorito" : "Guardar Favorito"}</span>
-                      </>
-                    )}
+                    <Heart className={cn("h-4 w-4", favoriteRecord ? "fill-pink-400 text-pink-400" : "")} />
+                    <span className="hidden sm:inline">{favoriteRecord ? "Favorito" : "Favorito"}</span>
                   </button>
 
                   <button
@@ -548,12 +594,21 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack }) {
               )}
             </div>
 
-            {favoriteRecord?.offline_ready && hasAnyTextSection && (
+            {pinningProgress && (
+              <div className="inline-flex items-center gap-2 text-xs text-emerald-300 sm:hidden">
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                <span>
+                  Guardando guías y trofeos en Jugando ({pinningProgress.done}/{pinningProgress.total})…
+                </span>
+              </div>
+            )}
+
+            {playingRecord?.offline_ready && (hasAnyTextSection || playingRecord.trophies_cached) && (
               <div className="inline-flex items-start sm:items-center gap-1.5 text-xs text-emerald-400">
                 <CheckCircle2 className="mt-0.5 sm:mt-0 h-3.5 w-3.5 shrink-0" />
                 <span>
-                  Ficha y {favoriteRecord.cached_pdfs} PDF guardados en Favoritos: accesibles al instante sin volver a
-                  generar.
+                  En Jugando: {hasAnyTextSection ? `${playingRecord.cached_pdfs} guías PDF` : "ficha"}
+                  {playingRecord.trophies_cached ? " y trofeos" : ""} almacenados en local para acceso instantáneo.
                 </span>
               </div>
             )}

@@ -5,6 +5,7 @@ import SearchBar from "./components/SearchBar";
 import GameDetail from "./components/GameDetail";
 import StorageModal from "./components/StorageModal";
 import PersonalLibrary from "./components/PersonalLibrary";
+import { purgeExpiredPlayingCaches } from "./lib/api";
 import { getCloudSyncStatus, onCloudSyncStateChange, runEncryptedCloudSync } from "./lib/cloudSync";
 import { cn } from "./lib/utils";
 
@@ -34,6 +35,7 @@ export default function App() {
   };
 
   useEffect(() => {
+    purgeExpiredPlayingCaches().catch(() => {});
     const unsub = onCloudSyncStateChange((st) => setSyncStatus(st));
     return () => {
       unsub();

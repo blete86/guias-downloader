@@ -1,21 +1,16 @@
 /**
- * Enrutador Inteligente Multi-IA 100 % Local (v28):
+ * Enrutador Inteligente Multi-IA 100 % Local con Auto-Descubrimiento en Vivo (v29):
  *   Soporta 4 proveedores configurables desde Configuración (guardados SOLO en localStorage + Bóveda KV cifrada):
- *     1. Google AI Studio (Gemini 3.8 Flash / Gemini 4 Hydrogen / 3.5 Flash Lite) — con Google Search Grounding para juegos nuevos.
- *     2. Groq (Llama 3.3 70B / Qwen / Llama 4) — velocidad extrema (+400 tok/s, ideal para listas largas de 50+ trofeos sin timeout).
- *     3. Mistral (mistral-small-latest / mistral-large-latest) — excelente redacción en español y CORS directo.
- *     4. NVIDIA NIM (meta/llama-3.3-70b-instruct / qwen) — reenviado vía Cloudflare Worker del usuario para salvar CORS.
+ *     1. Google AI Studio (GET /v1beta/models -> gemini-3.8-flash, gemini-4-hydrogen, gemini-3.5-flash-lite...)
+ *     2. Groq (GET /openai/v1/models -> openai/gpt-oss-120b, moonshotai/kimi-k2-instruct-0905, meta-llama/llama-4-maverick-17b-128e-instruct, meta-llama/llama-4-scout-17b-16e-instruct...)
+ *     3. Mistral AI (GET /v1/models -> descubre modelos accesibles; avisa con claridad si la cuenta de Mistral requiere activar facturación/plan desde nov-2026)
+ *     4. NVIDIA NIM (GET /v1/models vía Worker -> descubre entre los +100 modelos activos vigentes, ej. nvidia/nemotron-*, meta/llama-*, qwen/*, deepseek-v4-*, descartando modelos retirados EOL como llama-3.1-70b)
  *
  *   Características clave:
- *     - Selector de modo: "auto" (elige la mejor IA según año del juego y tamaño de lista de trofeos) o prioridad preferida.
- *     - Memoria de fallos por juego (failedProvidersByGame): si una IA falla o da timeout/429 en un juego, NO vuelve a
- *       intentarse en ese juego hasta haber probado TODAS las demás IAs configuradas.
- *     - Carga progresiva por lotes (Progressive Chunking):
- *         Paso 1: Carga en ~2-4s los Datos del Platino + total estimado de trofeos + primeros 18 trofeos (y los pinta ya en pantalla).
- *         Paso 2..N: Si el juego tiene más trofeos (ej. 53 en The Witcher 3), descarga los siguientes bloques de 18 en 18
- *                    actualizando la interfaz en vivo y guardando cada avance en IndexedDB (0 riesgo de timeout).
- *     - Completado incremental ("Actualizar lo que falte"): recibe los trofeos que ya tienes bien y pide ÚNICAMENTE los ausentes
- *       o las filas "--" de Datos del Platino sin re-descargar ni sobrescribir lo que ya tenías.
+ *     - Cero listas rígidas obsoletas: consulta primero el catálogo vivo (`/models`) de cada proveedor con tu propia clave
+ *       y memoriza durante 7 días el mejor modelo activo de texto/chat para esa cuenta (regenerando al instante si da 404/EOL).
+ *     - Carga progresiva de trofeos por lotes de 18 (sin timeouts) + completado incremental ("Actualizar" inferior solo pide lo que falte).
+ *     - Rotación anti-bucle por juego: si una IA falla en un juego, no vuelve a probarse en ese juego hasta haber rotado por las demás configuradas.
  */
 import { getCustomProxy } from "./http";
 
@@ -25,55 +20,62 @@ const STORAGE_KEYS = {
   MISTRAL: "guias_mistral_api_key",
   NVIDIA: "guias_nvidia_api_key",
   PREFERRED_PROVIDER: "guias_preferred_ai_provider", // "auto" | "gemini" | "groq" | "mistral" | "nvidia"
-  GEMINI_RESOLVED_MODEL: "guias_gemini_resolved_model_v28",
-  GEMINI_DISCOVERY_TS: "guias_gemini_model_discovery_ts_v28",
+  RESOLVED_MODEL_MAP: "guias_resolved_ai_models_v29",
 };
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
-const MISTRAL_API_URL = "https://api.mistral.ai/v1/chat/completions";
-const NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
+const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
+const MISTRAL_BASE_URL = "https://api.mistral.ai/v1";
+const NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1";
 
-const VERIFIED_GEMINI_MODELS = [
+// Respaldos estáticos vigentes en Dic 2026 (solo se usan si /models no responde)
+const FALLBACK_GEMINI_MODELS = [
   "gemini-3.8-flash",
   "gemini-4-hydrogen",
   "gemini-3.5-flash-lite",
   "gemini-3.6-flash",
-  "gemini-3-flash",
 ];
 
-const DEPRECATED_GEMINI_RE =
-  /^(?:gemini-1\.|gemini-2\.0|gemini-2\.5-flash$|gemini-2\.5-pro|gemini-3-pro|gemini-3\.7-flash|gemini-3\.8-flash-lite$|gemini-4-argon)/i;
-
-const GROQ_MODELS = [
-  "llama-3.3-70b-versatile",
+const FALLBACK_GROQ_MODELS = [
+  "meta-llama/llama-4-maverick-17b-128e-instruct",
   "meta-llama/llama-4-scout-17b-16e-instruct",
-  "llama-3.1-8b-instant",
+  "openai/gpt-oss-120b",
+  "moonshotai/kimi-k2-instruct-0905",
+  "openai/gpt-oss-20b",
 ];
 
-const MISTRAL_MODELS = [
+const FALLBACK_MISTRAL_MODELS = [
+  "open-mistral-nemo",
   "mistral-small-latest",
-  "mistral-large-latest",
+  "ministral-8b-latest",
+  "open-mistral-7b",
 ];
 
-const NVIDIA_MODELS = [
-  "meta/llama-3.3-70b-instruct",
-  "meta/llama-3.1-70b-instruct",
+const FALLBACK_NVIDIA_MODELS = [
+  "nvidia/nemotron-3.5-lightning-30b-a3b",
+  "nvidia/llama-3.3-nemotron-super-49b-v1",
+  "qwen/qwen3-235b-a22b",
+  "deepseek-ai/deepseek-v4-flash-0731",
 ];
+
+// Modelos retirados o restringidos a Enterprise que jamás deben elegirse
+const RETIRED_MODELS_RE =
+  /(?:^gemini-1\.|^gemini-2\.0|^gemini-2\.5-flash$|^gemini-2\.5-pro|^gemini-3-pro|^gemini-3\.7-flash|^gemini-3\.8-flash-lite$|^gemini-4-argon|^llama-3\.1-8b-instant$|^llama-3\.3-70b-versatile$|^groq\/compound|^meta\/llama-3\.1-70b-instruct$|^deepseek-ai\/deepseek-r1$)/i;
+
+// Filtros para excluir modelos que NO son de chat/texto (audio, whisper, guard, embeddings, visión pura, rerank, moderación)
+const NON_CHAT_MODEL_RE =
+  /(?:whisper|tts|playai|orpheus|embed|rerank|moderation|guard|shield|safety|vision-only|pixtral|voxtral|ocr|codestral-embed|bge-|e5-|nv-embed|clip|sdxl|stable-diffusion|flux|cosmos|vila|neva|deplot|paligemma|fuyu|streampetr|vista3d|alphafold|molmim|genmol|evo2)/i;
 
 export const AI_PROVIDER_OPTIONS = [
   { id: "auto", label: "Automático Inteligente (según año y n.º de trofeos)" },
   { id: "gemini", label: "Priorizar Google AI Studio (Gemini)" },
   { id: "groq", label: "Priorizar Groq (Ultrarrápido)" },
-  { id: "mistral", label: "Priorizar Mistral AI" },
   { id: "nvidia", label: "Priorizar NVIDIA NIM (requiere Worker)" },
+  { id: "mistral", label: "Priorizar Mistral AI" },
 ];
 
-let cachedDiscoveredGeminiModels = null;
+const liveCatalogCache = new Map();
 const inflightMap = new Map();
-
-// Registro por juego de IAs que han fallado -> Map<gameId, Set<providerId>>
-// Garantiza que si una IA falla en un juego, NO se reintenta en ese juego hasta haber agotado todas las demás configuradas.
 const failedProvidersByGame = new Map();
 
 function getCleanWorkerBase() {
@@ -94,6 +96,47 @@ function getCleanWorkerBase() {
   }
 }
 
+// ------------------------------------------------ Memoria de Modelos Verificados por Proveedor
+function loadRememberedModel(providerId) {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.RESOLVED_MODEL_MAP);
+    const map = raw ? JSON.parse(raw) : {};
+    const entry = map?.[providerId];
+    if (!entry?.model || RETIRED_MODELS_RE.test(entry.model)) return "";
+    if (Date.now() - Number(entry.ts || 0) > 7 * 24 * 60 * 60 * 1000) return "";
+    return entry.model;
+  } catch {
+    return "";
+  }
+}
+
+function saveRememberedModel(providerId, modelId) {
+  if (!providerId || !modelId || RETIRED_MODELS_RE.test(modelId)) return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.RESOLVED_MODEL_MAP);
+    const map = raw ? JSON.parse(raw) : {};
+    map[providerId] = { model: modelId, ts: Date.now() };
+    localStorage.setItem(STORAGE_KEYS.RESOLVED_MODEL_MAP, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function clearRememberedModel(providerId) {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.RESOLVED_MODEL_MAP);
+    if (!raw) return;
+    const map = JSON.parse(raw);
+    if (map?.[providerId]) {
+      delete map[providerId];
+      localStorage.setItem(STORAGE_KEYS.RESOLVED_MODEL_MAP, JSON.stringify(map));
+    }
+  } catch {
+    // ignore
+  }
+  liveCatalogCache.delete(providerId);
+}
+
 // ------------------------------------------------ Getters & Setters de Claves API Locales
 export function getGeminiApiKey() {
   try {
@@ -106,13 +149,9 @@ export function getGeminiApiKey() {
 export function setGeminiApiKey(key) {
   try {
     const clean = (key || "").trim();
-    cachedDiscoveredGeminiModels = null;
+    clearRememberedModel("gemini");
     if (clean) localStorage.setItem(STORAGE_KEYS.GEMINI, clean);
-    else {
-      localStorage.removeItem(STORAGE_KEYS.GEMINI);
-      localStorage.removeItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL);
-      localStorage.removeItem(STORAGE_KEYS.GEMINI_DISCOVERY_TS);
-    }
+    else localStorage.removeItem(STORAGE_KEYS.GEMINI);
   } catch {
     // ignore
   }
@@ -129,6 +168,7 @@ export function getGroqApiKey() {
 export function setGroqApiKey(key) {
   try {
     const clean = (key || "").trim();
+    clearRememberedModel("groq");
     if (clean) localStorage.setItem(STORAGE_KEYS.GROQ, clean);
     else localStorage.removeItem(STORAGE_KEYS.GROQ);
   } catch {
@@ -147,6 +187,7 @@ export function getMistralApiKey() {
 export function setMistralApiKey(key) {
   try {
     const clean = (key || "").trim();
+    clearRememberedModel("mistral");
     if (clean) localStorage.setItem(STORAGE_KEYS.MISTRAL, clean);
     else localStorage.removeItem(STORAGE_KEYS.MISTRAL);
   } catch {
@@ -158,7 +199,6 @@ export function getNvidiaApiKey() {
   try {
     return (localStorage.getItem(STORAGE_KEYS.NVIDIA) || "").trim();
   } catch {
-    // ignore
     return "";
   }
 }
@@ -166,6 +206,7 @@ export function getNvidiaApiKey() {
 export function setNvidiaApiKey(key) {
   try {
     const clean = (key || "").trim();
+    clearRememberedModel("nvidia");
     if (clean) localStorage.setItem(STORAGE_KEYS.NVIDIA, clean);
     else localStorage.removeItem(STORAGE_KEYS.NVIDIA);
   } catch {
@@ -203,9 +244,8 @@ export function getConfiguredAiProviders() {
   const list = [];
   if (getGeminiApiKey().length >= 16) list.push("gemini");
   if (getGroqApiKey().length >= 16) list.push("groq");
-  if (getMistralApiKey().length >= 16) list.push("mistral");
-  // NVIDIA requiere Worker configurado para evitar bloqueo CORS del navegador
   if (getNvidiaApiKey().length >= 16 && Boolean(getCleanWorkerBase())) list.push("nvidia");
+  if (getMistralApiKey().length >= 16) list.push("mistral");
   return list;
 }
 
@@ -218,7 +258,6 @@ export function hasAnyAiApiKey() {
   );
 }
 
-// Mantener alias retrocompatible para componentes que importan hasGeminiApiKey
 export function hasGeminiApiKey() {
   return getConfiguredAiProviders().length > 0;
 }
@@ -232,14 +271,6 @@ function recordProviderFailureForGame(gameKey, providerId) {
   failedProvidersByGame.get(gameKey).add(providerId);
 }
 
-/**
- * Ordena los proveedores configurados eligiendo el óptimo según:
- *  - Año de lanzamiento (juegos nuevos >= 2025 priorizan Gemini por tener Google Search Grounding).
- *  - Cantidad de trofeos / lotes largos (juegos con >= 35 trofeos o <= 2024 priorizan Groq por velocidad +400 tok/s, luego Mistral/Gemini/NVIDIA).
- *  - Preferencia explícita del usuario si no está en "auto".
- *  - Memoria de fallos en este juego: cualquier proveedor que ya haya fallado en este juego pasa al final;
- *    solo cuando TODOS los configurados han sido probados se reinicia el ciclo para ese juego.
- */
 function selectProviderOrderForTask(gameKey, { releaseYear = null, expectedTotalTrophies = 0, needsWebSearch = false } = {}) {
   const configured = getConfiguredAiProviders();
   if (configured.length <= 1) return configured;
@@ -250,16 +281,13 @@ function selectProviderOrderForTask(gameKey, { releaseYear = null, expectedTotal
 
   let idealOrder;
   if (pref !== "auto" && configured.includes(pref)) {
-    idealOrder = [pref, ...["groq", "gemini", "mistral", "nvidia"].filter((p) => p !== pref)];
+    idealOrder = [pref, ...["groq", "gemini", "nvidia", "mistral"].filter((p) => p !== pref)];
   } else if (isNewRelease) {
-    // Lanzamientos recientes (2025-2026+): Gemini primero por su conexión a búsqueda web en vivo
-    idealOrder = ["gemini", "groq", "mistral", "nvidia"];
+    idealOrder = ["gemini", "groq", "nvidia", "mistral"];
   } else if (isLargeList) {
-    // Juegos largos (ej. The Witcher 3 con 53 trofeos): Groq primero (2s sin timeout), luego Mistral, NVIDIA y Gemini
-    idealOrder = ["groq", "mistral", "nvidia", "gemini"];
+    idealOrder = ["groq", "nvidia", "gemini", "mistral"];
   } else {
-    // Equilibrio general rápido y ahorro de cuota de Google
-    idealOrder = ["groq", "gemini", "mistral", "nvidia"];
+    idealOrder = ["groq", "gemini", "nvidia", "mistral"];
   }
 
   const available = idealOrder.filter((p) => configured.includes(p));
@@ -269,7 +297,6 @@ function selectProviderOrderForTask(gameKey, { releaseYear = null, expectedTotal
 
   const untried = available.filter((p) => !failedSet.has(p));
   if (untried.length === 0) {
-    // Ya se probaron todas las configuradas en este juego: reiniciar memoria del juego y rotar
     failedProvidersByGame.delete(gameKey);
     return available;
   }
@@ -278,9 +305,11 @@ function selectProviderOrderForTask(gameKey, { releaseYear = null, expectedTotal
   return [...untried, ...previouslyFailed];
 }
 
-// ------------------------------------------------ Extractor y Reparador de JSON
+// ------------------------------------------------ Extractor y Reparador de JSON (soporta bloques <think>...</think> de Qwen/DeepSeek/Nemotron)
 function extractOrRepairJson(rawText = "") {
-  const txt = String(rawText || "").trim();
+  let txt = String(rawText || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
   if (!txt) return null;
 
   const fenced = txt.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -327,36 +356,112 @@ function createFriendlyTimeoutController(timeoutMs, providerLabel) {
 function normalizeAbortError(err, providerLabel) {
   const msg = String(err?.message || err || "");
   if (err?.name === "AbortError" || /aborted without reason|signal is aborted/i.test(msg)) {
-    return new Error(`${providerLabel} tardó demasiado en responder y se canceló para pasar a otra vía.`);
+    return new Error(`${providerLabel} tardó demasiado en responder y se pasó a la siguiente opción.`);
   }
   return err instanceof Error ? err : new Error(msg || `Error en ${providerLabel}`);
 }
 
-// ------------------------------------------------ Adaptador 1: Google AI Studio (Gemini)
-function getRememberedGeminiModel() {
-  try {
-    const m = (localStorage.getItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL) || "").trim();
-    if (!m || DEPRECATED_GEMINI_RE.test(m)) return "";
-    const ts = Number(localStorage.getItem(STORAGE_KEYS.GEMINI_DISCOVERY_TS) || 0);
-    return ts > 0 && Date.now() - ts < 7 * 24 * 60 * 60 * 1000 ? m : "";
-  } catch {
-    return "";
+// ------------------------------------------------ Auto-Descubrimiento en Vivo de Catálogos (/models) para Groq, Mistral, NVIDIA y Gemini
+function rankOpenAiModelForProvider(providerId, id) {
+  const low = id.toLowerCase();
+  if (providerId === "groq") {
+    if (low.includes("llama-4-maverick")) return 1000;
+    if (low.includes("gpt-oss-120b")) return 980;
+    if (low.includes("kimi-k2")) return 960;
+    if (low.includes("llama-4-scout")) return 940;
+    if (low.includes("gpt-oss-20b")) return 910;
+    if (low.includes("qwen3-32b") || low.includes("qwen")) return 880;
+    if (low.includes("llama")) return 800;
+    return 500;
   }
+
+  if (providerId === "nvidia") {
+    if (low.includes("nemotron") && (low.includes("super") || low.includes("ultra") || low.includes("lightning") || low.includes("70b") || low.includes("49b") || low.includes("30b"))) return 1000;
+    if (low.includes("llama-3.3-70b") || low.includes("llama-4")) return 975;
+    if (low.includes("qwen3") && (low.includes("235b") || low.includes("32b") || low.includes("72b"))) return 950;
+    if (low.includes("deepseek-v4") || low.includes("deepseek-v3")) return 930;
+    if (low.includes("mistral") || low.includes("gemma-3-27b")) return 860;
+    if (low.includes("instruct") || low.includes("chat")) return 720;
+    return 450;
+  }
+
+  if (providerId === "mistral") {
+    // En cuentas gratuitas/básicas de Mistral, los modelos open-mistral-nemo / ministral / small suelen ser los de menor restricción de tier
+    if (low === "open-mistral-nemo" || low.includes("nemo")) return 1000;
+    if (low === "mistral-small-latest" || low.startsWith("mistral-small")) return 970;
+    if (low.startsWith("ministral-8b")) return 940;
+    if (low === "open-mistral-7b") return 910;
+    if (low.startsWith("mistral-medium") || low.startsWith("mistral-large")) return 850;
+    return 500;
+  }
+
+  return 500;
 }
 
-function setRememberedGeminiModel(modelId) {
+async function discoverOpenAiCompatibleModels(providerId, apiKey, { force = false } = {}) {
+  if (!force && liveCatalogCache.get(providerId)?.length) {
+    return liveCatalogCache.get(providerId);
+  }
+
+  let modelsUrl = "";
+  const headers = { Accept: "application/json" };
+
+  if (providerId === "groq") {
+    modelsUrl = `${GROQ_BASE_URL}/models`;
+    headers.Authorization = `Bearer ${apiKey}`;
+  } else if (providerId === "mistral") {
+    modelsUrl = `${MISTRAL_BASE_URL}/models`;
+    headers.Authorization = `Bearer ${apiKey}`;
+  } else if (providerId === "nvidia") {
+    const workerBase = getCleanWorkerBase();
+    const rawNvidiaModelsUrl = `${NVIDIA_BASE_URL}/models`;
+    modelsUrl = workerBase ? `${workerBase}?url=${encodeURIComponent(rawNvidiaModelsUrl)}` : rawNvidiaModelsUrl;
+    // El endpoint /v1/models de NVIDIA NIM es público; enviamos Authorization solo si vamos directo o por Worker
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  if (!modelsUrl) return [];
+
   try {
-    if (modelId && !DEPRECATED_GEMINI_RE.test(modelId)) {
-      localStorage.setItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL, modelId);
-      localStorage.setItem(STORAGE_KEYS.GEMINI_DISCOVERY_TS, String(Date.now()));
+    const res = await fetch(modelsUrl, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(8500),
+      credentials: "omit",
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    const list = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
+
+    const validIds = [];
+    const seen = new Set();
+
+    for (const item of list) {
+      if (item?.active === false || item?.deprecated === true) continue;
+      const id = String(item?.id || item?.name || "").trim();
+      if (!id || seen.has(id)) continue;
+      if (RETIRED_MODELS_RE.test(id) || NON_CHAT_MODEL_RE.test(id)) continue;
+      // Si el catálogo de Mistral incluye capabilities, respetar completion_chat !== false
+      if (item?.capabilities && item.capabilities.completion_chat === false) continue;
+      seen.add(id);
+      validIds.push(id);
     }
+
+    validIds.sort((a, b) => rankOpenAiModelForProvider(providerId, b) - rankOpenAiModelForProvider(providerId, a));
+
+    if (validIds.length > 0) {
+      liveCatalogCache.set(providerId, validIds);
+    }
+    return validIds;
   } catch {
-    // ignore
+    return [];
   }
 }
 
 async function discoverLiveGeminiModels(apiKey, force = false) {
-  if (!force && cachedDiscoveredGeminiModels?.length) return cachedDiscoveredGeminiModels;
+  if (!force && liveCatalogCache.get("gemini")?.length) {
+    return liveCatalogCache.get("gemini");
+  }
   try {
     const res = await fetch(`${GEMINI_API_BASE}?key=${encodeURIComponent(apiKey)}&pageSize=100`, {
       method: "GET",
@@ -370,8 +475,8 @@ async function discoverLiveGeminiModels(apiKey, force = false) {
         const name = String(m?.name || "").replace(/^models\//, "");
         const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
         if (!name.startsWith("gemini-") || !methods.includes("generateContent")) return false;
-        if (DEPRECATED_GEMINI_RE.test(name)) return false;
-        if (/(?:tts|image|audio|embedding|veo|imagen|aqa|vision|live|native-audio|computer-use|robotics|omni|cyber|deep-research|transcribe)/i.test(name)) {
+        if (RETIRED_MODELS_RE.test(name) || NON_CHAT_MODEL_RE.test(name)) return false;
+        if (/(?:veo|imagen|aqa|live|native-audio|computer-use|robotics|omni|cyber|deep-research|transcribe)/i.test(name)) {
           return false;
         }
         return true;
@@ -387,29 +492,30 @@ async function discoverLiveGeminiModels(apiKey, force = false) {
       return id.includes("flash") || id.includes("hydrogen") ? 600 : 400;
     };
     valid.sort((a, b) => rank(b) - rank(a));
-    if (valid.length) cachedDiscoveredGeminiModels = valid;
+    if (valid.length) liveCatalogCache.set("gemini", valid);
     return valid;
   } catch {
     return [];
   }
 }
 
+// ------------------------------------------------ Adaptador 1: Google AI Studio (Gemini)
 async function callGeminiProvider(promptText, { useSearchGrounding = false, explicitKey = null, timeoutMs = 34000, forceDiscovery = false } = {}) {
   const apiKey = (explicitKey ?? getGeminiApiKey()).trim();
   if (!apiKey) throw new Error("Falta API Key de Google AI Studio.");
 
-  const remembered = forceDiscovery ? "" : getRememberedGeminiModel();
+  const remembered = forceDiscovery ? "" : loadRememberedModel("gemini");
   const discovered = remembered && !forceDiscovery ? [] : await discoverLiveGeminiModels(apiKey, forceDiscovery);
   const candidates = [];
   const pushM = (m) => {
-    if (m && !DEPRECATED_GEMINI_RE.test(m) && !candidates.includes(m)) candidates.push(m);
+    if (m && !RETIRED_MODELS_RE.test(m) && !candidates.includes(m)) candidates.push(m);
   };
   if (remembered) pushM(remembered);
-  for (const m of (discovered.length ? discovered : VERIFIED_GEMINI_MODELS).slice(0, 3)) pushM(m);
+  for (const m of (discovered.length ? discovered : FALLBACK_GEMINI_MODELS).slice(0, 4)) pushM(m);
 
   let lastErr = null;
 
-  for (const model of candidates.slice(0, 3)) {
+  for (const model of candidates.slice(0, 4)) {
     const genConfig = {
       maxOutputTokens: 16384,
       ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
@@ -437,8 +543,8 @@ async function callGeminiProvider(promptText, { useSearchGrounding = false, expl
         if (res.status === 401 || /api key not valid|api_key_invalid/i.test(errMsg)) {
           throw new Error("API Key de Google AI Studio inválida.");
         }
-        if (res.status === 404) {
-          localStorage.removeItem(STORAGE_KEYS.GEMINI_RESOLVED_MODEL);
+        if (res.status === 404 || /not found|no longer available/i.test(errMsg)) {
+          clearRememberedModel("gemini");
         }
         lastErr = new Error(errMsg);
         continue;
@@ -447,7 +553,7 @@ async function callGeminiProvider(promptText, { useSearchGrounding = false, expl
       const parts = (data?.candidates?.[0]?.content?.parts || []).filter((p) => !p?.thought);
       const parsed = extractOrRepairJson(parts.map((p) => p?.text || "").join("\n"));
       if (parsed && typeof parsed === "object") {
-        setRememberedGeminiModel(model);
+        saveRememberedModel("gemini", model);
         return { parsed, provider: "gemini", model };
       }
       lastErr = new Error("Google AI devolvió un JSON incompleto.");
@@ -459,32 +565,32 @@ async function callGeminiProvider(promptText, { useSearchGrounding = false, expl
   throw lastErr || new Error("No se pudo obtener respuesta de Google AI Studio.");
 }
 
-// ------------------------------------------------ Adaptador 2, 3 y 4: OpenAI-Compatible (Groq, Mistral y NVIDIA vía Worker)
+// ------------------------------------------------ Adaptadores 2, 3 y 4: Groq, Mistral AI y NVIDIA NIM (con descubrimiento vivo /models)
 async function callOpenAiCompatibleProvider(
   providerId,
   promptText,
-  { explicitKey = null, timeoutMs = 26000 } = {},
+  { explicitKey = null, timeoutMs = 26000, forceDiscovery = false } = {},
 ) {
   let apiKey = "";
-  let endpoint = "";
-  let models = [];
+  let chatEndpoint = "";
+  let fallbackModels = [];
   let label = "";
   let useWorkerProxy = false;
 
   if (providerId === "groq") {
     apiKey = (explicitKey ?? getGroqApiKey()).trim();
-    endpoint = GROQ_API_URL;
-    models = GROQ_MODELS;
+    chatEndpoint = `${GROQ_BASE_URL}/chat/completions`;
+    fallbackModels = FALLBACK_GROQ_MODELS;
     label = "Groq";
   } else if (providerId === "mistral") {
     apiKey = (explicitKey ?? getMistralApiKey()).trim();
-    endpoint = MISTRAL_API_URL;
-    models = MISTRAL_MODELS;
+    chatEndpoint = `${MISTRAL_BASE_URL}/chat/completions`;
+    fallbackModels = FALLBACK_MISTRAL_MODELS;
     label = "Mistral AI";
   } else if (providerId === "nvidia") {
     apiKey = (explicitKey ?? getNvidiaApiKey()).trim();
-    endpoint = NVIDIA_API_URL;
-    models = NVIDIA_MODELS;
+    chatEndpoint = `${NVIDIA_BASE_URL}/chat/completions`;
+    fallbackModels = FALLBACK_NVIDIA_MODELS;
     label = "NVIDIA NIM";
     useWorkerProxy = true;
   } else {
@@ -493,36 +599,58 @@ async function callOpenAiCompatibleProvider(
 
   if (!apiKey) throw new Error(`Falta configurar la API Key de ${label}.`);
 
-  let fetchUrl = endpoint;
+  let fetchUrl = chatEndpoint;
   if (useWorkerProxy) {
     const workerBase = getCleanWorkerBase();
     if (!workerBase) {
       throw new Error("Para usar NVIDIA NIM desde el navegador necesitas tener guardada la URL de tu Cloudflare Worker arriba.");
     }
-    fetchUrl = `${workerBase}?url=${encodeURIComponent(endpoint)}`;
+    fetchUrl = `${workerBase}?url=${encodeURIComponent(chatEndpoint)}`;
+  }
+
+  // 1) Obtener lista real de modelos activos en esta cuenta consultando GET /models
+  const remembered = forceDiscovery ? "" : loadRememberedModel(providerId);
+  const discovered =
+    remembered && !forceDiscovery
+      ? []
+      : await discoverOpenAiCompatibleModels(providerId, apiKey, { force: forceDiscovery });
+
+  const candidates = [];
+  const addCand = (m) => {
+    if (m && !RETIRED_MODELS_RE.test(m) && !candidates.includes(m)) candidates.push(m);
+  };
+  if (remembered) addCand(remembered);
+  for (const dm of discovered.slice(0, 6)) addCand(dm);
+  if (candidates.length === 0) {
+    for (const fm of fallbackModels) addCand(fm);
   }
 
   let lastErr = null;
+  let subscriptionBlockedCount = 0;
+  const modelsToTry = candidates.slice(0, 5);
 
-  for (const model of models) {
+  for (const model of modelsToTry) {
     const { ctrl, clear } = createFriendlyTimeoutController(timeoutMs, `${label} (${model})`);
     try {
+      const baseMessages = [
+        {
+          role: "system",
+          content:
+            "Eres una base de datos experta de trofeos oficiales de PlayStation en español. Responde SIEMPRE únicamente con un objeto JSON válido sin texto adicional.",
+        },
+        { role: "user", content: promptText },
+      ];
+
+      // En NVIDIA algunos modelos razonadores no admiten response_format json_object; en Groq algunos exigen max_completion_tokens
       const payload = {
         model,
-        messages: [
-          {
-            role: "system",
-            content:
-              "Eres una base de datos experta de trofeos oficiales de PlayStation en español. Responde SIEMPRE únicamente con un objeto JSON válido sin texto adicional.",
-          },
-          { role: "user", content: promptText },
-        ],
+        messages: baseMessages,
         temperature: 0.1,
-        max_tokens: 8192,
-        response_format: { type: "json_object" },
+        max_tokens: 4096,
+        ...(providerId === "nvidia" ? {} : { response_format: { type: "json_object" } }),
       };
 
-      const res = await fetch(fetchUrl, {
+      let res = await fetch(fetchUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -534,49 +662,83 @@ async function callOpenAiCompatibleProvider(
       });
       clear();
 
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        const errMsg = data?.error?.message || data?.detail || data?.message || `HTTP ${res.status}`;
-        // Si algún modelo concreto no soporta response_format json_object (400), reintentar sin response_format
-        if (res.status === 400 && /response_format|json_object/i.test(String(errMsg))) {
+      let data = await res.json().catch(() => null);
+
+      // Si un modelo concreto rechazó response_format o max_tokens (400/422), reintentar limpio sin response_format
+      if (!res.ok && (res.status === 400 || res.status === 422)) {
+        const errHint = JSON.stringify(data || "");
+        if (/response_format|json_object|max_tokens|temperature/i.test(errHint)) {
           const { ctrl: c2, clear: cl2 } = createFriendlyTimeoutController(timeoutMs, label);
           try {
-            const { response_format, ...fallbackPayload } = payload;
-            const r2 = await fetch(fetchUrl, {
+            res = await fetch(fetchUrl, {
               method: "POST",
               headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-              body: JSON.stringify(fallbackPayload),
+              body: JSON.stringify({ model, messages: baseMessages, max_tokens: 4096 }),
               signal: c2.signal,
               credentials: "omit",
             });
             cl2();
-            const d2 = await r2.json().catch(() => null);
-            if (r2.ok) {
-              const content2 = d2?.choices?.[0]?.message?.content || "";
-              const p2 = extractOrRepairJson(content2);
-              if (p2) return { parsed: p2, provider: providerId, model };
-            }
+            data = await res.json().catch(() => null);
           } catch {
             cl2();
           }
         }
-        if (res.status === 401) {
+      }
+
+      if (!res.ok) {
+        const rawErr = data?.error?.message || data?.detail || data?.message || `HTTP ${res.status}`;
+        const errStr = typeof rawErr === "string" ? rawErr : JSON.stringify(rawErr);
+
+        if (res.status === 401 || /invalid api key|unauthorized/i.test(errStr)) {
           throw new Error(`La API Key de ${label} no es válida.`);
         }
-        lastErr = new Error(`${label}: ${errMsg}`);
+
+        // Si el modelo estaba recordado y ahora dio EOL / does not exist / not found, limpiar caché de modelo y probar el siguiente del catálogo vivo
+        if (
+          res.status === 404 ||
+          /does not exist|end of life|no longer available|decommissioned|not found/i.test(errStr)
+        ) {
+          clearRememberedModel(providerId);
+          // Si no habíamos consultado el catálogo vivo todavía porque usábamos remembered, consultarlo ahora mismo
+          if (discovered.length === 0) {
+            const freshList = await discoverOpenAiCompatibleModels(providerId, apiKey, { force: true });
+            for (const fm of freshList.slice(0, 4)) {
+              if (!modelsToTry.includes(fm)) modelsToTry.push(fm);
+            }
+          }
+          lastErr = new Error(`${label}: ${errStr}`);
+          continue;
+        }
+
+        // Caso especial Mistral (desde nov-2026 Mistral desactivó el uso gratuito de API en cuentas sin plan/facturación activa)
+        if (/not available in your subscription tier|subscription tier|billing/i.test(errStr)) {
+          subscriptionBlockedCount += 1;
+          lastErr = new Error(errStr);
+          continue;
+        }
+
+        lastErr = new Error(`${label}: ${errStr}`);
         continue;
       }
 
       const content = data?.choices?.[0]?.message?.content || "";
       const parsed = extractOrRepairJson(content);
       if (parsed && typeof parsed === "object") {
+        saveRememberedModel(providerId, model);
         return { parsed, provider: providerId, model };
       }
-      lastErr = new Error(`${label} no devolvió un JSON válido.`);
+      lastErr = new Error(`${label} (${model}) no devolvió un JSON válido.`);
     } catch (err) {
       clear();
+      if (/no es válida|Cloudflare Worker/i.test(err?.message || "")) throw err;
       lastErr = normalizeAbortError(err, label);
     }
+  }
+
+  if (providerId === "mistral" && subscriptionBlockedCount > 0) {
+    throw new Error(
+      "Tu cuenta de Mistral indica «This model is not available in your subscription tier»: Mistral cerró recientemente su API gratuita sin plan activo en console.mistral.ai/billing. Puedes dejarla vacía y usar Google AI Studio, Groq y NVIDIA NIM (que sí son gratuitas).",
+    );
   }
 
   throw lastErr || new Error(`No se pudo conectar con ${label}.`);
@@ -594,7 +756,7 @@ async function runPromptWithSmartFailover(
   });
 
   if (order.length === 0) {
-    throw new Error("Configura al menos una API Key (Google AI Studio, Groq, Mistral o NVIDIA) en Configuración.");
+    throw new Error("Configura al menos una API Key (Google AI Studio, Groq, NVIDIA o Mistral) en Configuración.");
   }
 
   let lastErr = null;
@@ -605,7 +767,6 @@ async function runPromptWithSmartFailover(
           useSearchGrounding: needsWebSearch,
           timeoutMs: needsWebSearch ? Math.max(timeoutMs, 38000) : timeoutMs,
         });
-        // Si pedimos sin búsqueda web y Gemini dijo que necesita buscar en internet para un juego nuevo, hacer 1 llamada con búsqueda
         if (!needsWebSearch && res?.parsed?.needsWebSearch) {
           return await callGeminiProvider(promptText, {
             useSearchGrounding: true,
@@ -616,9 +777,8 @@ async function runPromptWithSmartFailover(
       }
 
       const res = await callOpenAiCompatibleProvider(providerId, promptText, {
-        timeoutMs: providerId === "groq" ? 20000 : timeoutMs,
+        timeoutMs: providerId === "groq" ? 22000 : timeoutMs,
       });
-      // Si un modelo sin internet desconoce un juego muy reciente (needsWebSearch), marcar fallo para este juego y dejar que salte a Gemini!
       if (res?.parsed?.needsWebSearch && order.includes("gemini")) {
         recordProviderFailureForGame(gameKey, providerId);
         continue;
@@ -626,7 +786,6 @@ async function runPromptWithSmartFailover(
       return res;
     } catch (err) {
       lastErr = err;
-      // Registrar que esta IA falló en ESTE juego para no volver a intentarla primera hasta haber rotado por las demás!
       recordProviderFailureForGame(gameKey, providerId);
     }
   }
@@ -636,11 +795,11 @@ async function runPromptWithSmartFailover(
 
 // ------------------------------------------------ Verificadores individuales para Configuración
 export async function verifyGeminiApiKey(explicitKey) {
-  cachedDiscoveredGeminiModels = null;
+  clearRememberedModel("gemini");
   const { model } = await callGeminiProvider('Devuelve exactamente este JSON: {"ok":true}', {
     useSearchGrounding: false,
     explicitKey,
-    timeoutMs: 14000,
+    timeoutMs: 15000,
     forceDiscovery: true,
   });
   return model;
@@ -648,10 +807,11 @@ export async function verifyGeminiApiKey(explicitKey) {
 
 export async function verifyProviderApiKey(providerId, explicitKey) {
   if (providerId === "gemini") return verifyGeminiApiKey(explicitKey);
+  clearRememberedModel(providerId);
   const { model } = await callOpenAiCompatibleProvider(
     providerId,
-    'Devuelve exactamente este JSON: {"ok":true}',
-    { explicitKey, timeoutMs: 14000 },
+    'Devuelve exactamente este objeto JSON sin texto adicional: {"ok":true}',
+    { explicitKey, timeoutMs: 18000, forceDiscovery: true },
   );
   return model;
 }
@@ -677,13 +837,8 @@ export function buildFlexibleTitleAliases(rawTitle = "") {
 // CARGA PROGRESIVA POR LOTES (CHUNKED STREAMING) + COMPLETADO INCREMENTAL
 // ============================================================================
 
-const TROPHY_BATCH_SIZE = 18; // Lotes pequeños de 18 trofeos -> respuesta en 2-6s y CERO timeouts incluso en juegos de 60 trofeos
+const TROPHY_BATCH_SIZE = 18;
 
-/**
- * Carga los trofeos poco a poco por lotes de 18 y soporta rellenar ÚNICAMENTE los que falten:
- *  - `existingData`: si ya tenemos p. ej. 15 de 53 trofeos (o faltan Datos del Platino), conserva intactos esos 15
- *    y pide exclusivamente los trofeos restantes en lotes de 18, emitiendo `onBatchProgress(partialResult)` tras cada lote!
- */
 export async function fetchTrophiesProgressiveMultiAi(
   gameTitle,
   {
@@ -719,7 +874,6 @@ export async function fetchTrophiesProgressiveMultiAi(
     const specsHaveMissing =
       !currentSpecs || Object.values(currentSpecs).some((v) => !v || v === "--");
 
-    // PASO 1: Si aún no tenemos trofeos o nos faltan Datos del Platino / conocer el total real del juego base
     if (accumulatedTrophies.length === 0 || specsHaveMissing || expectedTotal === 0) {
       const alreadyNames = accumulatedTrophies.map((t) => t.name);
       const excludeClause =
@@ -817,7 +971,6 @@ JSON compacto obligatorio:
       }
     }
 
-    // PASOS 2..N: Traer en lotes rápidos de 18 trofeos ÚNICAMENTE los que falten hasta completar `expectedTotal` (máx 4 lotes extra)
     const targetTotal = expectedTotal > accumulatedTrophies.length ? expectedTotal : 0;
     let safetyBatches = 0;
 
@@ -858,7 +1011,6 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
         const incoming = Array.isArray(pb?.trophies) ? pb.trophies : [];
         if (incoming.length === 0) break;
 
-        // Filtrar cualquier repetido por nombre normalizado antes de añadir
         const existingNormSet = new Set(
           accumulatedTrophies.map((t) =>
             String(t?.name || "")
@@ -895,7 +1047,6 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
 
         if (pb?.hasMore === false) break;
       } catch {
-        // Si un lote intermedio falla tras agotar proveedores, conservamos todos los trofeos ya descargados!
         break;
       }
     }
@@ -919,7 +1070,6 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
   }
 }
 
-// Alias retrocompatible
 export async function fetchTrophiesViaGeminiAi(
   gameTitle,
   platformHint = "PS5",

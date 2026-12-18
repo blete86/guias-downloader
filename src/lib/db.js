@@ -51,7 +51,7 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 11;
+const DB_VERSION = 12;
 
 let dbPromise = null;
 
@@ -102,7 +102,7 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("trophies")) {
         db.createObjectStore("trophies", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 11) {
+      } else if (event.oldVersion > 0 && event.oldVersion < 12) {
         // Limpiar trofeos cacheados antiguos que podían apuntar a otro juego antes de la validación estricta v10
         req.transaction.objectStore("trophies").clear();
       }

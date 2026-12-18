@@ -1,14 +1,18 @@
 /**
- * Guías Downloader — Cloudflare Worker Unificado v3:
- *   1. Proxy CORS de alta velocidad con Referer inteligente (LaPS4, GamerBase, SteamGridDB, Metacritic, HLTB, GOG, Bing).
- *   2. Buscador directo opcional de HowLongToBeat (?hltb=...).
- *   3. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil en Cloudflare KV (AES-256-GCM):
+ * Guías Downloader — Cloudflare Worker Unificado v4:
+ *   1. Proxy CORS de alta velocidad con Referer inteligente y soporte es-ES (LaPS4, GamerBase, Exophase ES, PSNProfiles ES, SteamGridDB).
+ *   2. Descubridor directo en el borde para Trofeos en Español (?trophies_discover=1&q=...).
+ *   3. Buscador directo de HowLongToBeat (?hltb=...).
+ *   4. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil en Cloudflare KV (AES-256-GCM):
  *      - Binding KV requerido en Settings → Bindings: GUIAS_KV
  *      - Variable Secreta requerida en Settings → Variables and Secrets: SYNC_SECRET
  */
 
 const VAULT_PRIMARY_KEY = "guias_downloader_vault_v1";
 const VAULT_BACKUP_KEY = "guias_downloader_vault_v1_prev";
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 function buildCorsHeaders(request, env) {
   const configuredOrigin = env && env.ALLOWED_ORIGIN ? String(env.ALLOWED_ORIGIN).trim() : "*";
@@ -213,7 +217,7 @@ async function handleHltbSearch(gameTitle, corsHeaders) {
     let apiPath = "/api/search";
     try {
       const homeResp = await fetch("https://howlongtobeat.com/", {
-        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+        headers: { "User-Agent": BROWSER_UA },
       });
       const html = await homeResp.text();
       const scriptMatch = html.match(/src="(\/_next\/static\/chunks\/pages\/_app-[^"]+\.js)"/);
@@ -233,7 +237,7 @@ async function handleHltbSearch(gameTitle, corsHeaders) {
         "Content-Type": "application/json",
         Origin: "https://howlongtobeat.com",
         Referer: "https://howlongtobeat.com/",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": BROWSER_UA,
       },
       body: JSON.stringify(payload),
     });
@@ -264,6 +268,157 @@ async function handleHltbSearch(gameTitle, corsHeaders) {
   }
 }
 
+function toSlug(text) {
+  return (text || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " ")
+    .replace(/['’`]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+async function extractLinksFromSearchEngine(query, domainPattern) {
+  const found = [];
+  const seen = new Set();
+  const add = (raw) => {
+    try {
+      const u = new URL(raw);
+      if (!domainPattern.test(u.hostname)) return;
+      const clean = `${u.origin}${u.pathname}`;
+      if (!seen.has(clean)) {
+        seen.add(clean);
+        found.push(clean);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  // Yahoo ES + Bing en paralelo desde el borde de Cloudflare
+  const engines = [
+    `https://es.search.yahoo.com/search?p=${encodeURIComponent(query)}`,
+    `https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=es`,
+  ];
+
+  await Promise.allSettled(
+    engines.map(async (engUrl) => {
+      const r = await fetch(engUrl, {
+        headers: {
+          "User-Agent": BROWSER_UA,
+          "Accept-Language": "es-ES,es;q=0.95",
+          Accept: "text/html,application/xhtml+xml",
+        },
+      });
+      if (!r.ok) return;
+      const html = await r.text();
+      // Yahoo envuelve enlaces en RU=https%3A%2F%2F...
+      for (const m of html.matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+        try {
+          add(decodeURIComponent(m[1]));
+        } catch {
+          // ignore
+        }
+      }
+      for (const m of html.matchAll(/https?:\/\/(?:www\.)?(?:laps4\.com|gamerbase\.net|exophase\.com|psnprofiles\.com)\/[^"'\s<>)]+/gi)) {
+        add(m[0]);
+      }
+    }),
+  );
+
+  return found;
+}
+
+async function handleTrophiesDiscover(gameTitle, corsHeaders) {
+  const cleanTitle = (gameTitle || "").trim();
+  const slug = toSlug(cleanTitle);
+  const out = {
+    ok: true,
+    laps4: [],
+    gamerbase: [],
+    exophaseEs: [],
+    psnprofilesEs: [],
+  };
+
+  if (!cleanTitle) return jsonResponse(out, 200, corsHeaders);
+
+  const directLaps4Candidates = [
+    `https://www.laps4.com/trofeos/${slug}-ps5/`,
+    `https://www.laps4.com/trofeos/${slug}-ps4/`,
+    `https://www.laps4.com/trofeos/${slug}/`,
+    `https://www.laps4.com/trofeos/trofeos-${slug}/`,
+  ];
+
+  await Promise.allSettled([
+    // 1) Sondeo directo ultrarrápido de rutas /trofeos/<slug>-ps5|-ps4/ en LaPS4
+    Promise.allSettled(
+      directLaps4Candidates.map(async (u) => {
+        const r = await fetch(u, {
+          method: "GET",
+          headers: { "User-Agent": BROWSER_UA, "Accept-Language": "es-ES,es;q=0.95" },
+          redirect: "follow",
+        });
+        if (r.ok && r.url && r.url.includes("/trofeos/")) {
+          const sample = (await r.text()).slice(0, 3500);
+          if (!/no encontrada|error 404/i.test(sample)) {
+            out.laps4.push(r.url);
+          }
+        }
+      }),
+    ),
+    // 2) Búsqueda de hilos/guías en LaPS4 (incluyendo guías paso a paso del foro)
+    extractLinksFromSearchEngine(`site:laps4.com trofeos "${cleanTitle}"`, /laps4\.com$/i).then((urls) => {
+      for (const u of urls) {
+        if (/\/(?:trofeos|comunidad\/threads)\//i.test(u) && !out.laps4.includes(u)) {
+          out.laps4.push(u);
+        }
+      }
+    }),
+    // 3) Búsqueda de guías /guias/<slug>-<id> en GamerBase.net
+    extractLinksFromSearchEngine(`site:gamerbase.net/guias "${cleanTitle}"`, /gamerbase\.net$/i).then((urls) => {
+      for (const u of urls) {
+        if (/\/guias\/[a-z0-9-]+/i.test(u) && !out.gamerbase.includes(u)) {
+          out.gamerbase.push(u);
+        }
+      }
+    }),
+    // 4) API pública de Exophase -> genera enlaces directos en ESPAÑOL (/trophies/es/)
+    (async () => {
+      const exoRes = await fetch(
+        `https://api.exophase.com/public/archive/games?q=${encodeURIComponent(cleanTitle)}`,
+        { headers: { "User-Agent": BROWSER_UA, Accept: "application/json" } },
+      );
+      if (exoRes.ok) {
+        const exoJson = await exoRes.json();
+        const list = exoJson?.games?.list || exoJson?.list || [];
+        for (const g of list) {
+          const plat = JSON.stringify(g?.platforms || g?.console || "").toLowerCase();
+          if (!/ps5|ps4|psn|playstation/.test(plat) && !/-ps5|-ps4|-psn/i.test(g?.endpoint_awards || g?.url || "")) {
+            continue;
+          }
+          const rawUrl = g?.url || "";
+          if (rawUrl && rawUrl.includes("exophase.com/game/")) {
+            const esUrl = rawUrl.replace(/\/trophies\/?.*$/i, "/trophies/es/").replace(/\/?$/, (m) => (rawUrl.includes("/trophies") ? m : "/trophies/es/"));
+            if (!out.exophaseEs.includes(esUrl)) out.exophaseEs.push(esUrl);
+          }
+        }
+      }
+    })(),
+    // 5) Respaldo PSNProfiles forzando español (?lang=es)
+    extractLinksFromSearchEngine(`site:psnprofiles.com/trophies "${cleanTitle}"`, /psnprofiles\.com$/i).then((urls) => {
+      for (const u of urls) {
+        if (/\/trophies\//i.test(u)) {
+          const esU = `${u.split("?")[0]}?lang=es`;
+          if (!out.psnprofilesEs.includes(esU)) out.psnprofilesEs.push(esU);
+        }
+      }
+    }),
+  ]);
+
+  return jsonResponse(out, 200, corsHeaders);
+}
+
 export default {
   async fetch(request, env) {
     const corsHeaders = buildCorsHeaders(request, env);
@@ -286,7 +441,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v3",
+          service: "guias-downloader-worker-vault-v4",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           timestamp: new Date().toISOString(),
@@ -298,6 +453,10 @@ export default {
 
     if (reqUrl.searchParams.get("vault") === "1" || reqUrl.pathname.endsWith("/vault")) {
       return handleEncryptedVault(request, reqUrl, env, corsHeaders);
+    }
+
+    if (reqUrl.searchParams.get("trophies_discover") === "1") {
+      return handleTrophiesDiscover(reqUrl.searchParams.get("q") || "", corsHeaders);
     }
 
     const hltbQuery = reqUrl.searchParams.get("hltb");
@@ -315,10 +474,10 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v3",
+          service: "guias-downloader-worker-vault-v4",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
-          usage: "?url=https://... | ?hltb=... | ?ping=1 | ?vault=1",
+          usage: "?url=https://... | ?trophies_discover=1&q=... | ?hltb=... | ?ping=1 | ?vault=1",
         },
         200,
         corsHeaders,
@@ -333,9 +492,8 @@ export default {
     }
 
     const upstreamHeaders = {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-      "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+      "User-Agent": BROWSER_UA,
+      "Accept-Language": "es-ES,es;q=0.95,en;q=0.7",
     };
     if (targetOrigin && !target.includes("steamgriddb.com")) {
       upstreamHeaders["Referer"] = targetOrigin;

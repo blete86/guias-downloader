@@ -383,7 +383,7 @@ export default function TrophiesSection({
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
   const activeSourceId = data?.sourceId || selectedSource || "laps4";
   const activeSourceLabel =
-    data?.sourceName || (activeSourceId === "gamerbase" ? "GamerBase.net" : "LaPS4.com");
+    data?.sourceName || (activeSourceId === "gamerbase" ? "GamerBase.net" : activeSourceId === "psn_es" ? "PSN Oficial (ES)" : "LaPS4.com");
 
   const platinumRows = data
     ? [
@@ -457,7 +457,7 @@ export default function TrophiesSection({
               Intercambiar fuente de trofeos:
             </span>
 
-            <div className="inline-flex rounded-xl border border-cyan-500/30 bg-[#070a10] p-1">
+            <div className="inline-flex flex-wrap rounded-xl border border-cyan-500/30 bg-[#070a10] p-1 gap-1">
               <button
                 type="button"
                 disabled={savingCustom}
@@ -485,6 +485,20 @@ export default function TrophiesSection({
                 )}
               >
                 GamerBase.net
+              </button>
+              <button
+                type="button"
+                disabled={savingCustom}
+                onClick={() => handleQuickSwitchSource("psn_es")}
+                data-testid="switch-source-psnes"
+                className={cn(
+                  "rounded-lg px-3 py-1.5 text-xs font-bold transition-colors disabled:opacity-50",
+                  selectedSource === "psn_es"
+                    ? "bg-cyan-500 text-slate-950"
+                    : "text-slate-300 hover:text-cyan-300",
+                )}
+              >
+                PSN Oficial (ES)
               </button>
             </div>
           </div>
@@ -539,7 +553,7 @@ export default function TrophiesSection({
           {savingCustom && (
             <div className="flex items-center gap-2 text-xs text-cyan-300">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              <span>Consultando {selectedSource === "gamerbase" ? "GamerBase.net" : "LaPS4.com"} y completando datos…</span>
+              <span>Consultando {selectedSource === "gamerbase" ? "GamerBase.net" : selectedSource === "psn_es" ? "PSN Oficial (Español)" : "LaPS4.com"} y completando datos…</span>
             </div>
           )}
           {customFeedback && <p className="text-xs text-amber-300">{customFeedback}</p>}

@@ -483,6 +483,7 @@ export async function resolveWikidataGameIds(rawTitle, releaseText = "") {
       hltbId: claimFirstString(best, "P2816"),
       metacriticSlug: cleanMcSlug,
       steamAppId: claimFirstString(best, "P1733"),
+      psStoreConceptId: claimFirstString(best, "P12332"),
       wikidataMetascore: extractWikidataMetascore(best),
       publicationYears: claimPublicationYears(best),
     };
@@ -1730,8 +1731,20 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
 
   // Incluir también siglas reconocidas si el título original las traía entre paréntesis, ej. "Grand Theft Auto VI (GTA VI)" -> "GTA 6" / "GTA VI"
   const acronymMatch = rawTitle.match(/\(([A-Z0-9\s]{3,12})\)/);
+  const enVariants = wdInfo?.englishTitle ? cleanGameTitleVariants(wdInfo.englishTitle) : [];
+  const gameEnVariants = baseGame?.english_title ? cleanGameTitleVariants(baseGame.english_title) : [];
+  const mcVariants = baseGame?.metacritic_title ? cleanGameTitleVariants(baseGame.metacritic_title) : [];
   const validTitleVariants = Array.from(
-    new Set([preferredEn, ...variants, acronymMatch ? acronymMatch[1].trim() : ""].filter(Boolean)),
+    new Set(
+      [
+        preferredEn,
+        ...enVariants,
+        ...gameEnVariants,
+        ...mcVariants,
+        ...variants,
+        acronymMatch ? acronymMatch[1].trim() : "",
+      ].filter(Boolean),
+    ),
   );
 
   const collected = [];
@@ -1778,38 +1791,89 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
 
   if (collected.length >= targetCount) return collected.slice(0, targetCount);
 
-  // 3) Galería oficial de capturas SCREENSHOT de PlayStation Store (exclusivos de PS5/PS4 como Astro Bot o GTA VI)
+  // 3) Galería oficial de PlayStation (Directo vía Concept ID P12332 de Wikidata + Ficha oficial playstation.com/es-es/games/<slug>/)
   try {
-    const psSearchUrl = `https://store.playstation.com/es-es/search/${encodeURIComponent(preferredEn)}`;
-    const psSearchHtml = await fetchExternalResource(psSearchUrl, { timeoutMs: 7000, allowShort: false });
-    const conceptMatches = [
-      ...psSearchHtml.matchAll(/\/(?:es-es|en-us)\/(?:concept|product)\/[A-Za-z0-9_-]+/gi),
-    ].map((m) => `https://store.playstation.com${m[0]}`);
-    const uniquePsPages = Array.from(new Set(conceptMatches)).slice(0, 3);
+    const psSlugs = Array.from(
+      new Set(
+        validTitleVariants
+          .map((t) =>
+            t
+              .normalize("NFKD")
+              .replace(/[\u0300-\u036f]/g, "")
+              .toLowerCase()
+              .replace(/['’`.]/g, "")
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-+|-+$/g, ""),
+          )
+          .filter((s) => s.length >= 3),
+      ),
+    ).slice(0, 3);
 
-    for (const pUrl of uniquePsPages) {
+    const directPsPages = [
+      wdInfo?.psStoreConceptId ? `https://store.playstation.com/es-es/concept/${wdInfo.psStoreConceptId}` : null,
+      ...psSlugs.flatMap((s) => [
+        `https://www.playstation.com/es-es/games/${s}/`,
+        `https://www.playstation.com/en-us/games/${s}/`,
+      ]),
+    ].filter(Boolean);
+
+    for (const pUrl of Array.from(new Set(directPsPages)).slice(0, 4)) {
       if (collected.length >= targetCount) break;
-      const pHtml = await fetchExternalResource(pUrl, { timeoutMs: 7500, allowShort: false });
-      const docTitle = (pHtml.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim();
-      if (
-        docTitle &&
-        !isCompatibleGameEdition(preferredEn, targetYear, docTitle.replace(/\s*[-|].*$/, ""), [], {
-          allowVerifiedYearOverride: true,
-        })
-      ) {
-        continue;
-      }
-      const mediaBlocks = [
-        ...pHtml.matchAll(
-          /"role"\s*:\s*"SCREENSHOT"[\s\S]{0,260}?"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"/gi,
-        ),
-        ...pHtml.matchAll(
-          /"url"\s*:\s*"(https?:\/\/image\.api\.playstation\.com\/[^"]+)"[\s\S]{0,180}?"role"\s*:\s*"SCREENSHOT"/gi,
-        ),
-      ];
-      for (const mb of mediaBlocks) {
-        addCandidate(mb[1].replace(/\\u002F/gi, "/"));
-        if (collected.length >= targetCount) break;
+      try {
+        const pHtml = await fetchExternalResource(pUrl, { timeoutMs: 7500, allowShort: false });
+        if (!pHtml || /error 404|page not found|no se encuentra/i.test(pHtml.slice(0, 2500))) continue;
+
+        const docTitle = (pHtml.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "").trim();
+        if (
+          docTitle &&
+          !validTitleVariants.some((tv) =>
+            isCompatibleGameEdition(tv, targetYear, docTitle.replace(/\s*[-|].*$/, ""), [], {
+              allowVerifiedYearOverride: true,
+            }),
+          )
+        ) {
+          continue;
+        }
+
+        const mediaBlocks = [
+          ...pHtml.matchAll(
+            /"role"\s*:\s*"SCREENSHOT"[\s\S]{0,280}?"url"\s*:\s*"(https?:\/\/(?:image\.api\.playstation\.com|gmedia\.playstation\.com)\/[^"]+)"/gi,
+          ),
+          ...pHtml.matchAll(
+            /"url"\s*:\s*"(https?:\/\/(?:image\.api\.playstation\.com|gmedia\.playstation\.com)\/[^"]+)"[\s\S]{0,200}?"role"\s*:\s*"SCREENSHOT"/gi,
+          ),
+        ];
+        for (const mb of mediaBlocks) {
+          addCandidate(mb[1].replace(/\\u002F/gi, "/"));
+          if (collected.length >= targetCount) break;
+        }
+
+        if (collected.length < targetCount && /www\.playstation\.com\//i.test(pUrl)) {
+          const gmediaMatches = [
+            ...pHtml.matchAll(
+              /https?:\/\/(?:gmedia\.playstation\.com\/is\/image\/SIEPDC|image\.api\.playstation\.com\/vulcan\/ap\/rnd)\/[A-Za-z0-9/_-]+(?:\.(?:jpg|jpeg|png|webp))?/gi,
+            ),
+          ];
+          for (const gm of gmediaMatches) {
+            const rawImg = gm[0];
+            if (
+              /logo|icon|packshot|boxart|keyart|portrait|vertical|avatar|controller|dualsense|console|ps5-pro-badge|rating|pegi|esrb|hero-banner-mobile|thumb/i.test(
+                rawImg,
+              )
+            ) {
+              continue;
+            }
+            if (/screenshot|screen[-_]?\d|gallery|media|gameplay|combat|world|exploration|16x9/i.test(rawImg)) {
+              const fullImg = rawImg.includes("gmedia.playstation.com") && !rawImg.includes("$")
+                ? `${rawImg}?$1600px$`
+                : rawImg;
+              addCandidate(fullImg);
+              if (collected.length >= targetCount) break;
+            }
+          }
+        }
+      } catch {
+        // continuar con siguiente URL oficial
       }
     }
   } catch {
@@ -1826,13 +1890,19 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
 
   if (collected.length >= targetCount) return collected.slice(0, targetCount);
 
-  // 5) Búsqueda limpia (SIN operadores negativos que rompen Bing!) en prensa de videojuegos verificando el título en cada imagen
+  // 5) Búsqueda limpia en prensa de videojuegos usando tanto el título internacional (ej. Marvel's Wolverine) como el español
   const yearTag = targetYear ? ` ${targetYear}` : "";
-  const cleanBingQueries = [
-    `"${preferredEn}"${yearTag} video game gameplay screenshot`,
-    `"${preferredEn}" review screenshots ign eurogamer vandal gamespot`,
-    `"${preferredEn}" ps5 gameplay screenshot`,
-  ];
+  const primarySearchName = wdInfo?.englishTitle || baseGame?.english_title || preferredEn;
+  const cleanBingQueries = Array.from(
+    new Set([
+      `"${primarySearchName}"${yearTag} video game gameplay screenshot`,
+      `"${primarySearchName}" review screenshots ign eurogamer vandal gamespot`,
+      `"${primarySearchName}" ps5 gameplay screenshot`,
+      rawTitle && normalize(rawTitle) !== normalize(primarySearchName)
+        ? `"${variants[0] || rawTitle}" gameplay captura pantalla`
+        : "",
+    ].filter(Boolean)),
+  );
 
   for (const q of cleanBingQueries) {
     if (collected.length >= targetCount) break;

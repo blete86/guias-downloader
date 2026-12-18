@@ -645,6 +645,9 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     if (previousCached.metacritic_title) {
       baseGame.metacritic_title = previousCached.metacritic_title;
     }
+    if (previousCached.english_title) {
+      baseGame.english_title = previousCached.english_title;
+    }
     if (previousCached.custom_cover_art) {
       baseGame.custom_cover_art = previousCached.custom_cover_art;
       baseGame.cover_art = previousCached.custom_cover_art;
@@ -733,7 +736,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     ...current,
     original_title: current.original_title || baseGame.title,
     extras_loaded: true,
-    extras_version: 9,
+    extras_version: 10,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);

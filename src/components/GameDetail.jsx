@@ -125,7 +125,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
     const needsEnrich =
       !game.extras_loaded ||
-      game.extras_version !== 9 ||
+      (!game.manual_json_override && game.extras_version !== 10) ||
       (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
 
     if (!needsEnrich) return;

@@ -277,7 +277,7 @@ function selectProviderOrderForTask(gameKey, { releaseYear = null, expectedTotal
   if (configured.length <= 1) return configured;
 
   const pref = getPreferredAiProvider();
-  const isNewRelease = needsWebSearch || (releaseYear && Number(releaseYear) >= 2025);
+  const isNewRelease = needsWebSearch || !releaseYear || Number(releaseYear) >= 2024;
   const isLargeList = expectedTotalTrophies >= 35;
 
   let idealOrder;
@@ -883,7 +883,7 @@ export async function fetchTrophiesProgressiveMultiAi(
   const task = (async () => {
     const aliases = buildFlexibleTitleAliases(cleanTitle);
     const aliasLine = aliases.length > 1 ? ` (también escrito: ${aliases.slice(1).join(" / ")})` : "";
-    const isNewYear = Boolean(releaseYearHint && Number(releaseYearHint) >= 2025);
+    const isNewYear = !releaseYearHint || Number(releaseYearHint) >= 2024;
 
     let accumulatedTrophies = Array.isArray(existingData?.trophies) ? [...existingData.trophies] : [];
     let currentSpecs = existingData?.specs ? { ...existingData.specs } : null;
@@ -908,7 +908,7 @@ export async function fetchTrophiesProgressiveMultiAi(
 
       const step1Prompt = `Trofeos oficiales de PlayStation (${platformHint || "PS5/PS4"}) en ESPAÑOL del juego base "${aliases[0] || cleanTitle}"${aliasLine} (sin DLCs).
 Indica en "totalBaseTrophies" el número total exacto de trofeos del juego base (ej. 53 en The Witcher 3).${excludeClause}${hintClause}
-Si NO existe en consolas PlayStation devuelve {"notOnPlayStation":true}. Si es un juego reciente cuyos trofeos desconoces sin buscar en internet devuelve {"needsWebSearch":true}.
+PROHIBIDO INVENTAR TROFEOS: los nombres ("name") y requisitos ("requirement") DEBEN ser los oficiales exactos de Sony PlayStation Network España (ej. en Astro Bot: "¡Astro-nómico!", "¡Inolvidable!", "Alto rendimiento", "Lo hago por ti", "Mente fría", "¡A cubierto!"). Si NO conoces con certeza absoluta los nombres oficiales reales de PSN España sin buscar en internet, devuelve OBLIGATORIAMENTE {"needsWebSearch":true} y JAMÁS inventes nombres genéricos. Si NO existe en PlayStation devuelve {"notOnPlayStation":true}.
 
 JSON compacto obligatorio:
 {

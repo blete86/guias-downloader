@@ -54,8 +54,9 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 17;
-export const PLAYING_PDF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 días para PDFs fuera de Jugando
+const DB_VERSION = 18;
+export const PLAYING_PDF_RETENTION_MS = 24 * 60 * 60 * 1000; // Limpieza agresiva 24h solo para binarios PDF fuera de Jugando
+export const MAX_TEMP_PDFS_OUTSIDE_PLAYING = 8;
 
 const INFO_RETENTION_DAYS_KEY = "guias_info_retention_days";
 export const RETENTION_OPTIONS_DAYS = [
@@ -69,19 +70,19 @@ export const RETENTION_OPTIONS_DAYS = [
 
 export function getInfoRetentionDays() {
   try {
-    const raw = localStorage.getItem(INFO_RETENTION_DAYS_KEY);
-    if (raw === null) return 90;
+    const raw = localStorage.getItem(INFO_RETENTION_DAYS_KEY + "_v31");
+    if (raw === null) return 0; // Por defecto 0 = Los datos JSON / IA (trofeos y fichas) NO caducan nunca
     const n = Number(raw);
-    return Number.isNaN(n) || n < 0 ? 90 : n;
+    return Number.isNaN(n) || n < 0 ? 0 : n;
   } catch {
-    return 90;
+    return 0;
   }
 }
 
 export function setInfoRetentionDays(days) {
   try {
     const n = Math.max(0, Number(days) || 0);
-    localStorage.setItem(INFO_RETENTION_DAYS_KEY, String(n));
+    localStorage.setItem(INFO_RETENTION_DAYS_KEY + "_v31", String(n));
   } catch {
     // ignore
   }
@@ -103,18 +104,22 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("games")) {
         db.createObjectStore("games", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 17) {
-        // Limpiar capturas antiguas procedentes de Bing sin filtro o YouTube (wsrv.nl / ytimg) en fichas como Astro Bot o GTA VI
+      } else if (event.oldVersion > 0 && event.oldVersion < 18) {
         const gStore = req.transaction.objectStore("games");
         gStore.openCursor().onsuccess = (ev) => {
           const cur = ev.target.result;
           if (cur) {
             const v = cur.value;
-            if (
-              Array.isArray(v?.screenshots) &&
-              v.screenshots.some((u) => /ytimg\.com|youtube\.com|wsrv\.nl|bing\.net/i.test(decodeURIComponent(u || "")))
-            ) {
-              cur.update({ ...v, screenshots: [], extras_loaded: false, extras_version: 0 });
+            if (!v?.manual_json_override) {
+              const hasBadShots =
+                (v?.is_catalog_only && (!Array.isArray(v?.screenshots) || v.screenshots.length === 0)) ||
+                (Array.isArray(v?.screenshots) &&
+                  v.screenshots.some((u) =>
+                    /ytimg\.com|youtube\.com|wsrv\.nl|bing\.net/i.test(decodeURIComponent(u || "")),
+                  ));
+              if (hasBadShots) {
+                cur.update({ ...v, screenshots: [], extras_loaded: false, extras_version: 0 });
+              }
             }
             cur.continue();
           }
@@ -143,14 +148,14 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("trophies")) {
         db.createObjectStore("trophies", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 17) {
+      } else if (event.oldVersion > 0 && event.oldVersion < 18) {
         const tStore = req.transaction.objectStore("trophies");
         tStore.openCursor().onsuccess = (ev) => {
           const cur = ev.target.result;
           if (cur) {
             const rec = cur.value;
-            if (rec?.data?.partialLoading) {
-              cur.update({ ...rec, data: { ...rec.data, partialLoading: false } });
+            if (!rec?.data?.manual_override) {
+              cur.delete();
             }
             cur.continue();
           }
@@ -276,11 +281,15 @@ export async function getCachedPdf(url) {
 
 export async function saveCachedPdf(url, record) {
   const db = await openDb();
-  const tx = db.transaction(["pdfs", "section_texts"], "readwrite");
+  const tx = db.transaction(["pdfs", "section_texts", "playing", "games"], "readwrite");
   const now = new Date().toISOString();
-  tx.objectStore("pdfs").put({ ...record, url, cached_at: now, cached_ts: Date.now() });
+  const nowTs = Date.now();
+  const pdfStore = tx.objectStore("pdfs");
+  const textStore = tx.objectStore("section_texts");
+
+  pdfStore.put({ ...record, url, cached_at: now, cached_ts: nowTs });
   if (record.plainText) {
-    tx.objectStore("section_texts").put({
+    textStore.put({
       url,
       gameUrl: record.gameUrl || "",
       filename: record.filename || "",
@@ -288,6 +297,37 @@ export async function saveCachedPdf(url, record) {
       cached_at: now,
     });
   }
+
+  // Limpieza agresiva automática SOLO sobre binarios PDF fuera de "Jugando" (máx. 8 capítulos temporales)
+  const playingList = (await reqPromise(tx.objectStore("playing").getAll())) || [];
+  const playingUrls = new Set(playingList.map((p) => p.url));
+
+  if (!record.gameUrl || !playingUrls.has(record.gameUrl)) {
+    const allGames = (await reqPromise(tx.objectStore("games").getAll())) || [];
+    const playingSecUrls = new Set();
+    for (const g of allGames) {
+      if (playingUrls.has(g.url)) {
+        for (const grp of g.sections || []) {
+          for (const it of grp.items || []) {
+            if (it?.url) playingSecUrls.add(it.url);
+          }
+        }
+      }
+    }
+
+    const allPdfs = (await reqPromise(pdfStore.getAll())) || [];
+    const tempPdfs = allPdfs
+      .filter((p) => !((p.gameUrl && playingUrls.has(p.gameUrl)) || playingSecUrls.has(p.url)))
+      .sort((a, b) => (b.cached_ts || 0) - (a.cached_ts || 0));
+
+    if (tempPdfs.length > MAX_TEMP_PDFS_OUTSIDE_PLAYING) {
+      for (const oldPdf of tempPdfs.slice(MAX_TEMP_PDFS_OUTSIDE_PLAYING)) {
+        pdfStore.delete(oldPdf.url);
+        textStore.delete(oldPdf.url);
+      }
+    }
+  }
+
   await txDone(tx);
 }
 
@@ -471,7 +511,7 @@ export async function purgeExpiredPlayingCaches(maxAgeMs = PLAYING_PDF_RETENTION
     const trStore = tx2.objectStore("trophies");
     const allTr = (await reqPromise(trStore.getAll())) || [];
     for (const tr of allTr) {
-      if (playSet.has(tr.url)) continue;
+      if (playSet.has(tr.url) || tr?.data?.manual_override) continue;
       const ts = tr.cached_ts || (tr.cached_at ? Date.parse(tr.cached_at) : 0);
       if (ts > 0 && now - ts >= maxInfoAgeMs) {
         trStore.delete(tr.url);
@@ -483,7 +523,7 @@ export async function purgeExpiredPlayingCaches(maxAgeMs = PLAYING_PDF_RETENTION
     for (const g of allG) {
       if (playSet.has(g.url) || favSet.has(g.url)) continue;
       const hasCustom = Boolean(
-        g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
+        g.manual_json_override || g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
       );
       if (hasCustom) continue;
       const ts = g.updated_ts || (g.cached_at ? Date.parse(g.cached_at) : 0);
@@ -761,19 +801,15 @@ export async function getStorageStats() {
 }
 
 export async function cleanNonFavoriteCache() {
+  // Propuesta 1: Limpieza agresiva ÚNICAMENTE sobre los binarios pesados PDF (y textos de capítulos) que NO estén en Jugando.
+  // Los JSON ligeros de Fichas y Trofeos consultados por IA o web se conservan siempre sin caducidad.
   const db = await openDb();
-  const tx = db.transaction(
-    ["playing", "favorites", "games", "pdfs", "section_texts", "trophies", "recent_games", "meta"],
-    "readwrite",
-  );
+  const tx = db.transaction(["playing", "games", "pdfs", "section_texts", "meta"], "readwrite");
 
   const playingList = (await reqPromise(tx.objectStore("playing").getAll())) || [];
-  const favsList = (await reqPromise(tx.objectStore("favorites").getAll())) || [];
   const playingUrls = new Set(playingList.map((p) => p.url));
-  const keepFichaUrls = new Set([...playingUrls, ...favsList.map((f) => f.url)]);
 
-  const gamesStore = tx.objectStore("games");
-  const allGames = (await reqPromise(gamesStore.getAll())) || [];
+  const allGames = (await reqPromise(tx.objectStore("games").getAll())) || [];
   const playingSectionUrls = new Set();
 
   for (const g of allGames) {
@@ -783,9 +819,6 @@ export async function cleanNonFavoriteCache() {
           if (it.url) playingSectionUrls.add(it.url);
         }
       }
-    }
-    if (!keepFichaUrls.has(g.url)) {
-      gamesStore.delete(g.url);
     }
   }
 
@@ -801,18 +834,6 @@ export async function cleanNonFavoriteCache() {
   for (const t of allTexts) {
     const keep = (t.gameUrl && playingUrls.has(t.gameUrl)) || playingSectionUrls.has(t.url);
     if (!keep) textStore.delete(t.url);
-  }
-
-  const trophiesStore = tx.objectStore("trophies");
-  const allTrophies = (await reqPromise(trophiesStore.getAll())) || [];
-  for (const tr of allTrophies) {
-    if (!keepFichaUrls.has(tr.url)) trophiesStore.delete(tr.url);
-  }
-
-  const recentStore = tx.objectStore("recent_games");
-  const allRecents = (await reqPromise(recentStore.getAll())) || [];
-  for (const r of allRecents) {
-    if (!keepFichaUrls.has(r.url)) recentStore.delete(r.url);
   }
 
   tx.objectStore("meta").put({ id: "playing_expiry_map", map: {} });

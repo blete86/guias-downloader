@@ -361,18 +361,31 @@ function mergeProgressEntry(loc, rem) {
   };
 }
 
+function hasLegacyPollutedScreenshots(gameObj) {
+  if (!Array.isArray(gameObj?.screenshots) || !gameObj.screenshots.length) return false;
+  if (gameObj.manual_json_override) return false;
+  return (gameObj.extras_version || 0) < 9;
+}
+
 function mergeGameFicha(loc, rem) {
   if (loc && !rem) return loc;
   if (!loc && rem) return rem;
+
+  if (loc.manual_json_override && !rem.manual_json_override) return { ...rem, ...loc };
+  if (rem.manual_json_override && !loc.manual_json_override) return { ...loc, ...rem };
 
   const locTs = toTimestamp(loc, "cached_at");
   const remTs = toTimestamp(rem, "cached_at");
   const newer = remTs > locTs ? rem : loc;
   const older = remTs > locTs ? loc : rem;
 
+  const cleanNewerShots = !hasLegacyPollutedScreenshots(newer) ? newer.screenshots : [];
+  const cleanOlderShots = !hasLegacyPollutedScreenshots(older) ? older.screenshots : [];
+
   return {
     ...older,
     ...newer,
+    english_title: newer.english_title || older.english_title || null,
     custom_title: newer.custom_title ?? older.custom_title ?? null,
     title: newer.custom_title || newer.title || older.custom_title || older.title,
     custom_cover_art: newer.custom_cover_art ?? older.custom_cover_art ?? null,
@@ -385,7 +398,7 @@ function mergeGameFicha(loc, rem) {
     custom_hltb_query: newer.custom_hltb_query ?? older.custom_hltb_query ?? null,
     hltb: newer.hltb || older.hltb || null,
     youtube_embed: newer.youtube_embed || older.youtube_embed || null,
-    screenshots: newer.screenshots?.length ? newer.screenshots : older.screenshots || [],
+    screenshots: cleanNewerShots?.length ? cleanNewerShots : cleanOlderShots || [],
     sections: newer.sections?.length ? newer.sections : older.sections || [],
   };
 }

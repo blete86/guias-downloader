@@ -1,0 +1,12 @@
+{
+  "_instrucciones_para_ia": "PLANTILLA DE SOLICITUD MÚLTIPLE (LISTADO) PARA GUÍAS DOWNLOADER (v31): Al recibir este archivo con la lista de juegos en 'lista_juegos', genera y devuélvele un único archivo JSON válido con schema 'guias-downloader-manual-ficha-v1' y mode: 'batch', incluyendo 'games': [ ... ] con un objeto completo e individual por cada juego pedido (title, english_title, platform, developer, publisher, release, cover_art, metacritic_score, metacritic_link, hltb, youtube_url, screenshots in-game reales y trophiesData oficial Sony PSN España). La app creará o actualizará cada juego individualmente y lo marcará en Favoritos.",
+  "schema": "guias-downloader-solicitud-ia-v1",
+  "modo": "listado_multiple",
+  "plataforma_por_defecto": "PS5",
+  "lista_juegos": [
+    "ESCRIBE_AQUI_JUEGO_1",
+    "ESCRIBE_AQUI_JUEGO_2",
+    "ESCRIBE_AQUI_JUEGO_3"
+  ],
+  "notas_opcionales": ""
+}

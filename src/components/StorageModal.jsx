@@ -70,6 +70,12 @@ import {
   runEncryptedCloudSync,
   saveCloudCredentials,
 } from "../lib/cloudSync";
+import {
+  applyManualGamesJsonPayload,
+  buildBatchGamesRequestTemplate,
+  buildSingleGameRequestTemplate,
+  getPlayingAndFavoritesDropdownList,
+} from "../lib/manualGameImporter";
 import { queryClient } from "../lib/queryClient";
 import { cn } from "../lib/utils";
 
@@ -730,9 +736,17 @@ export default function StorageModal({
   const [backupReplaceMode, setBackupReplaceMode] = useState(false);
   const [backupFeedback, setBackupFeedback] = useState(null);
 
+  // Estado de Actualización Manual de Juegos por Plantilla JSON (Modo Individual y Modo Listado Múltiple)
+  const [manualMode, setManualMode] = useState("single"); // "single" | "batch"
+  const [pinnedGames, setPinnedGames] = useState([]);
+  const [manualTargetUrl, setManualTargetUrl] = useState("");
+  const [manualLogs, setManualLogs] = useState([]);
+  const [copiedManualLog, setCopiedManualLog] = useState(false);
+
   const syncSectionRef = useRef(null);
   const tokenInputRef = useRef(null);
   const fileImportRef = useRef(null);
+  const manualJsonFileRef = useRef(null);
 
   const refreshLocalInputs = () => {
     setProxyUrl(getCustomProxy());
@@ -757,10 +771,20 @@ export default function StorageModal({
     refreshLocalInputs();
     // 2) Después calcular estadísticas de memoria IndexedDB
     await purgeExpiredPlayingCaches().catch(() => {});
-    const [s, gamesList] = await Promise.all([getStorageStats(), getAllStoredGamesList()]);
+    const [s, gamesList, pinnedList] = await Promise.all([
+      getStorageStats(),
+      getAllStoredGamesList(),
+      getPlayingAndFavoritesDropdownList(),
+    ]);
     setStats(s);
     setStoredGames(gamesList);
     setSelectedGameUrl((prev) => (prev && gamesList.some((g) => g.url === prev) ? prev : gamesList[0]?.url || ""));
+    setPinnedGames(pinnedList);
+    setManualTargetUrl((prev) =>
+      prev === "__NEW__" || (prev && pinnedList.some((p) => p.url === prev))
+        ? prev
+        : pinnedList[0]?.url || "__NEW__",
+    );
     refreshLocalInputs();
   };
 
@@ -780,6 +804,7 @@ export default function StorageModal({
       setSyncFeedback(null);
       setBackupFeedback(null);
       setPerGameFeedback(null);
+      setCopiedManualLog(false);
       setCopied(false);
       setConfirmResetAll(false);
       setShowCloudSecrets(false);
@@ -1209,6 +1234,79 @@ export default function StorageModal({
     }
   };
 
+  const handleDownloadRequestTemplate = (targetMode) => {
+    const selectedPinned = pinnedGames.find((p) => p.url === manualTargetUrl);
+    const tplObj =
+      targetMode === "batch"
+        ? buildBatchGamesRequestTemplate()
+        : buildSingleGameRequestTemplate(selectedPinned?.title || "");
+
+    const blob = new Blob([JSON.stringify(tplObj, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download =
+      targetMode === "batch"
+        ? "plantilla-solicitud-listado-multiple.json"
+        : "plantilla-solicitud-individual.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+  };
+
+  const handleManualGameJsonUpload = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+
+    setBusy(true);
+    setCopiedManualLog(false);
+    setManualLogs([
+      {
+        time: new Date().toLocaleTimeString("es-ES"),
+        level: "INFO",
+        msg: `Leyendo archivo «${file.name}» (${Math.round(file.size / 1024) || 1} KB)…`,
+      },
+    ]);
+
+    try {
+      const rawText = await file.text();
+      const effectiveTarget =
+        manualMode === "single" && manualTargetUrl && manualTargetUrl !== "__NEW__" ? manualTargetUrl : "";
+      const res = await applyManualGamesJsonPayload(rawText, {
+        mode: manualMode,
+        targetGameUrl: effectiveTarget,
+      });
+      setManualLogs(res.logs);
+      await loadAll();
+      onMemoryChanged?.();
+    } catch (err) {
+      setManualLogs((prev) => [
+        ...prev,
+        {
+          time: new Date().toLocaleTimeString("es-ES"),
+          level: "ERR",
+          msg: `Fallo inesperado al procesar el archivo: ${err?.message || String(err)}`,
+        },
+      ]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyManualLogs = async () => {
+    if (!manualLogs.length) return;
+    const formatted = manualLogs.map((l) => `[${l.time}] [${l.level}] ${l.msg}`).join("\n");
+    try {
+      await navigator.clipboard.writeText(formatted);
+      setCopiedManualLog(true);
+      setTimeout(() => setCopiedManualLog(false), 2500);
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-2xl p-6 max-h-[92vh] overflow-y-auto" data-testid="storage-settings-modal">
@@ -1294,8 +1392,7 @@ export default function StorageModal({
               </select>
             </div>
             <p className="text-[11px] text-slate-400">
-              Los juegos activos en <strong className="text-emerald-300">Jugando</strong> nunca se borran. Guardar los
-              datos en local evita repetir consultas a la API.
+              Por defecto en <strong className="text-cyan-300">No borrar nunca</strong>: las fichas y trofeos JSON (IA) casi no ocupan espacio y no caducan. La limpieza automática actúa agresivamente <strong>solo sobre los PDFs pesados</strong> fuera de <strong className="text-emerald-300">Jugando</strong> (24 h / máx. 8 capítulos temporales).
             </p>
           </div>
 
@@ -1363,7 +1460,7 @@ export default function StorageModal({
                 className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-cyan-500 px-3 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-400 transition-colors disabled:opacity-50"
               >
                 {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                Limpieza rápida
+                Limpiar solo PDFs temp.
               </button>
             </div>
           </div>
@@ -1516,6 +1613,166 @@ export default function StorageModal({
               {confirmResetAll ? "Confirmar borrado total" : "Borrar todo (incl. Favoritos)"}
             </button>
           </div>
+        </div>
+
+        {/* BLOQUE DE ACTUALIZACIÓN MANUAL DE FICHAS POR PLANTILLA JSON (INDIVIDUAL Y LISTADO MÚLTIPLE) */}
+        <div
+          className="mt-4 rounded-2xl border border-amber-400/30 bg-gradient-to-br from-amber-500/[0.07] via-[#070a10]/90 to-[#070a10]/95 p-4 space-y-3.5"
+          data-testid="manual-json-updater-panel"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 text-xs font-mono2 font-bold uppercase tracking-wider text-amber-300">
+              <FileJson className="h-3.5 w-3.5 text-amber-400" /> Actualización Manual de Juegos por JSON (Individual / Listado)
+            </h3>
+
+            {/* Selector Modo Individual vs Modo Listado Múltiple */}
+            <div className="inline-flex rounded-xl border border-amber-400/30 bg-[#070a10] p-1 gap-1">
+              <button
+                type="button"
+                data-testid="manual-mode-single"
+                onClick={() => setManualMode("single")}
+                className={cn(
+                  "rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors",
+                  manualMode === "single"
+                    ? "bg-amber-400 text-slate-950"
+                    : "text-slate-300 hover:text-amber-200",
+                )}
+              >
+                Modo Individual (1 juego)
+              </button>
+              <button
+                type="button"
+                data-testid="manual-mode-batch"
+                onClick={() => setManualMode("batch")}
+                className={cn(
+                  "rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors",
+                  manualMode === "batch"
+                    ? "bg-amber-400 text-slate-950"
+                    : "text-slate-300 hover:text-amber-200",
+                )}
+              >
+                Modo Listado (Varios juegos)
+              </button>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-slate-300 leading-relaxed">
+            {manualMode === "single"
+              ? "1.º Descarga la plantilla individual, escribe el nombre del juego y envíasela al asistente para que te genere su JSON completo. 2.º Elige el juego de tu lista de Jugando/Favoritos (o Crear nuevo) y sube el JSON recibido: quedará completo, marcado en Favoritos ♥ y sin caducidad."
+              : "1.º Descarga la plantilla de listado múltiple, escribe dentro todos los juegos que quieras (ej. 5 juegos) y envíasela al asistente. 2.º Sube aquí el JSON múltiple recibido: la app creará o actualizará cada juego de forma individual, los marcará automáticamente en Favoritos ♥ y sus datos no caducarán."}
+          </p>
+
+          {manualMode === "single" && (
+            <div className="space-y-1.5">
+              <label htmlFor="manual-target-game-select" className="block text-xs font-semibold text-amber-200">
+                Juego destino en Jugando o Favoritos ({pinnedGames.length} disponibles):
+              </label>
+              <select
+                id="manual-target-game-select"
+                data-testid="manual-target-game-select"
+                value={manualTargetUrl}
+                onChange={(e) => setManualTargetUrl(e.target.value)}
+                className="w-full rounded-xl border border-amber-400/35 bg-[#070a10] px-3 py-2 text-xs font-semibold text-slate-100 outline-none focus:border-amber-400"
+              >
+                {pinnedGames.map((pg) => {
+                  const badge =
+                    pg.inPlaying && pg.inFavorites
+                      ? "Jugando + Favorito"
+                      : pg.inPlaying
+                        ? "Jugando"
+                        : "Favorito";
+                  return (
+                    <option key={pg.url} value={pg.url}>
+                      {pg.title} ({badge})
+                    </option>
+                  );
+                })}
+                <option value="__NEW__">➕ Crear / detectar automáticamente por el título del JSON (y añadir a Favoritos)</option>
+              </select>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2.5 pt-0.5">
+            <button
+              type="button"
+              data-testid="download-manual-template-button"
+              disabled={busy}
+              onClick={() => handleDownloadRequestTemplate(manualMode)}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-400/45 bg-amber-500/10 px-3.5 py-2.5 text-xs font-bold text-amber-200 hover:bg-amber-500/20 transition-colors disabled:opacity-50"
+            >
+              <Download className="h-4 w-4 text-amber-300" />
+              {manualMode === "single"
+                ? "1. Descargar Plantilla Individual"
+                : "1. Descargar Plantilla de Listado"}
+            </button>
+
+            <input
+              ref={manualJsonFileRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleManualGameJsonUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              data-testid="upload-manual-game-json-button"
+              disabled={busy}
+              onClick={() => manualJsonFileRef.current?.click()}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-300 transition-colors disabled:opacity-50"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+              {manualMode === "single" ? "2. Subir JSON del Juego" : "2. Subir JSON Múltiple"}
+            </button>
+          </div>
+
+          {/* Consola / Log de avisos y diagnóstico para poder copiar y mostrar cualquier problema */}
+          {manualLogs.length > 0 && (
+            <div className="rounded-xl border border-slate-700/90 bg-[#05080f] p-3 space-y-2" data-testid="manual-json-log-box">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono2 font-bold uppercase tracking-wider text-slate-400">
+                  Registro de actualización manual ({manualLogs.length} eventos)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyManualLogs}
+                    className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/20"
+                  >
+                    {copiedManualLog ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                    {copiedManualLog ? "Log copiado" : "Copiar log"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualLogs([])}
+                    className="text-[10px] text-slate-500 hover:text-slate-300"
+                  >
+                    Limpiar
+                  </button>
+                </div>
+              </div>
+
+              <div className="max-h-40 overflow-y-auto space-y-1 font-mono2 text-[11px] leading-relaxed">
+                {manualLogs.map((entry, i) => (
+                  <p
+                    key={i}
+                    className={cn(
+                      "break-words",
+                      entry.level === "OK"
+                        ? "text-emerald-300"
+                        : entry.level === "ERR"
+                          ? "text-rose-300"
+                          : entry.level === "WARN"
+                            ? "text-amber-300"
+                            : "text-cyan-300",
+                    )}
+                  >
+                    <span className="text-slate-500">[{entry.time}]</span>{" "}
+                    <span className="font-bold">[{entry.level}]</span> {entry.msg}
+                  </p>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* BLOQUE DE COPIA DE SEGURIDAD JSON LOCAL (EXPORTAR / IMPORTAR) */}

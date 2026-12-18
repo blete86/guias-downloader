@@ -3,16 +3,27 @@
  * PRIVACIDAD ESTRICTA: La API Key vive únicamente en localStorage del navegador del usuario
  * (y opcionalmente dentro de su paquete cifrado AES-256-GCM Zero-Knowledge al sincronizar PC ↔ Móvil).
  * JAMÁS se incluye ninguna clave en el código fuente ni en variables de compilación de GitHub.
+ *
+ * Futuro-prueba (Auto-descubrimiento de modelos):
+ *  - Prioriza los modelos actuales de Google AI Studio (gemini-3.8-flash, gemini-3.6-flash, gemini-3-flash)
+ *  - Además consulta dinámicamente GET /v1beta/models con la clave del usuario si algún ID cambia o se retira,
+ *    eligiendo automáticamente el modelo Flash/Pro activo con soporte de generateContent.
  */
 
 const GEMINI_LOCAL_STORAGE_KEY = "guias_gemini_ai_studio_api_key";
+const GEMINI_RESOLVED_MODEL_KEY = "guias_gemini_resolved_model";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
-const MODEL_CANDIDATES = [
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
+const STATIC_MODEL_CANDIDATES = [
+  "gemini-3.8-flash",
+  "gemini-3.8-flash-lite",
+  "gemini-3.7-flash",
+  "gemini-3.6-flash",
+  "gemini-3-flash",
+  "gemini-3-flash-preview",
 ];
+
+let cachedDynamicModels = null;
 
 export function getGeminiApiKey() {
   try {
@@ -25,8 +36,13 @@ export function getGeminiApiKey() {
 export function setGeminiApiKey(key) {
   try {
     const clean = (key || "").trim();
-    if (clean) localStorage.setItem(GEMINI_LOCAL_STORAGE_KEY, clean);
-    else localStorage.removeItem(GEMINI_LOCAL_STORAGE_KEY);
+    cachedDynamicModels = null;
+    if (clean) {
+      localStorage.setItem(GEMINI_LOCAL_STORAGE_KEY, clean);
+    } else {
+      localStorage.removeItem(GEMINI_LOCAL_STORAGE_KEY);
+      localStorage.removeItem(GEMINI_RESOLVED_MODEL_KEY);
+    }
   } catch {
     // ignore
   }
@@ -34,6 +50,94 @@ export function setGeminiApiKey(key) {
 
 export function hasGeminiApiKey() {
   return getGeminiApiKey().length >= 20;
+}
+
+function getRememberedWorkingModel() {
+  try {
+    return (localStorage.getItem(GEMINI_RESOLVED_MODEL_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function setRememberedWorkingModel(modelId) {
+  try {
+    if (modelId) localStorage.setItem(GEMINI_RESOLVED_MODEL_KEY, modelId);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Descubre en vivo qué modelos de texto con `generateContent` tiene habilitados esta API Key en Google AI Studio,
+ * priorizando la familia Flash más reciente (ej. gemini-4.x-flash / gemini-3.8-flash) y descartando modelos TTS/imagen/audio/embedding.
+ */
+async function discoverAvailableGeminiTextModels(apiKey) {
+  if (cachedDynamicModels?.length) return cachedDynamicModels;
+  try {
+    const res = await fetch(`${GEMINI_API_BASE}?key=${encodeURIComponent(apiKey)}&pageSize=100`, {
+      method: "GET",
+      signal: AbortSignal.timeout(8000),
+      credentials: "omit",
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const models = Array.isArray(data?.models) ? data.models : [];
+
+    const valid = models
+      .filter((m) => {
+        const name = String(m?.name || "").replace(/^models\//, "");
+        const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+        if (!name.startsWith("gemini-")) return false;
+        if (!methods.includes("generateContent")) return false;
+        // Excluir modelos especializados solo en imagen, TTS, audio, vídeo, visión antigua o embeddings
+        if (/(?:tts|image|audio|embedding|veo|imagen|aqa|vision|live|native-audio|computer-use|robotics)/i.test(name)) {
+          return false;
+        }
+        // Excluir generaciones ya retiradas (1.0, 1.5, 2.0, 2.5)
+        if (/^gemini-(?:1\.|2\.0|2\.5)/.test(name)) return false;
+        return true;
+      })
+      .map((m) => String(m.name).replace(/^models\//, ""));
+
+    // Ordenar priorizando modelos "flash" estables y versiones numéricas más altas (ej. 3.8 > 3.7 > 3.6 > 3)
+    const scoreModel = (id) => {
+      let score = 0;
+      const verMatch = id.match(/^gemini-(\d+(?:\.\d+)?)/);
+      if (verMatch) score += parseFloat(verMatch[1]) * 100;
+      if (id.includes("-flash") && !id.includes("-lite")) score += 45;
+      else if (id.includes("-flash-lite")) score += 30;
+      else if (id.includes("-pro")) score += 15;
+      if (!id.includes("preview") && !id.includes("exp")) score += 12;
+      if (id.endsWith("-latest")) score -= 25; // evitar alias flotantes antiguos
+      return score;
+    };
+
+    valid.sort((a, b) => scoreModel(b) - scoreModel(a));
+    if (valid.length > 0) {
+      cachedDynamicModels = valid;
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+async function buildOrderedModelCandidates(apiKey) {
+  const remembered = getRememberedWorkingModel();
+  const discovered = await discoverAvailableGeminiTextModels(apiKey);
+  const merged = [];
+  const add = (m) => {
+    const clean = String(m || "").replace(/^models\//, "").trim();
+    if (clean && !merged.includes(clean)) merged.push(clean);
+  };
+
+  if (remembered && (!discovered.length || discovered.includes(remembered))) {
+    add(remembered);
+  }
+  for (const dm of discovered.slice(0, 6)) add(dm);
+  for (const sm of STATIC_MODEL_CANDIDATES) add(sm);
+  return merged;
 }
 
 function extractBalancedJson(rawText = "") {
@@ -59,15 +163,19 @@ function extractBalancedJson(rawText = "") {
   }
 }
 
-async function callGeminiGenerateContent(promptText, { useSearchGrounding = true, explicitKey = null, timeoutMs = 28000 } = {}) {
+async function callGeminiGenerateContent(
+  promptText,
+  { useSearchGrounding = true, explicitKey = null, timeoutMs = 30000 } = {},
+) {
   const apiKey = (explicitKey ?? getGeminiApiKey()).trim();
   if (!apiKey) {
     throw new Error("Configura tu API Key de Google AI Studio en Configuración (se guarda solo en local).");
   }
 
+  const candidates = await buildOrderedModelCandidates(apiKey);
   let lastErr = null;
 
-  for (const model of MODEL_CANDIDATES) {
+  for (const model of candidates) {
     const modesToTry = useSearchGrounding ? [true, false] : [false];
 
     for (const withSearch of modesToTry) {
@@ -97,24 +205,38 @@ async function callGeminiGenerateContent(promptText, { useSearchGrounding = true
 
         if (!res.ok) {
           const errMsg = data?.error?.message || `HTTP ${res.status}`;
+          const lowErr = errMsg.toLowerCase();
           const status = res.status;
-          if (
-            status === 401 ||
-            errMsg.toLowerCase().includes("api key not valid") ||
-            errMsg.toLowerCase().includes("api_key_invalid")
-          ) {
+
+          if (status === 401 || lowErr.includes("api key not valid") || lowErr.includes("api_key_invalid")) {
             const invalid = new Error("La API Key de Google AI Studio no es válida. Revísala en Configuración.");
             invalid.isInvalidKey = true;
             throw invalid;
           }
+
+          // Si Google indica explícitamente el nuevo modelo recomendado en el mensaje ("Please update your code to use models/gemini-..."), añadirlo en caliente a la cola!
+          const suggestedMatch = errMsg.match(/models\/(gemini-[a-z0-9.-]+)/i);
+          if (suggestedMatch && suggestedMatch[1]) {
+            const suggestedId = suggestedMatch[1].trim();
+            if (!candidates.includes(suggestedId)) {
+              candidates.push(suggestedId);
+            }
+          }
+
           lastErr = new Error(errMsg);
+          // Si el modelo entero devolvió 404 (no existe / retirado), pasar directamente al siguiente modelo sin repetir sin search
+          if (status === 404 || lowErr.includes("no longer available") || lowErr.includes("not found")) {
+            break;
+          }
           continue;
         }
 
-        const parts = data?.candidates?.[0]?.content?.parts || [];
+        // Ignorar bloques internos de razonamiento (`thought: true`) en modelos Gemini 3.x
+        const parts = (data?.candidates?.[0]?.content?.parts || []).filter((p) => !p?.thought);
         const combinedText = parts.map((p) => p?.text || "").join("\n").trim();
         const parsed = extractBalancedJson(combinedText);
         if (parsed && typeof parsed === "object") {
+          setRememberedWorkingModel(model);
           return { parsed, model, grounded: withSearch };
         }
         lastErr = new Error("La respuesta de IA no devolvió un JSON válido.");
@@ -130,9 +252,10 @@ async function callGeminiGenerateContent(promptText, { useSearchGrounding = true
 }
 
 export async function verifyGeminiApiKey(explicitKey) {
+  cachedDynamicModels = null;
   const { parsed, model } = await callGeminiGenerateContent(
     'Devuelve únicamente este JSON exacto: {"ok": true, "engine": "gemini"}',
-    { useSearchGrounding: false, explicitKey, timeoutMs: 12000 },
+    { useSearchGrounding: false, explicitKey, timeoutMs: 14000 },
   );
   if (!parsed?.ok) throw new Error("Respuesta inesperada al verificar la clave.");
   return model;
@@ -186,7 +309,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con esta estructura exacta, sin text
 
   const { parsed, grounded } = await callGeminiGenerateContent(prompt, {
     useSearchGrounding: true,
-    timeoutMs: 32000,
+    timeoutMs: 35000,
   });
 
   if (!parsed || parsed.notOnPlayStation) return null;

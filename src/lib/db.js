@@ -54,8 +54,39 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 14;
-export const PLAYING_PDF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 días
+const DB_VERSION = 15;
+export const PLAYING_PDF_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 días para PDFs fuera de Jugando
+
+const INFO_RETENTION_DAYS_KEY = "guias_info_retention_days";
+export const RETENTION_OPTIONS_DAYS = [
+  { days: 7, label: "1 semana" },
+  { days: 30, label: "1 mes" },
+  { days: 90, label: "3 meses" },
+  { days: 180, label: "6 meses" },
+  { days: 365, label: "1 año" },
+  { days: 0, label: "No borrar nunca" },
+];
+
+export function getInfoRetentionDays() {
+  try {
+    const raw = localStorage.getItem(INFO_RETENTION_DAYS_KEY);
+    if (raw === null) return 90;
+    const n = Number(raw);
+    return Number.isNaN(n) || n < 0 ? 90 : n;
+  } catch {
+    return 90;
+  }
+}
+
+export function setInfoRetentionDays(days) {
+  try {
+    const n = Math.max(0, Number(days) || 0);
+    localStorage.setItem(INFO_RETENTION_DAYS_KEY, String(n));
+  } catch {
+    // ignore
+  }
+}
+
 
 let dbPromise = null;
 
@@ -399,6 +430,44 @@ export async function purgeExpiredPlayingCaches(maxAgeMs = PLAYING_PDF_RETENTION
   }
 
   await txDone(tx);
+
+  // Purgar fichas y trofeos antiguos según el tiempo configurable (1 semana, 1 mes, 3 meses, 6 meses...).
+  // Si el juego está en "Jugando", JAMÁS se borra su información ni sus trofeos.
+  const retentionDays = getInfoRetentionDays();
+  if (retentionDays > 0) {
+    const maxInfoAgeMs = retentionDays * 24 * 60 * 60 * 1000;
+    const tx2 = db.transaction(["playing", "favorites", "games", "trophies"], "readwrite");
+    const play2 = (await reqPromise(tx2.objectStore("playing").getAll())) || [];
+    const fav2 = (await reqPromise(tx2.objectStore("favorites").getAll())) || [];
+    const playSet = new Set(play2.map((p) => p.url));
+    const favSet = new Set(fav2.map((f) => f.url));
+
+    const trStore = tx2.objectStore("trophies");
+    const allTr = (await reqPromise(trStore.getAll())) || [];
+    for (const tr of allTr) {
+      if (playSet.has(tr.url)) continue;
+      const ts = tr.cached_ts || (tr.cached_at ? Date.parse(tr.cached_at) : 0);
+      if (ts > 0 && now - ts >= maxInfoAgeMs) {
+        trStore.delete(tr.url);
+      }
+    }
+
+    const gStore = tx2.objectStore("games");
+    const allG = (await reqPromise(gStore.getAll())) || [];
+    for (const g of allG) {
+      if (playSet.has(g.url) || favSet.has(g.url)) continue;
+      const hasCustom = Boolean(
+        g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
+      );
+      if (hasCustom) continue;
+      const ts = g.updated_ts || (g.cached_at ? Date.parse(g.cached_at) : 0);
+      if (ts > 0 && now - ts >= maxInfoAgeMs) {
+        gStore.delete(g.url);
+      }
+    }
+    await txDone(tx2);
+  }
+
   return deletedPdfs;
 }
 
@@ -812,9 +881,18 @@ export async function exportVaultDatabaseSnapshot() {
   }
 
   const trophiesMap = {};
-  for (const tr of allTrophies || []) {
-    if (tr?.url && (playMap[tr.url] || favMap[tr.url] || progMap[tr.url])) {
+  const sortedTrophies = [...(allTrophies || [])]
+    .filter((tr) => tr?.url && tr?.data?.trophies?.length)
+    .sort((a, b) => (b.cached_ts || 0) - (a.cached_ts || 0));
+
+  for (const tr of sortedTrophies) {
+    const isPinned = Boolean(playMap[tr.url] || favMap[tr.url] || progMap[tr.url] || recMap[tr.url]);
+    if (isPinned || Object.keys(trophiesMap).length < 80) {
       trophiesMap[tr.url] = tr;
+      if (!gamesMap[tr.url]) {
+        const gMatch = (allGames || []).find((x) => x?.url === tr.url);
+        if (gMatch) gamesMap[tr.url] = gMatch;
+      }
     }
   }
 

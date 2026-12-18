@@ -10,6 +10,7 @@
 import { applyVaultDatabaseSnapshot, exportVaultDatabaseSnapshot } from "./db";
 import { getCustomProxy } from "./http";
 import { getSteamGridDbApiKey, setSteamGridDbApiKey } from "./steamGridDb";
+import { getGeminiApiKey, setGeminiApiKey } from "./geminiAi";
 import { pinGameToPlaying } from "./api";
 import { queryClient } from "./queryClient";
 
@@ -257,6 +258,7 @@ async function buildLocalSnapshot(includeApis = true) {
   if (includeApis) {
     payload.apis = {
       sgdb: getSteamGridDbApiKey(),
+      gemini: getGeminiApiKey(),
     };
   }
   return payload;
@@ -493,6 +495,7 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
 
   const mergedApis = {
     sgdb: localSnap.apis?.sgdb || remoteSnap.apis?.sgdb || "",
+    gemini: localSnap.apis?.gemini || remoteSnap.apis?.gemini || "",
   };
 
   return {
@@ -581,8 +584,13 @@ export async function diagnoseCloudVault(overrideCreds = null) {
 async function applyPayloadAndRefreshUi(payload, includeApis, { replaceAll = false } = {}) {
   const { missingPlayingGames } = await applyVaultDatabaseSnapshot(payload, { replaceAll });
 
-  if (includeApis && payload.apis?.sgdb && !getSteamGridDbApiKey()) {
-    setSteamGridDbApiKey(payload.apis.sgdb);
+  if (includeApis && payload.apis) {
+    if (payload.apis.sgdb && !getSteamGridDbApiKey()) {
+      setSteamGridDbApiKey(payload.apis.sgdb);
+    }
+    if (payload.apis.gemini && !getGeminiApiKey()) {
+      setGeminiApiKey(payload.apis.gemini);
+    }
   }
 
   queryClient.invalidateQueries();
@@ -750,4 +758,72 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
     syncingNow = false;
     emitSyncState({ syncing: false });
   }
+}
+
+
+// ------------------------------------------------------------ Sincronización Automática Inteligente (Ahorro de Tokens API)
+let autoSyncDebounceTimer = null;
+let lastAutoSyncRunTs = 0;
+let autoSyncIntervalInstalled = false;
+
+const AUTO_SYNC_DEBOUNCE_MS = 4500;
+const AUTO_SYNC_MIN_GAP_MS = 35 * 1000;
+const AUTO_SYNC_PERIODIC_MS = 10 * 60 * 1000;
+
+export function scheduleAutoCloudSync() {
+  const st = getCloudSyncStatus();
+  if (!st.ready) return;
+
+  clearTimeout(autoSyncDebounceTimer);
+  const elapsed = Date.now() - lastAutoSyncRunTs;
+  const waitMs = elapsed < AUTO_SYNC_MIN_GAP_MS ? AUTO_SYNC_MIN_GAP_MS - elapsed : AUTO_SYNC_DEBOUNCE_MS;
+
+  autoSyncDebounceTimer = setTimeout(async () => {
+    if (syncingNow) return;
+    const nowSt = getCloudSyncStatus();
+    if (!nowSt.ready) return;
+    lastAutoSyncRunTs = Date.now();
+    try {
+      await runEncryptedCloudSync("merge");
+    } catch {
+      // silencioso en segundo plano
+    }
+  }, waitMs);
+}
+
+export function initAutomaticCloudSyncLifecycle(onSyncedCallback) {
+  if (autoSyncIntervalInstalled || typeof window === "undefined") return;
+  autoSyncIntervalInstalled = true;
+
+  const trySilentPullMerge = async (minStaleMs = 90 * 1000) => {
+    if (syncingNow) return;
+    const st = getCloudSyncStatus();
+    if (!st.ready) return;
+    const lastTs = st.lastSyncIso ? Date.parse(st.lastSyncIso) : 0;
+    if (lastTs > 0 && Date.now() - lastTs < minStaleMs) return;
+
+    lastAutoSyncRunTs = Date.now();
+    try {
+      await runEncryptedCloudSync("merge");
+      onSyncedCallback?.();
+    } catch {
+      // silencioso
+    }
+  };
+
+  setTimeout(() => {
+    trySilentPullMerge(60 * 1000);
+  }, 1500);
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      trySilentPullMerge(3 * 60 * 1000);
+    }
+  });
+
+  setInterval(() => {
+    if (document.visibilityState === "visible") {
+      trySilentPullMerge(AUTO_SYNC_PERIODIC_MS - 5000);
+    }
+  }, AUTO_SYNC_PERIODIC_MS);
 }

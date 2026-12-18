@@ -204,8 +204,8 @@ export default function PersonalLibrary({ onSelectGame }) {
 
   if (playing.length === 0 && favorites.length === 0 && recents.length === 0) return null;
 
-  const showPlayingCards = playing.length <= 1 || !playingCollapsed;
-  const showFavCards = favorites.length <= 1 || !favsCollapsed;
+  const visiblePlaying = playing.length > 3 && playingCollapsed ? playing.slice(0, 3) : playing;
+  const visibleFavorites = favorites.length > 3 && favsCollapsed ? favorites.slice(0, 3) : favorites;
 
   return (
     <div
@@ -224,7 +224,7 @@ export default function PersonalLibrary({ onSelectGame }) {
 
             <div className="flex shrink-0 items-center gap-2.5">
               <span className="text-[11px] font-mono2 text-slate-500">{playing.length}</span>
-              {playing.length > 1 && (
+              {playing.length > 3 && (
                 <button
                   type="button"
                   data-testid="toggle-playing-collapse"
@@ -233,7 +233,7 @@ export default function PersonalLibrary({ onSelectGame }) {
                 >
                   {playingCollapsed ? (
                     <>
-                      Expandir <ChevronDown className="h-3.5 w-3.5" />
+                      Expandir ({playing.length}) <ChevronDown className="h-3.5 w-3.5" />
                     </>
                   ) : (
                     <>
@@ -245,9 +245,8 @@ export default function PersonalLibrary({ onSelectGame }) {
             </div>
           </div>
 
-          {showPlayingCards && (
-            <div className="grid grid-cols-1 gap-2.5 sm:gap-3 sm:grid-cols-2 lg:grid-cols-3 w-full min-w-0">
-              {playing.map((play) => (
+          <div className="grid grid-cols-1 gap-2.5 sm:gap-3 sm:grid-cols-2 lg:grid-cols-3 w-full min-w-0">
+            {visiblePlaying.map((play) => (
                 <GameLibraryCard
                   key={play.url}
                   item={play}
@@ -257,8 +256,7 @@ export default function PersonalLibrary({ onSelectGame }) {
                   onRemove={handleRemovePlaying}
                 />
               ))}
-            </div>
-          )}
+          </div>
         </section>
       )}
 
@@ -273,7 +271,7 @@ export default function PersonalLibrary({ onSelectGame }) {
 
             <div className="flex shrink-0 items-center gap-2.5">
               <span className="text-[11px] font-mono2 text-slate-500">{favorites.length}</span>
-              {favorites.length > 1 && (
+              {favorites.length > 3 && (
                 <button
                   type="button"
                   data-testid="toggle-favorites-collapse"
@@ -282,7 +280,7 @@ export default function PersonalLibrary({ onSelectGame }) {
                 >
                   {favsCollapsed ? (
                     <>
-                      Expandir <ChevronDown className="h-3.5 w-3.5" />
+                      Expandir ({favorites.length}) <ChevronDown className="h-3.5 w-3.5" />
                     </>
                   ) : (
                     <>
@@ -294,9 +292,8 @@ export default function PersonalLibrary({ onSelectGame }) {
             </div>
           </div>
 
-          {showFavCards && (
-            <div className="grid grid-cols-1 gap-2.5 sm:gap-3 sm:grid-cols-2 lg:grid-cols-3 w-full min-w-0">
-              {favorites.map((fav) => (
+          <div className="grid grid-cols-1 gap-2.5 sm:gap-3 sm:grid-cols-2 lg:grid-cols-3 w-full min-w-0">
+            {visibleFavorites.map((fav) => (
                 <GameLibraryCard
                   key={fav.url}
                   item={fav}
@@ -306,8 +303,7 @@ export default function PersonalLibrary({ onSelectGame }) {
                   onRemove={handleRemoveFav}
                 />
               ))}
-            </div>
-          )}
+          </div>
         </section>
       )}
 

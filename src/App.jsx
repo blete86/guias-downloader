@@ -6,7 +6,7 @@ import GameDetail from "./components/GameDetail";
 import StorageModal from "./components/StorageModal";
 import PersonalLibrary from "./components/PersonalLibrary";
 import { purgeExpiredPlayingCaches } from "./lib/api";
-import { getCloudSyncStatus, onCloudSyncStateChange, runEncryptedCloudSync } from "./lib/cloudSync";
+import { getCloudSyncStatus, initAutomaticCloudSyncLifecycle, onCloudSyncStateChange, runEncryptedCloudSync } from "./lib/cloudSync";
 import { cn } from "./lib/utils";
 
 export default function App() {
@@ -36,6 +36,7 @@ export default function App() {
 
   useEffect(() => {
     purgeExpiredPlayingCaches().catch(() => {});
+    initAutomaticCloudSyncLifecycle(() => setLibraryRefreshKey((k) => k + 1));
     const unsub = onCloudSyncStateChange((st) => setSyncStatus(st));
     return () => {
       unsub();

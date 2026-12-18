@@ -46,6 +46,7 @@ import TrophiesSection from "./TrophiesSection";
 import CoverPickerModal from "./CoverPickerModal";
 import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
+import { scheduleAutoCloudSync } from "../lib/cloudSync";
 import { cn } from "../lib/utils";
 
 const PdfViewer = lazy(() => import("./PdfViewer"));

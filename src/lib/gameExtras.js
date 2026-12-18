@@ -4,6 +4,7 @@
  */
 import { fetchExternalResource, getCustomProxy, repairMojibake } from "./http";
 import { autoResolveCoverViaSteamGridDb } from "./steamGridDb";
+import { fetchMissingMetadataViaGeminiAi, hasGeminiApiKey } from "./geminiAi";
 import {
   EDITION_KEYWORDS,
   extractEditionTokens,
@@ -55,14 +56,13 @@ export function cleanGameTitleVariants(rawTitle) {
     .replace(/\s+/g, " ")
     .trim();
 
-  // Quitar solo paréntesis de plataforma o año, CONSERVANDO SIEMPRE "Remake", "Reimagined", "HD-2D", etc.
   const strippedPlatform = original
     .replace(/\s*\((?:19|20)\d{2}\)\s*/g, " ")
     .replace(/\s*\((?:PC|PS\d|PlayStation[^)]*|Xbox[^)]*|Switch[^)]*|Nintendo[^)]*)\)\s*/gi, " ")
+    .replace(/\s*\([A-Z0-9\s:&-]{2,14}\)\s*$/, "")
     .replace(/\s+/g, " ")
     .trim();
 
-  // Variante normalizando "HD 2D" -> "HD-2D" (formato oficial de Square Enix en Steam/Wikidata/Metacritic)
   const hd2dHyphenated = strippedPlatform.replace(/\bHD\s+2D\b/gi, "HD-2D");
   const ampToAnd = hd2dHyphenated.replace(/\s*&\s*/g, " and ");
 
@@ -1700,6 +1700,66 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
     }
   }
 
+  if (collected.length < targetCount) {
+    let aiGameplayQuery = null;
+    if (collected.length === 0 && hasGeminiApiKey()) {
+      const aiMeta = await fetchMissingMetadataViaGeminiAi(preferredEn);
+      if (aiMeta?.englishTitle) aiGameplayQuery = `${aiMeta.englishTitle} gameplay walkthrough no commentary`;
+    }
+
+    const ytQueries = Array.from(
+      new Set([
+        aiGameplayQuery,
+        `${preferredEn} gameplay walkthrough part 1`,
+        `${preferredEn} gameplay español`,
+      ].filter(Boolean)),
+    );
+
+    for (const yq of ytQueries) {
+      if (collected.length >= targetCount) break;
+      try {
+        const res = await fetch(
+          `https://pipedapi.kavin.rocks/search?q=${encodeURIComponent(yq)}&filter=videos`,
+          { signal: AbortSignal.timeout(4500) },
+        );
+        if (res.ok) {
+          const data = await res.json();
+          for (const it of data?.items || []) {
+            if (collected.length >= targetCount) break;
+            const vTitle = it?.title || "";
+            if (/tr[aá]iler|teaser|promo|anuncio|reveal|ost|soundtrack|unboxing/i.test(vTitle)) continue;
+            if (typeof it?.duration === "number" && it.duration < 180) continue;
+            const vid = it?.url ? new URL(it.url, "https://www.youtube.com").searchParams.get("v") : null;
+            if (vid) {
+              addCandidate(`https://i.ytimg.com/vi/${vid}/hq720.jpg`, `yt-${vid}`);
+            }
+          }
+        }
+      } catch {
+        // continuar
+      }
+
+      if (collected.length < targetCount) {
+        try {
+          const ytHtml = await fetchExternalResource(
+            `https://www.youtube.com/results?search_query=${encodeURIComponent(yq)}`,
+            { timeoutMs: 6500, allowShort: false },
+          );
+          const re = /"videoRenderer"\s*:\s*\{"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"[\s\S]{0,600}?"title"\s*:\s*\{"runs"\s*:\s*\[\{"text"\s*:\s*"([^"]+)"/g;
+          let m;
+          while ((m = re.exec(ytHtml)) !== null && collected.length < targetCount) {
+            const vid = m[1];
+            const vTitle = m[2] || "";
+            if (/tr[aá]iler|teaser|promo|anuncio|reveal|ost|soundtrack|unboxing/i.test(vTitle)) continue;
+            addCandidate(`https://i.ytimg.com/vi/${vid}/hqdefault.jpg`, `yt-${vid}`);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   return collected.slice(0, targetCount);
 }
 
@@ -1928,6 +1988,34 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null) {
         if (!UNRELEASED_TBA_RE.test(info.release) && !/\b(?:tba|tbd|unreleased|por anunciar)\b/i.test(info.release)) {
           patch.release = info.release;
         }
+      }
+    }
+  }
+
+  if (
+    hasGeminiApiKey() &&
+    ((needPlatform && !patch.platform) ||
+      (needDeveloper && !patch.developer) ||
+      (needPublisher && !patch.publisher) ||
+      (needRelease && !patch.release && !isConfirmedUnreleasedNoDate))
+  ) {
+    const aiFields = await fetchMissingMetadataViaGeminiAi(rawTitle);
+    if (aiFields) {
+      if (needPlatform && !patch.platform && aiFields.platform) patch.platform = String(aiFields.platform).trim();
+      if (needDeveloper && !patch.developer && aiFields.developer) patch.developer = String(aiFields.developer).trim();
+      if (needPublisher && !patch.publisher && aiFields.publisher) patch.publisher = String(aiFields.publisher).trim();
+      if (
+        needRelease &&
+        !patch.release &&
+        !isConfirmedUnreleasedNoDate &&
+        aiFields.release &&
+        String(aiFields.release).toLowerCase() !== "null" &&
+        !UNRELEASED_TBA_RE.test(String(aiFields.release))
+      ) {
+        patch.release = String(aiFields.release).trim();
+      }
+      if (aiFields.englishTitle && !baseGame?.english_title) {
+        patch.english_title = String(aiFields.englishTitle).trim();
       }
     }
   }

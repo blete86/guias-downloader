@@ -12,8 +12,11 @@ import {
   getCachedTrophies,
   getFavorite,
   getGameProgress,
+  getInfoRetentionDays,
   getMeta,
   getPlaying,
+  RETENTION_OPTIONS_DAYS,
+  setInfoRetentionDays,
   getSectionText,
   purgeExpiredPlayingCaches,
   recordRecentGame,
@@ -38,8 +41,11 @@ export {
   getAllRecentGames,
   getFavorite,
   getGameProgress,
+  getInfoRetentionDays,
   getPlaying,
   purgeExpiredPlayingCaches,
+  RETENTION_OPTIONS_DAYS,
+  setInfoRetentionDays,
   removeFavorite,
   removePlaying,
   removeRecentGame,
@@ -719,7 +725,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
     ...current,
     original_title: current.original_title || baseGame.title,
     extras_loaded: true,
-    extras_version: 6,
+    extras_version: 7,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
@@ -755,6 +761,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate) {
       return null;
     })
     .catch(() => {});
+  scheduleAutoCloudSync();
   onPartialUpdate?.(current);
   return current;
 }
@@ -980,11 +987,9 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
   if (!game?.url) return null;
   if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
 
-  const preferredSource = game.trophies_source || "laps4";
-
   if (!forceRefresh) {
     const cached = await getCachedTrophies(game.url);
-    if (cached?.data && (!game.trophies_source || cached.data.requestedSource === preferredSource || cached.data.sourceId === preferredSource)) {
+    if (cached?.data?.trophies?.length) {
       return cached.data;
     }
   }
@@ -992,8 +997,8 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
   let data = null;
   if (game.custom_trophies_query) {
     data = await fetchTrofeosPsnByCustomInput(game.custom_trophies_query, game.platform || "", {
-      preferredSource,
       hltbData: game.hltb || null,
+      gameObj: game,
     });
   } else {
     data = await fetchTrofeosPsnGuide(
@@ -1002,36 +1007,34 @@ export async function getOrFetchGameTrophies(game, forceRefresh = false) {
       game.english_title || "",
       Boolean(game.is_catalog_only),
       {
-        preferredSource,
         hltbData: game.hltb || null,
+        gameObj: game,
       },
     );
   }
 
-  if (data) {
-    data.requestedSource = preferredSource;
+  if (data && data.trophies?.length) {
     await saveCachedTrophies(game.url, data);
+    scheduleAutoCloudSync();
   }
   return data;
 }
 
-export async function applyCustomTrophies(game, customInput, sourceOverride = null) {
+export async function applyCustomTrophies(game, customInput) {
   if (!game?.url) throw new Error("Juego no válido");
   const clean = customInput !== undefined ? (customInput || "").trim() : (game.custom_trophies_query || "");
-  const preferredSource = sourceOverride || game.trophies_source || "laps4";
 
   const updatedGame = {
     ...game,
     custom_trophies_query: clean || null,
-    trophies_source: preferredSource,
   };
   await persistUpdatedGameEverywhere(updatedGame);
 
   let data = null;
   if (clean) {
     data = await fetchTrofeosPsnByCustomInput(clean, updatedGame.platform || "", {
-      preferredSource,
       hltbData: updatedGame.hltb || null,
+      gameObj: updatedGame,
     });
   } else {
     data = await fetchTrofeosPsnGuide(
@@ -1040,14 +1043,14 @@ export async function applyCustomTrophies(game, customInput, sourceOverride = nu
       updatedGame.english_title || "",
       Boolean(updatedGame.is_catalog_only),
       {
-        preferredSource,
         hltbData: updatedGame.hltb || null,
+        gameObj: updatedGame,
       },
     );
   }
 
-  if (data) data.requestedSource = preferredSource;
   await saveCachedTrophies(game.url, data);
+  scheduleAutoCloudSync();
   return { updatedGame, trophiesData: data };
 }
 
@@ -1073,6 +1076,7 @@ export async function saveGameAsFavorite(game) {
   };
   await saveFavorite(favRecord);
   await saveCachedGame(game);
+  scheduleAutoCloudSync();
   return favRecord;
 }
 
@@ -1135,6 +1139,7 @@ export async function pinGameToPlaying(game, onProgress) {
     offline_ready: textSections.length === 0 || finalCached >= textSections.length,
   };
   await savePlaying(updatedPlay);
+  scheduleAutoCloudSync();
   return updatedPlay;
 }
 
@@ -1259,6 +1264,7 @@ async function persistUpdatedGameEverywhere(updatedGame) {
     }).catch(() => {});
   }
 
+  scheduleAutoCloudSync();
   return updatedGame;
 }
 

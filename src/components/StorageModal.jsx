@@ -23,7 +23,15 @@ import {
   Zap,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
-import { cleanNonFavoriteCache, clearCacheStores, getStorageStats, purgeExpiredPlayingCaches } from "../lib/db";
+import {
+  cleanNonFavoriteCache,
+  clearCacheStores,
+  getInfoRetentionDays,
+  getStorageStats,
+  purgeExpiredPlayingCaches,
+  RETENTION_OPTIONS_DAYS,
+  setInfoRetentionDays,
+} from "../lib/db";
 import { fetchText, getCustomProxy, normalizeWorkerProxyUrl, setCustomProxy } from "../lib/http";
 import { buildLiveGuidesIndex } from "../lib/api";
 import {
@@ -615,6 +623,9 @@ export default function StorageModal({
   const [proxyUrl, setProxyUrl] = useState("");
   const [sgdbKey, setSgdbKey] = useState("");
   const [showSgdbKey, setShowSgdbKey] = useState(false);
+  const [geminiKey, setGeminiKey] = useState("");
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [retentionDays, setRetentionDaysState] = useState(() => getInfoRetentionDays());
 
   // Estado de Bloque 3: Sincronización Cifrada PC <-> Móvil (Zero-Knowledge AES-256)
   const [syncToken, setSyncToken] = useState("");
@@ -639,6 +650,8 @@ export default function StorageModal({
     setStats(s);
     setProxyUrl(getCustomProxy());
     setSgdbKey(getSteamGridDbApiKey());
+    setGeminiKey(getGeminiApiKey());
+    setRetentionDaysState(getInfoRetentionDays());
 
     const creds = loadCloudCredentials();
     setSyncToken(creds.syncToken || "");
@@ -752,6 +765,44 @@ export default function StorageModal({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleRetentionChange = (daysVal) => {
+    const num = Number(daysVal);
+    setRetentionDaysState(num);
+    setInfoRetentionDays(num);
+    setMsg(
+      num === 0
+        ? "Conservación configurada: las fichas y trofeos se mantendrán sin caducidad."
+        : `Conservación configurada (${RETENTION_OPTIONS_DAYS.find((o) => o.days === num)?.label || `${num} días`}). Los juegos en Jugando jamás se borran.`,
+    );
+  };
+
+  const handleSaveGeminiKey = async () => {
+    const clean = (geminiKey || "").trim();
+    setGeminiApiKey(clean);
+    if (!clean) {
+      setMsg("API Key de Google AI Studio eliminada del almacenamiento local.");
+      return;
+    }
+    setBusy(true);
+    setMsg("Guardando solo en local y verificando API Key de Google AI Studio…");
+    try {
+      const modelUsed = await verifyGeminiApiKey(clean);
+      onMemoryChanged?.();
+      setMsg(`✅ API Key de Google AI Studio guardada solo en local y verificada (${modelUsed}).`);
+    } catch (err) {
+      setMsg(`Aviso al verificar clave de Google AI Studio: ${err?.message || "Revisa la clave"}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearGeminiKey = () => {
+    setGeminiApiKey("");
+    setGeminiKey("");
+    onMemoryChanged?.();
+    setMsg("API Key de Google AI Studio borrada de este navegador.");
   };
 
   const handleSaveSgdbKey = async () => {
@@ -926,6 +977,31 @@ export default function StorageModal({
             )}
           </div>
 
+          <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c]/90 p-3 space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="info-retention-select" className="text-xs font-semibold text-slate-200">
+                Conservar trofeos y fichas en IndexedDB durante:
+              </label>
+              <select
+                id="info-retention-select"
+                data-testid="info-retention-select"
+                value={retentionDays}
+                onChange={(e) => handleRetentionChange(e.target.value)}
+                className="rounded-lg border border-cyan-500/35 bg-[#070a10] px-2.5 py-1.5 text-xs font-bold text-cyan-300 outline-none focus:border-cyan-400"
+              >
+                {RETENTION_OPTIONS_DAYS.map((opt) => (
+                  <option key={opt.days} value={opt.days}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Los juegos activos en <strong className="text-emerald-300">Jugando</strong> nunca se borran. Guardar los
+              datos en local evita repetir consultas a la API.
+            </p>
+          </div>
+
           <div className="space-y-2">
             <button
               type="button"
@@ -996,6 +1072,65 @@ export default function StorageModal({
               >
                 <Save className="h-3.5 w-3.5" /> Guardar
               </button>
+            </div>
+          </div>
+
+          <div className="border-t border-cyan-500/15 pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-300">
+                <Sparkles className="h-3.5 w-3.5 text-emerald-400" /> API Key de Google AI Studio (Trofeos en Español + Datos Técnicos)
+              </label>
+              <a
+                href="https://aistudio.google.com/apikey"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+              >
+                Obtener clave gratis en Google AI Studio <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
+            <p className="mt-0.5 text-[10px] text-slate-400">
+              100 % privada: se guarda exclusivamente en el almacenamiento local de tu dispositivo, jamás en internet ni en GitHub.
+            </p>
+            <div className="mt-1.5 flex gap-2">
+              <div className="relative min-w-0 flex-1">
+                <input
+                  type={showGeminiKey ? "text" : "password"}
+                  data-testid="storage-gemini-key-input"
+                  value={geminiKey}
+                  onChange={(e) => setGeminiKey(e.target.value)}
+                  placeholder="Pega tu API Key de Google AI Studio (AIza…)…"
+                  autoComplete="off"
+                  className="w-full rounded-xl border border-emerald-500/30 bg-[#0b111c] pl-3 pr-9 py-2 text-xs text-slate-100 outline-none focus:border-emerald-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowGeminiKey((s) => !s)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  aria-label={showGeminiKey ? "Ocultar clave" : "Mostrar clave"}
+                >
+                  {showGeminiKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleSaveGeminiKey}
+                className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> Guardar
+              </button>
+              {geminiKey && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleClearGeminiKey}
+                  title="Borrar API Key local"
+                  className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
@@ -1143,7 +1278,7 @@ export default function StorageModal({
                   onChange={(e) => setIncludeApis(e.target.checked)}
                   className="h-4 w-4 rounded accent-sky-400"
                 />
-                <span>Incluir también mis claves API (SteamGridDB) en el paquete cifrado</span>
+                <span>Incluir también mis claves API (Google AI Studio y SteamGridDB) en el paquete cifrado</span>
               </label>
 
               <button

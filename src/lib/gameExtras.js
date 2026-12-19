@@ -4,7 +4,7 @@
  */
 import { fetchExternalResource, getCustomProxy, repairMojibake } from "./http";
 import { autoResolveCoverViaSteamGridDb } from "./steamGridDb";
-import { fetchMissingMetadataViaGeminiAi, hasGeminiApiKey } from "./geminiAi";
+import { fetchMissingMetadataViaGeminiAi, getManualAiOnlyMode, hasGeminiApiKey } from "./geminiAi";
 import {
   EDITION_KEYWORDS,
   extractEditionTokens,
@@ -2027,7 +2027,7 @@ function isMissingField(val) {
  * Busca y completa Plataforma, Desarrollador, Distribuidor y Lanzamiento cuando la fuente
  * principal no los incluye, respetando juegos que aún no han salido y no tienen fecha anunciada.
  */
-export async function resolveMissingGameMetadata(baseGame, wdInfo = null) {
+export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allowAi = !getManualAiOnlyMode() } = {}) {
   const needPlatform = isMissingField(baseGame?.platform);
   const needDeveloper = isMissingField(baseGame?.developer);
   const needPublisher = isMissingField(baseGame?.publisher);
@@ -2146,6 +2146,7 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null) {
   }
 
   if (
+    allowAi &&
     hasGeminiApiKey() &&
     ((needPlatform && !patch.platform) ||
       (needDeveloper && !patch.developer) ||

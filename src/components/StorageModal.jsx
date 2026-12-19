@@ -41,7 +41,7 @@ import {
   setInfoRetentionDays,
 } from "../lib/db";
 import { fetchText, getCustomProxy, normalizeWorkerProxyUrl, setCustomProxy } from "../lib/http";
-import { buildLiveGuidesIndex, pinGameToPlaying } from "../lib/api";
+import { buildLiveGuidesIndex, getGuidesCatalogSyncMeta, pinGameToPlaying } from "../lib/api";
 import {
   getSteamGridDbApiKey,
   searchSteamGridDbGames,
@@ -49,15 +49,20 @@ import {
 } from "../lib/steamGridDb";
 import {
   AI_PROVIDER_OPTIONS,
+  getDiscoveredModelsForProvider,
   getGeminiApiKey,
   getGroqApiKey,
+  getManualAiOnlyMode,
   getMistralApiKey,
   getNvidiaApiKey,
+  getPinnedModelForProvider,
   getPreferredAiProvider,
   setGeminiApiKey,
   setGroqApiKey,
+  setManualAiOnlyMode,
   setMistralApiKey,
   setNvidiaApiKey,
+  setPinnedModelForProvider,
   setPreferredAiProvider,
   verifyGeminiApiKey,
   verifyProviderApiKey,
@@ -771,11 +776,19 @@ export default function StorageModal({
     refreshLocalInputs();
     // 2) Después calcular estadísticas de memoria IndexedDB
     await purgeExpiredPlayingCaches().catch(() => {});
-    const [s, gamesList, pinnedList] = await Promise.all([
+    const [s, gamesList, pinnedList, catMeta] = await Promise.all([
       getStorageStats(),
       getAllStoredGamesList(),
       getPlayingAndFavoritesDropdownList(),
+      getGuidesCatalogSyncMeta(),
     ]);
+    setCatalogMeta(catMeta);
+    setManualAiOnly(getManualAiOnlyMode());
+    setDiscoveredByProv({
+      gemini: getDiscoveredModelsForProvider("gemini"),
+      groq: getDiscoveredModelsForProvider("groq"),
+      nvidia: getDiscoveredModelsForProvider("nvidia"),
+    });
     setStats(s);
     setStoredGames(gamesList);
     setSelectedGameUrl((prev) => (prev && gamesList.some((g) => g.url === prev) ? prev : gamesList[0]?.url || ""));
@@ -1465,6 +1478,32 @@ export default function StorageModal({
             </div>
           </div>
 
+          {/* Estado y actualización en vivo del Catálogo de +1.300 Guías (además del cron automático de los lunes en GitHub) */}
+          <div className="rounded-xl border border-cyan-500/25 bg-[#0b111c]/85 p-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="space-y-0.5">
+              <p className="text-[11px] font-mono2 font-bold uppercase tracking-wider text-cyan-300">
+                Catálogo de Guías ({catalogMeta.count || 0} indexadas)
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Se actualiza solo cada lunes en GitHub Pages
+                {catalogMeta.updatedAt
+                  ? ` · Última sincr. local: ${new Date(catalogMeta.updatedAt).toLocaleDateString("es-ES")}`
+                  : ""}
+                .
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleRebuildIndex}
+              data-testid="refresh-guides-catalog-button"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/45 bg-cyan-500/10 px-3 py-1.5 text-xs font-bold text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", busy ? "animate-spin" : "")} />
+              Actualizar catálogo ahora
+            </button>
+          </div>
+
           {/* Sub-sección para eliminar fichas o partes concretas de un juego elegido desde un desplegable */}
           <div className="rounded-xl border border-rose-500/25 bg-[#0b111c]/90 p-3 space-y-2.5" data-testid="per-game-cleanup-panel">
             <p className="text-[11px] font-mono2 font-bold uppercase tracking-wider text-rose-300">
@@ -1994,9 +2033,64 @@ export default function StorageModal({
               </select>
             </div>
             <p className="text-[11px] text-slate-400">
-              En modo <strong>Automático</strong> elige la mejor IA según el año del juego y el total de trofeos, carga
-              por lotes rápidos sin timeout y, si una IA falla, salta a las demás antes de volver a usarla.
+              Los modelos activos se descubren en tiempo real desde <code>/models</code> con ranking automático por nueva
+              generación (sin quedarse obsoletos cuando salgan nuevos modelos).
             </p>
+
+            {/* Opción C: Modo Cero IA Automática (Solo bajo clic manual) */}
+            <label className="mt-2 flex items-start gap-2.5 rounded-xl border border-fuchsia-400/30 bg-fuchsia-500/[0.07] p-2.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                data-testid="manual-ai-only-toggle"
+                checked={manualAiOnly}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setManualAiOnly(next);
+                  setManualAiOnlyMode(next);
+                }}
+                className="mt-0.5 h-4 w-4 rounded accent-fuchsia-400"
+              />
+              <span className="text-[11px] text-slate-200 leading-snug">
+                <strong className="text-fuchsia-300">Usar IA solo manualmente (Ahorro máximo de tokens):</strong> al
+                entrar a un juego nuevo carga gratis sus datos web y no consume ningún token de IA salvo que pulses tú
+                expresamente un botón con el icono de IA.
+              </span>
+            </label>
+
+            {/* Selectores opcionales de modelo vivo descubierto por proveedor */}
+            {(discoveredByProv.gemini.length > 0 ||
+              discoveredByProv.groq.length > 0 ||
+              discoveredByProv.nvidia.length > 0) && (
+              <div className="pt-2 grid gap-2 sm:grid-cols-3">
+                {[
+                  { id: "gemini", label: "Modelo Gemini vivo" },
+                  { id: "groq", label: "Modelo Groq vivo" },
+                  { id: "nvidia", label: "Modelo NVIDIA vivo" },
+                ].map((prov) =>
+                  discoveredByProv[prov.id]?.length > 0 ? (
+                    <div key={prov.id} className="space-y-1">
+                      <span className="block text-[10px] font-mono2 uppercase text-slate-400">{prov.label}</span>
+                      <select
+                        value={pinnedModels[prov.id] || "auto"}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setPinnedModels((p) => ({ ...p, [prov.id]: val }));
+                          setPinnedModelForProvider(prov.id, val);
+                        }}
+                        className="w-full rounded-lg border border-cyan-500/25 bg-[#070a10] px-2 py-1 text-[11px] text-cyan-200 outline-none focus:border-cyan-400"
+                      >
+                        <option value="auto">Auto (Mejor generación activa)</option>
+                        {discoveredByProv[prov.id].map((mId) => (
+                          <option key={mId} value={mId}>
+                            {mId}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : null,
+                )}
+              </div>
+            )}
           </div>
 
           {/* 2.B GROQ API KEY */}

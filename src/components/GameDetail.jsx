@@ -3,7 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
+  Image as ImageIcon,
   Edit3,
   ExternalLink,
   Gamepad2,
@@ -37,7 +39,7 @@ import {
   saveGameProgress,
   shouldCheckTrophiesForGame,
 } from "../lib/api";
-import { HltbDeck, InfoPanel, MetacriticBadge } from "./Stats";
+import { GeminiStarGlyph, HltbDeck, InfoPanel, MetacriticBadge } from "./Stats";
 import Gallery from "./Gallery";
 import DownloadAll from "./DownloadAll";
 import PdfSections from "./PdfSections";
@@ -55,7 +57,12 @@ const sessionEnrichedUrls = new Set();
 export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSettings }) {
   const qc = useQueryClient();
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshMenuOpen, setRefreshMenuOpen] = useState(false);
+  const [sectionBusy, setSectionBusy] = useState(null); // "screenshots" | "video" | "scores" | "metadata" | null
   const [fullRefreshRev, setFullRefreshRev] = useState(0);
+  const [manualTrophiesAiRev, setManualTrophiesAiRev] = useState(0);
+  const [manualIconsOnlyRev, setManualIconsOnlyRev] = useState(0);
+  const refreshMenuRef = useRef(null);
   const [loadingExtras, setLoadingExtras] = useState(false);
   const [refreshError, setRefreshError] = useState(null);
   const [viewing, setViewing] = useState(null);
@@ -90,6 +97,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setCoverPickerOpen(false);
     setEditingTitle(false);
     setTitleFeedback(null);
+    setRefreshMenuOpen(false);
+    setManualTrophiesAiRev(0);
+    setManualIconsOnlyRev(0);
 
     getFavorite(picked.url)
       .then((fav) => setFavoriteRecord(fav || null))
@@ -122,8 +132,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     // 2) Si la ficha ya se cargó una vez (extras_loaded && extras_version === 10), NO volver a ejecutar búsquedas ni gastar tokens de IA
     //    cada vez que entres aunque le falte fecha/Metacritic/HLTB (ej. juegos aún no lanzados): solo se vuelve a consultar si pulsas "Actualizar".
     if (game.manual_json_override) return;
-    const needsFirstTimeEnrich = !game.extras_loaded || game.extras_version !== 10;
-    if (!needsFirstTimeEnrich) return;
+    // CERROJO PERMANENTE: Solo buscar automáticamente la PRIMERA vez en la historia que se crea la ficha (!game.extras_loaded).
+    // Si ya se cargó una vez en el pasado, 0 llamadas automáticas al volver a entrar; todo reintento posterior es 100% manual.
+    if (game.extras_loaded) return;
 
     enrichingUrlRef.current = game.url;
     sessionEnrichedUrls.add(game.url);
@@ -318,7 +329,49 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     });
   };
 
+  useEffect(() => {
+    if (!refreshMenuOpen) return undefined;
+    const onDocClick = (ev) => {
+      if (refreshMenuRef.current && !refreshMenuRef.current.contains(ev.target)) {
+        setRefreshMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [refreshMenuOpen]);
+
+  const handleSelectiveSectionRefresh = async (sectionKey, { manualAi = false } = {}) => {
+    setRefreshMenuOpen(false);
+    if (!game || refreshing || sectionBusy) return;
+
+    if (sectionKey === "trophies_ai") {
+      setManualTrophiesAiRev((r) => r + 1);
+      return;
+    }
+    if (sectionKey === "trophies_icons") {
+      setManualIconsOnlyRev((r) => r + 1);
+      return;
+    }
+
+    setSectionBusy(sectionKey);
+    setRefreshError(null);
+    try {
+      await enrichGameExtras(
+        game,
+        (updated) => {
+          qc.setQueryData(["game", picked.url], updated);
+        },
+        { sections: [sectionKey], manualAi },
+      );
+    } catch (err) {
+      setRefreshError(apiErrorMessage(err));
+    } finally {
+      setSectionBusy(null);
+    }
+  };
+
   const refresh = async () => {
+    setRefreshMenuOpen(false);
     setRefreshing(true);
     setLoadingExtras(true);
     setRefreshError(null);
@@ -327,10 +380,16 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     try {
       const freshBase = await getGame(picked.url, true, picked.name || "");
       qc.setQueryData(["game", picked.url], freshBase);
-      setFullRefreshRev((r) => r + 1);
-      await enrichGameExtras(freshBase, (updated) => {
-        qc.setQueryData(["game", picked.url], updated);
-      });
+      if (!freshBase.manual_json_override) {
+        setFullRefreshRev((r) => r + 1);
+      }
+      await enrichGameExtras(
+        freshBase,
+        (updated) => {
+          qc.setQueryData(["game", picked.url], updated);
+        },
+        { sections: ["all"], manualAi: true },
+      );
     } catch (err) {
       setRefreshError(apiErrorMessage(err));
     } finally {
@@ -506,18 +565,119 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                     <span className="hidden sm:inline">{favoriteRecord ? "Favorito" : "Favorito"}</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={refresh}
-                    disabled={refreshing}
-                    data-testid="refresh-button"
-                    aria-label="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
-                    title="Actualizar carátula, Metacritic, duración, gameplay e imágenes"
-                    className="flex items-center justify-center gap-2 rounded-full border border-cyan-500/40 p-2.5 sm:px-4 sm:py-2 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
-                  >
-                    <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
-                    <span className="hidden lg:inline">Actualizar</span>
-                  </button>
+                  {/* Menú Desplegable Selectivo "Actualizar ▾" (Opción B: elige qué apartado buscar y cuándo gastar IA) */}
+                  <div className="relative" ref={refreshMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => setRefreshMenuOpen((o) => !o)}
+                      disabled={refreshing || Boolean(sectionBusy)}
+                      data-testid="refresh-button"
+                      aria-label="Menú de actualización manual por apartados"
+                      title="Elegir qué apartado buscar o actualizar manualmente"
+                      className="flex items-center justify-center gap-1.5 rounded-full border border-cyan-500/40 p-2.5 sm:px-3.5 sm:py-2 text-sm text-cyan-300 hover:bg-cyan-500/15 transition-colors disabled:opacity-60"
+                    >
+                      <RefreshCw className={refreshing || sectionBusy ? "h-4 w-4 animate-spin" : "h-4 w-4"} />
+                      <span className="hidden lg:inline">Actualizar</span>
+                      <ChevronDown className="h-3.5 w-3.5 opacity-80" />
+                    </button>
+
+                    {refreshMenuOpen && (
+                      <div
+                        data-testid="selective-refresh-menu"
+                        className="absolute right-0 z-40 mt-2 w-64 rounded-2xl border border-cyan-400/35 bg-[#070b14]/98 p-1.5 shadow-[0_18px_45px_rgba(0,0,0,0.9)] backdrop-blur-xl space-y-0.5 text-xs"
+                      >
+                        <p className="px-2.5 py-1.5 text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                          Reintento manual por apartado
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectiveSectionRefresh("screenshots")}
+                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-200 transition-colors"
+                        >
+                          <span className="flex items-center gap-2">
+                            <ImageIcon className="h-3.5 w-3.5 text-cyan-400" />
+                            Solo Imágenes Gameplay
+                          </span>
+                          <span className="text-[10px] font-mono2 text-emerald-400">0 IA</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectiveSectionRefresh("video")}
+                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-200 transition-colors"
+                        >
+                          <span className="flex items-center gap-2">
+                            <SquarePlay className="h-3.5 w-3.5 text-cyan-400" />
+                            Solo Vídeo YouTube
+                          </span>
+                          <span className="text-[10px] font-mono2 text-emerald-400">0 IA</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectiveSectionRefresh("scores")}
+                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-200 transition-colors"
+                        >
+                          <span className="flex items-center gap-2">
+                            <RotateCcw className="h-3.5 w-3.5 text-cyan-400" />
+                            Metacritic y Duración HLTB
+                          </span>
+                          <span className="text-[10px] font-mono2 text-emerald-400">0 IA</span>
+                        </button>
+                        {checkTrophies && (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectiveSectionRefresh("trophies_icons")}
+                            className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-200 transition-colors"
+                          >
+                            <span className="flex items-center gap-2">
+                              <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                              Solo Iconos de Trofeos
+                            </span>
+                            <span className="text-[10px] font-mono2 text-emerald-400">0 IA</span>
+                          </button>
+                        )}
+
+                        <div className="my-1 border-t border-cyan-500/15" />
+
+                        <button
+                          type="button"
+                          onClick={() => handleSelectiveSectionRefresh("metadata", { manualAi: true })}
+                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-fuchsia-200 hover:bg-fuchsia-500/15 transition-colors"
+                        >
+                          <span className="flex items-center gap-2">
+                            <GeminiStarGlyph className="h-3.5 w-3.5" />
+                            Completar Ficha Técnica
+                          </span>
+                        </button>
+
+                        {checkTrophies && !game.manual_json_override && (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectiveSectionRefresh("trophies_ai", { manualAi: true })}
+                            className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-fuchsia-200 hover:bg-fuchsia-500/15 transition-colors"
+                          >
+                            <span className="flex items-center gap-2">
+                              <GeminiStarGlyph className="h-3.5 w-3.5" />
+                              Buscar / Completar Trofeos
+                            </span>
+                          </button>
+                        )}
+
+                        <div className="my-1 border-t border-cyan-500/15" />
+
+                        <button
+                          type="button"
+                          onClick={refresh}
+                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left font-bold text-cyan-300 hover:bg-cyan-500/15 transition-colors"
+                        >
+                          <span className="flex items-center gap-2">
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Actualizar ficha completa
+                          </span>
+                          <GeminiStarGlyph className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -615,7 +775,16 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             {refreshError && <p className="text-xs text-rose-400">{refreshError}</p>}
 
             <div className="space-y-4 min-w-0">
-              <InfoPanel game={game} loading={extrasBusy} />
+              <InfoPanel
+                game={game}
+                loading={extrasBusy}
+                refreshingMetadata={sectionBusy === "metadata"}
+                onManualCompleteAi={
+                  !game.manual_json_override
+                    ? () => handleSelectiveSectionRefresh("metadata", { manualAi: true })
+                    : null
+                }
+              />
               <MetacriticBadge
                 score={game.metacritic_score}
                 link={game.metacritic_link}
@@ -638,8 +807,21 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
       <div className="grid gap-6 lg:grid-cols-[1.35fr_1.05fr] min-w-0">
         <section className="min-w-0">
-          <h3 className="mb-3 flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
-            <SquarePlay className="h-3.5 w-3.5 shrink-0" /> Gameplay en español
+          <h3 className="mb-3 flex items-center justify-between gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
+            <span className="flex items-center gap-2">
+              <SquarePlay className="h-3.5 w-3.5 shrink-0" /> Gameplay en español
+            </span>
+            <button
+              type="button"
+              disabled={extrasBusy || sectionBusy === "video"}
+              onClick={() => handleSelectiveSectionRefresh("video")}
+              data-testid="manual-refresh-video-button"
+              title="Buscar o recargar manualmente solo el vídeo gameplay (0 tokens IA)"
+              className="inline-flex items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-sans font-semibold normal-case tracking-normal text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
+            >
+              <RotateCcw className={cn("h-2.5 w-2.5", sectionBusy === "video" ? "animate-spin" : "")} />
+              <span>{game.youtube_embed ? "Recargar" : "Buscar vídeo"}</span>
+            </button>
           </h3>
           <div className="panel scanlines relative overflow-hidden aspect-video w-full" data-testid="youtube-embed">
             {game.youtube_embed ? (
@@ -662,7 +844,13 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             )}
           </div>
         </section>
-        <Gallery images={game.screenshots} title={game.title} loading={extrasBusy} />
+        <Gallery
+          images={game.screenshots}
+          title={game.title}
+          loading={extrasBusy}
+          refreshingSection={sectionBusy === "screenshots"}
+          onManualRefresh={() => handleSelectiveSectionRefresh("screenshots")}
+        />
       </div>
 
       {checkTrophies && (
@@ -670,9 +858,10 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           game={game}
           explicitPsConsole={explicitPsConsole}
           fullRefreshRev={fullRefreshRev}
+          manualTrophiesAiRev={manualTrophiesAiRev}
+          manualIconsOnlyRev={manualIconsOnlyRev}
           completedTrophies={completedTrophies}
           onToggleTrophyItem={handleToggleTrophyItem}
-          onGameUpdated={(upd) => qc.setQueryData(["game", picked.url], upd)}
           onOpenSettings={onOpenSettings}
         />
       )}

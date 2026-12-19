@@ -354,6 +354,7 @@ export async function applyManualGamesJsonPayload(
             iconUrl: icon,
             requirement: String(tr?.requirement || tr?.description || "").trim(),
             howTo: String(tr?.howTo || tr?.guide || "").trim(),
+            howToSource: tr?.howToSource || (String(tr?.howTo || tr?.guide || "").trim() ? "guide" : null),
             detailUrl: tr?.detailUrl || null,
             tags: Array.isArray(tr?.tags) ? tr.tags.filter(Boolean) : [],
           };

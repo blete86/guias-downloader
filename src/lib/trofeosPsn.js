@@ -8,7 +8,13 @@
  *    actualiza los trofeos en vivo y los guarda en IndexedDB para que en próximas visitas aparezcan al instante.
  */
 import { fetchExternalResource, fetchText, repairMojibake } from "./http";
-import { buildFlexibleTitleAliases, fetchTrophiesProgressiveMultiAi, hasGeminiApiKey } from "./geminiAi";
+import {
+  buildFlexibleTitleAliases,
+  fetchSingleTrophyHowToViaAi,
+  fetchTrophiesProgressiveMultiAi,
+  getManualAiOnlyMode,
+  hasGeminiApiKey,
+} from "./geminiAi";
 import { ELITEGUIAS_BASE, parseHtml } from "./scrapers";
 import { extractNumeralTokens, normalize, tokenizeGameTitle } from "./utils";
 
@@ -189,10 +195,15 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
 
     const req = cleanText(raw.requirement || eliteEntry?.requirement || "");
     let howTo = cleanText(raw.howTo || "");
+    let howToSource = raw.howToSource || (howTo ? "guide" : null);
     if (eliteEntry?.howTo && eliteEntry.howTo.length > howTo.length) {
       howTo = eliteEntry.howTo;
+      howToSource = "guide";
     }
-    if (howTo && normalize(howTo) === normalize(req)) howTo = "";
+    if (howTo && normalize(howTo) === normalize(req)) {
+      howTo = "";
+      howToSource = null;
+    }
 
     const rawTags = Array.isArray(raw.tags) ? raw.tags : [];
     const ctx = `${cleanName} ${req} ${howTo} ${rawTags.join(" ")} ${(eliteEntry?.tags || []).join(" ")}`;
@@ -222,6 +233,7 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
       iconUrl: matchedIcon && !isGenericGradeCupFilename(matchedIcon) ? matchedIcon : null,
       requirement: req,
       howTo,
+      howToSource: howTo ? howToSource : (eliteEntry?.detailUrl || raw.detailUrl ? "guide" : null),
       detailUrl: eliteEntry?.detailUrl || raw.detailUrl || null,
       tags,
     });
@@ -306,6 +318,7 @@ async function fetchEliteguiasTrophiesForGame(game, cleanTitle) {
         iconUrl,
         requirement: desc.slice(0, 180),
         howTo: desc.length > 180 ? desc : "",
+        howToSource: desc.length > 180 ? "guide" : null,
         detailUrl,
         tags: /\bperdible\b/i.test(fullTxt) ? ["Perdible"] : [],
       };
@@ -534,6 +547,7 @@ function parseOfficialSpanishWebTrophyDocument(rawPayload, pageUrl, targetVarian
           iconUrl,
           requirement: req.slice(0, 240),
           howTo: howTo.length > 10 ? howTo : "",
+          howToSource: howTo.length > 10 ? "guide" : null,
           detailUrl: fullHref,
           tags:
             /\bperdible\b/i.test(cardTxt) && !/imposible\s+de\s+perder|sin\s+perdibles|no\s+es\s+perdible/i.test(cardTxt)
@@ -736,12 +750,38 @@ async function fetchOfficialPsnSpanishWebSpine(titleVariants = []) {
   return Object.keys(combinedSpecs).length > 0 ? { trophies: [], specs: combinedSpecs, sourceUrl: null } : null;
 }
 
+async function fetchVerifiedEnglishGuideSnippets(titleVariants = []) {
+  const slugs = buildFlexibleSlugs(titleVariants).slice(0, 2);
+  for (const s of slugs) {
+    const ppyxUrl = `https://www.powerpyx.com/${s}-trophy-guide-roadmap/`;
+    try {
+      const md = await fetchExternalResource(`https://r.jina.ai/${ppyxUrl}`, {
+        timeoutMs: 7500,
+        allowShort: false,
+        preferJinaReader: true,
+      });
+      if (md && md.length > 1200 && !/error 404|page not found/i.test(md.slice(0, 1800))) {
+        return md.slice(0, 14000);
+      }
+    } catch {
+      // continuar
+    }
+  }
+  return "";
+}
+
 export async function fetchTrofeosPsnGuide(
   rawTitle,
   platformText = "",
   englishTitle = "",
   isCatalogOnly = false,
-  { hltbData = null, gameObj = null, existingData = null, onPartialData = null } = {},
+  {
+    hltbData = null,
+    gameObj = null,
+    existingData = null,
+    onPartialData = null,
+    allowAi = !getManualAiOnlyMode(),
+  } = {},
 ) {
   const explicitPs = detectPlayStationPlatform(platformText);
   if (!explicitPs && !isCatalogOnly && !shouldCheckTrophiesForGame(gameObj)) return null;
@@ -753,6 +793,7 @@ export async function fetchTrofeosPsnGuide(
 
   const titleVariants = Array.from(new Set([cleanEnTitle, cleanEsTitle, rawTitle].filter(Boolean)));
   const releaseYear = extractYearFromText(gameObj?.release || rawTitle || "");
+  const canUseAi = Boolean(allowAi && hasGeminiApiKey());
 
   const [eliteData, officialWebSpine] = await Promise.all([
     fetchEliteguiasTrophiesForGame(gameObj, lookupTitle),
@@ -774,13 +815,15 @@ export async function fetchTrofeosPsnGuide(
   if (officialWebSpine?.trophies?.length >= 10 && !existingData?.trophies?.length) {
     const spineFinal = finalizeTrophyArray(officialWebSpine.trophies, existingMapByKey);
     const spineSpecs = normalizeSpecsObject(officialWebSpine.specs || {}, spineFinal, hltbData);
+    const allHaveGuideHowTo = spineFinal.every((t) => Boolean(t.howTo || t.detailUrl));
+
     const spineResult = {
       sourceId: "psn_official_es",
       psnEnglishTitle: cleanEnTitle || lookupTitle,
       sourceUrl: eliteData.sourceUrl || officialWebSpine.sourceUrl || null,
       consoleBadge: explicitPs || "PS5",
       expectedTotalTrophies: spineFinal.length,
-      partialLoading: hasGeminiApiKey(),
+      partialLoading: canUseAi && !allHaveGuideHowTo,
       specs: spineSpecs,
       counts: tallyCounts(spineFinal),
       trophies: spineFinal,
@@ -789,14 +832,16 @@ export async function fetchTrofeosPsnGuide(
     };
     onPartialData?.(spineResult);
 
-    if (hasGeminiApiKey()) {
+    if (canUseAi && !allHaveGuideHowTo) {
       try {
+        const verifiedSnippets = await fetchVerifiedEnglishGuideSnippets(titleVariants);
         const officialNames = spineFinal.map((t) => t.name);
         const aiEnrich = await fetchTrophiesProgressiveMultiAi(lookupTitle, {
           gameKey: gameObj?.url || lookupTitle.toLowerCase(),
           platformHint: explicitPs || "PS5",
           releaseYearHint: releaseYear,
           existingPartialNames: officialNames,
+          verifiedGuideSnippets: verifiedSnippets,
         });
 
         if (aiEnrich?.trophies?.length) {
@@ -809,10 +854,17 @@ export async function fetchTrofeosPsnGuide(
           const enrichedOfficial = spineFinal.map((ot) => {
             const matchAi = aiByKey.get(trophyKey(ot.name));
             if (!matchAi) return ot;
+            const keepGuideHowTo = Boolean(ot.howTo);
+            const nextHowTo = keepGuideHowTo ? ot.howTo : cleanText(matchAi.howTo || "");
             return {
               ...ot,
               grade: ot.grade !== "bronze" ? ot.grade : normalizeGrade(matchAi.grade, ot.grade),
-              howTo: ot.howTo || cleanText(matchAi.howTo || ""),
+              howTo: nextHowTo,
+              howToSource: keepGuideHowTo
+                ? "guide"
+                : nextHowTo
+                  ? (verifiedSnippets ? "guide" : "ai")
+                  : ot.howToSource || null,
               tags: Array.from(new Set([...(ot.tags || []), ...(Array.isArray(matchAi.tags) ? matchAi.tags : [])])),
             };
           });
@@ -835,7 +887,7 @@ export async function fetchTrofeosPsnGuide(
           };
         }
       } catch {
-        // Devolver directamente la lista oficial de Sony PSN España
+        // Conservar lista oficial de Sony PSN España sin inventar nada
       }
     }
 
@@ -846,7 +898,11 @@ export async function fetchTrofeosPsnGuide(
 
   const buildFormattedResult = (aiPayload, isPartial = false) => {
     const mergedTrophies = finalizeTrophyArray(aiPayload.trophies || [], existingMapByKey);
-    const specs = normalizeSpecsObject({ ...(officialWebSpine?.specs || {}), ...(aiPayload.specs || {}) }, mergedTrophies, hltbData);
+    const specs = normalizeSpecsObject(
+      { ...(officialWebSpine?.specs || {}), ...(aiPayload.specs || {}) },
+      mergedTrophies,
+      hltbData,
+    );
     const counts = tallyCounts(mergedTrophies);
     return {
       sourceId: "psn_verified",
@@ -863,7 +919,8 @@ export async function fetchTrofeosPsnGuide(
     };
   };
 
-  if (hasGeminiApiKey()) {
+  if (canUseAi) {
+    const verifiedSnippets = await fetchVerifiedEnglishGuideSnippets(titleVariants);
     const aiRes = await fetchTrophiesProgressiveMultiAi(
       cleanEnTitle && cleanEnTitle.toLowerCase() !== lookupTitle.toLowerCase()
         ? `${lookupTitle} (${cleanEnTitle})`
@@ -873,6 +930,7 @@ export async function fetchTrofeosPsnGuide(
         platformHint: explicitPs || "PS5",
         releaseYearHint: releaseYear,
         existingPartialNames: partialNames,
+        verifiedGuideSnippets: verifiedSnippets,
         existingData,
         onBatchProgress: (partialAi) => {
           if (onPartialData && partialAi?.trophies?.length) {
@@ -888,24 +946,56 @@ export async function fetchTrofeosPsnGuide(
   }
 
   if (eliteData.list.length >= 4) {
-    const mergedTrophies = finalizeTrophyArray(eliteData.list, eliteData.mapByKey);
-    const specs = normalizeSpecsObject({}, mergedTrophies, hltbData);
-    const counts = tallyCounts(mergedTrophies);
-
+    const trophies = finalizeTrophyArray(eliteData.list, eliteData.mapByKey);
     return {
       sourceId: "eliteguias",
       psnEnglishTitle: cleanEnTitle || lookupTitle,
       sourceUrl: eliteData.sourceUrl,
       consoleBadge: explicitPs || "PS5",
-      specs,
-      counts,
-      trophies: mergedTrophies,
-      iconsResolved: mergedTrophies.every((t) => Boolean(t.iconUrl)),
+      specs: normalizeSpecsObject(officialWebSpine?.specs || {}, trophies, hltbData),
+      counts: tallyCounts(trophies),
+      trophies,
+      iconsResolved: trophies.every((t) => Boolean(t.iconUrl)),
       roadmap: [],
     };
   }
 
   return null;
+}
+
+export async function resolveSingleTrophyHowToOnDemand(game, trophy) {
+  if (!game || !trophy?.name) return null;
+  const titleVariants = Array.from(
+    new Set([game.english_title, cleanGameNameForTrophyLookup(game.title || ""), game.title].filter(Boolean)),
+  );
+  const releaseYear = extractYearFromText(game.release || game.title || "");
+
+  if (trophy.detailUrl) {
+    try {
+      const guideTxt = await fetchSingleTrophyHowTo(trophy.detailUrl, trophy.name);
+      if (guideTxt) return { howTo: guideTxt, howToSource: "guide" };
+    } catch {
+      // continuar
+    }
+  }
+
+  const enSnippets = await fetchVerifiedEnglishGuideSnippets(titleVariants);
+  let relevantExcerpt = "";
+  if (enSnippets) {
+    const searchName = (trophy.enName || trophy.name || "").trim();
+    const pos = enSnippets.toLowerCase().indexOf(searchName.toLowerCase());
+    relevantExcerpt = pos !== -1 ? enSnippets.slice(Math.max(0, pos - 120), pos + 1400) : "";
+  }
+
+  return fetchSingleTrophyHowToViaAi(
+    titleVariants[0] || game.title,
+    trophy.name,
+    trophy.requirement || "",
+    {
+      releaseYear,
+      englishGuideExcerpt: relevantExcerpt,
+    },
+  );
 }
 
 export async function fetchTrofeosPsnByCustomInput(

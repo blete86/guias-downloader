@@ -32,13 +32,56 @@ function InfoItem({ icon: Icon, label, value, loading = false }) {
   );
 }
 
-export function InfoPanel({ game, loading = false }) {
+export function GeminiStarGlyph({ className = "h-3.5 w-3.5" }) {
   return (
-    <div className="panel p-4 grid gap-x-5 gap-y-4 sm:grid-cols-2 min-w-0" data-testid="game-info">
-      <InfoItem icon={Monitor} label="Plataforma" value={game.platform} loading={loading} />
-      <InfoItem icon={Code2} label="Desarrollador" value={game.developer} loading={loading} />
-      <InfoItem icon={Building2} label="Distribuidor" value={game.publisher} loading={loading} />
-      <InfoItem icon={Calendar} label="Lanzamiento" value={game.release} loading={false} />
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <defs>
+        <linearGradient id="gemini-star-grad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#38bdf8" />
+          <stop offset="52%" stopColor="#a855f7" />
+          <stop offset="100%" stopColor="#ec4899" />
+        </linearGradient>
+      </defs>
+      <path
+        d="M12 1.8C12.55 7.45 16.55 11.45 22.2 12C16.55 12.55 12.55 16.55 12 22.2C11.45 16.55 7.45 12.55 1.8 12C7.45 11.45 11.45 7.45 12 1.8Z"
+        fill="url(#gemini-star-grad)"
+      />
+    </svg>
+  );
+}
+
+export function InfoPanel({ game, loading = false, refreshingMetadata = false, onManualCompleteAi = null }) {
+  const hasMissingField = !game.platform || !game.developer || !game.publisher || !game.release;
+  const busy = loading || refreshingMetadata;
+
+  return (
+    <div className="panel p-4 space-y-3 min-w-0" data-testid="game-info">
+      <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2 min-w-0">
+        <InfoItem icon={Monitor} label="Plataforma" value={game.platform} loading={busy} />
+        <InfoItem icon={Code2} label="Desarrollador" value={game.developer} loading={busy} />
+        <InfoItem icon={Building2} label="Distribuidor" value={game.publisher} loading={busy} />
+        <InfoItem icon={Calendar} label="Lanzamiento" value={game.release} loading={refreshingMetadata} />
+      </div>
+
+      {hasMissingField && onManualCompleteAi && !loading && (
+        <div className="flex justify-end border-t border-cyan-500/15 pt-2">
+          <button
+            type="button"
+            disabled={refreshingMetadata}
+            onClick={onManualCompleteAi}
+            data-testid="manual-complete-metadata-ai-button"
+            title="Buscar manualmente los campos técnicos vacíos usando IA"
+            className="inline-flex items-center gap-1.5 rounded-full border border-fuchsia-400/35 bg-fuchsia-500/10 px-2.5 py-1 text-[11px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/20 disabled:opacity-50 transition-colors"
+          >
+            {refreshingMetadata ? (
+              <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
+            ) : (
+              <GeminiStarGlyph className="h-3.5 w-3.5" />
+            )}
+            <span>Completar ficha con IA</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

@@ -398,6 +398,7 @@ function mergeGameFicha(loc, rem) {
     custom_hltb_query: newer.custom_hltb_query ?? older.custom_hltb_query ?? null,
     hltb: newer.hltb || older.hltb || null,
     youtube_embed: newer.youtube_embed || older.youtube_embed || null,
+    attempted_sections: { ...(older.attempted_sections || {}), ...(newer.attempted_sections || {}) },
     screenshots: cleanNewerShots?.length ? cleanNewerShots : cleanOlderShots || [],
     sections: newer.sections?.length ? newer.sections : older.sections || [],
   };

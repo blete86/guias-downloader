@@ -20,7 +20,10 @@ const STORAGE_KEYS = {
   MISTRAL: "guias_mistral_api_key",
   NVIDIA: "guias_nvidia_api_key",
   PREFERRED_PROVIDER: "guias_preferred_ai_provider", // "auto" | "gemini" | "groq" | "mistral" | "nvidia"
-  RESOLVED_MODEL_MAP: "guias_resolved_ai_models_v29",
+  MANUAL_AI_ONLY: "guias_manual_ai_only_mode",
+  PINNED_MODELS_MAP: "guias_pinned_models_by_provider_v35",
+  DISCOVERED_CATALOG_MAP: "guias_discovered_catalog_v35",
+  RESOLVED_MODEL_MAP: "guias_resolved_ai_models_v35",
 };
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -231,6 +234,93 @@ export function setPreferredAiProvider(providerId) {
   }
 }
 
+export function getManualAiOnlyMode() {
+  try {
+    return localStorage.getItem(STORAGE_KEYS.MANUAL_AI_ONLY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function setManualAiOnlyMode(enabled) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.MANUAL_AI_ONLY, enabled ? "true" : "false");
+  } catch {
+    // ignore
+  }
+}
+
+export function getPinnedModelForProvider(providerId) {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.PINNED_MODELS_MAP);
+    const map = raw ? JSON.parse(raw) : {};
+    const m = String(map?.[providerId] || "").trim();
+    return m && !RETIRED_MODELS_RE.test(m) ? m : "";
+  } catch {
+    return "";
+  }
+}
+
+export function setPinnedModelForProvider(providerId, modelId) {
+  if (!providerId) return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.PINNED_MODELS_MAP);
+    const map = raw ? JSON.parse(raw) : {};
+    const clean = String(modelId || "").trim();
+    if (!clean || clean === "auto") delete map[providerId];
+    else map[providerId] = clean;
+    localStorage.setItem(STORAGE_KEYS.PINNED_MODELS_MAP, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+function saveDiscoveredCatalogSnapshot(providerId, modelsList = []) {
+  if (!providerId || !Array.isArray(modelsList) || !modelsList.length) return;
+  liveCatalogCache.set(providerId, modelsList);
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.DISCOVERED_CATALOG_MAP);
+    const map = raw ? JSON.parse(raw) : {};
+    map[providerId] = { models: modelsList.slice(0, 25), ts: Date.now() };
+    localStorage.setItem(STORAGE_KEYS.DISCOVERED_CATALOG_MAP, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+export function getDiscoveredModelsForProvider(providerId) {
+  const mem = liveCatalogCache.get(providerId);
+  if (Array.isArray(mem) && mem.length) return mem;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.DISCOVERED_CATALOG_MAP);
+    const map = raw ? JSON.parse(raw) : {};
+    const list = map?.[providerId]?.models;
+    if (Array.isArray(list) && list.length) {
+      const clean = list.filter((m) => m && !RETIRED_MODELS_RE.test(m));
+      if (clean.length) {
+        liveCatalogCache.set(providerId, clean);
+        return clean;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export async function refreshProviderLiveModels(providerId, explicitKey = null) {
+  if (providerId === "gemini") {
+    const k = (explicitKey ?? getGeminiApiKey()).trim();
+    if (!k) return [];
+    return discoverLiveGeminiModels(k, true);
+  }
+  const keyGetter =
+    providerId === "groq" ? getGroqApiKey : providerId === "nvidia" ? getNvidiaApiKey : getMistralApiKey;
+  const k = (explicitKey ?? keyGetter()).trim();
+  if (!k) return [];
+  return discoverOpenAiCompatibleModels(providerId, k, { force: true });
+}
+
 export function getAllLocalAiKeys() {
   return {
     gemini: getGeminiApiKey(),
@@ -238,6 +328,7 @@ export function getAllLocalAiKeys() {
     mistral: getMistralApiKey(),
     nvidia: getNvidiaApiKey(),
     preferredProvider: getPreferredAiProvider(),
+    manualAiOnly: getManualAiOnlyMode(),
   };
 }
 
@@ -366,45 +457,66 @@ function normalizeAbortError(err, providerLabel) {
 }
 
 // ------------------------------------------------ Auto-Descubrimiento en Vivo de Catálogos (/models) para Groq, Mistral, NVIDIA y Gemini
-function rankOpenAiModelForProvider(providerId, id) {
+function extractDynamicGenerationAndSizeScore(modelId = "", createdEpochSec = 0) {
+  const low = String(modelId || "").toLowerCase();
+  let score = 400;
+
+  const famMatch = low.match(
+    /(?:gemini|llama|qwen|deepseek-v|deepseek|nemotron|ministral|mistral|kimi-k|gemma)[-_\/]?v?(\d+(?:\.\d+)?)/i,
+  );
+  if (famMatch) {
+    const genNum = parseFloat(famMatch[1]);
+    if (!Number.isNaN(genNum) && genNum > 0 && genNum < 25) {
+      score += Math.round(genNum * 95);
+    }
+  }
+
+  const paramMatch = low.match(/\b(\d{1,3})b\b/i);
+  if (paramMatch) {
+    const b = parseInt(paramMatch[1], 10);
+    if (b >= 100) score += 115;
+    else if (b >= 45) score += 105;
+    else if (b >= 24) score += 90;
+    else if (b >= 14) score += 75;
+    else if (b >= 7) score += 45;
+  }
+
+  if (/(?:flash|maverick|versatile|super|ultra|lightning|hydrogen)/.test(low)) score += 95;
+  if (/(?:instruct|chat|latest)/.test(low)) score += 45;
+  if (/lite|mini|nano|tiny/.test(low)) score -= 25;
+  if (/preview|exp|experimental|beta/.test(low)) score -= 20;
+
+  if (createdEpochSec > 1700000000) {
+    const monthsSince2024 = Math.max(0, (createdEpochSec - 1704067200) / (30 * 86400));
+    score += Math.min(80, Math.round(monthsSince2024 * 1.6));
+  }
+
+  return score;
+}
+
+function rankOpenAiModelForProvider(providerId, id, createdEpochSec = 0) {
   const low = id.toLowerCase();
+  let base = extractDynamicGenerationAndSizeScore(id, createdEpochSec);
+
   if (providerId === "groq") {
-    if (low.includes("llama-4-maverick")) return 1000;
-    if (low.includes("gpt-oss-120b")) return 980;
-    if (low.includes("kimi-k2")) return 960;
-    if (low.includes("llama-4-scout")) return 940;
-    if (low.includes("gpt-oss-20b")) return 910;
-    if (low.includes("qwen3-32b") || low.includes("qwen")) return 880;
-    if (low.includes("llama")) return 800;
-    return 500;
+    if (low.includes("gpt-oss-120b")) base += 120;
+    if (low.includes("kimi-k")) base += 90;
+    if (low.includes("maverick")) base += 85;
+    if (low.includes("scout")) base += 55;
+  } else if (providerId === "nvidia") {
+    if (low.includes("nemotron")) base += 90;
+    if (low.includes("qwen") || low.includes("llama") || low.includes("deepseek")) base += 65;
+  } else if (providerId === "mistral") {
+    if (low.includes("nemo") || low.includes("small")) base += 120;
   }
 
-  if (providerId === "nvidia") {
-    if (low.includes("nemotron") && (low.includes("super") || low.includes("ultra") || low.includes("lightning") || low.includes("70b") || low.includes("49b") || low.includes("30b"))) return 1000;
-    if (low.includes("llama-3.3-70b") || low.includes("llama-4")) return 975;
-    if (low.includes("qwen3") && (low.includes("235b") || low.includes("32b") || low.includes("72b"))) return 950;
-    if (low.includes("deepseek-v4") || low.includes("deepseek-v3")) return 930;
-    if (low.includes("mistral") || low.includes("gemma-3-27b")) return 860;
-    if (low.includes("instruct") || low.includes("chat")) return 720;
-    return 450;
-  }
-
-  if (providerId === "mistral") {
-    // En cuentas gratuitas/básicas de Mistral, los modelos open-mistral-nemo / ministral / small suelen ser los de menor restricción de tier
-    if (low === "open-mistral-nemo" || low.includes("nemo")) return 1000;
-    if (low === "mistral-small-latest" || low.startsWith("mistral-small")) return 970;
-    if (low.startsWith("ministral-8b")) return 940;
-    if (low === "open-mistral-7b") return 910;
-    if (low.startsWith("mistral-medium") || low.startsWith("mistral-large")) return 850;
-    return 500;
-  }
-
-  return 500;
+  return base;
 }
 
 async function discoverOpenAiCompatibleModels(providerId, apiKey, { force = false } = {}) {
-  if (!force && liveCatalogCache.get(providerId)?.length) {
-    return liveCatalogCache.get(providerId);
+  if (!force) {
+    const cached = getDiscoveredModelsForProvider(providerId);
+    if (cached.length) return cached;
   }
 
   let modelsUrl = "";
@@ -420,7 +532,6 @@ async function discoverOpenAiCompatibleModels(providerId, apiKey, { force = fals
     const workerBase = getCleanWorkerBase();
     const rawNvidiaModelsUrl = `${NVIDIA_BASE_URL}/models`;
     modelsUrl = workerBase ? `${workerBase}?url=${encodeURIComponent(rawNvidiaModelsUrl)}` : rawNvidiaModelsUrl;
-    // El endpoint /v1/models de NVIDIA NIM es público; enviamos Authorization solo si vamos directo o por Worker
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   }
 
@@ -437,7 +548,7 @@ async function discoverOpenAiCompatibleModels(providerId, apiKey, { force = fals
     const json = await res.json();
     const list = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
 
-    const validIds = [];
+    const validEntries = [];
     const seen = new Set();
 
     for (const item of list) {
@@ -445,16 +556,20 @@ async function discoverOpenAiCompatibleModels(providerId, apiKey, { force = fals
       const id = String(item?.id || item?.name || "").trim();
       if (!id || seen.has(id)) continue;
       if (RETIRED_MODELS_RE.test(id) || NON_CHAT_MODEL_RE.test(id)) continue;
-      // Si el catálogo de Mistral incluye capabilities, respetar completion_chat !== false
       if (item?.capabilities && item.capabilities.completion_chat === false) continue;
       seen.add(id);
-      validIds.push(id);
+      validEntries.push({ id, created: Number(item?.created || 0) });
     }
 
-    validIds.sort((a, b) => rankOpenAiModelForProvider(providerId, b) - rankOpenAiModelForProvider(providerId, a));
+    validEntries.sort(
+      (a, b) =>
+        rankOpenAiModelForProvider(providerId, b.id, b.created) -
+        rankOpenAiModelForProvider(providerId, a.id, a.created),
+    );
 
+    const validIds = validEntries.map((e) => e.id);
     if (validIds.length > 0) {
-      liveCatalogCache.set(providerId, validIds);
+      saveDiscoveredCatalogSnapshot(providerId, validIds);
     }
     return validIds;
   } catch {
@@ -463,8 +578,9 @@ async function discoverOpenAiCompatibleModels(providerId, apiKey, { force = fals
 }
 
 async function discoverLiveGeminiModels(apiKey, force = false) {
-  if (!force && liveCatalogCache.get("gemini")?.length) {
-    return liveCatalogCache.get("gemini");
+  if (!force) {
+    const cached = getDiscoveredModelsForProvider("gemini");
+    if (cached.length) return cached;
   }
   try {
     const res = await fetch(`${GEMINI_API_BASE}?key=${encodeURIComponent(apiKey)}&pageSize=100`, {
@@ -487,16 +603,16 @@ async function discoverLiveGeminiModels(apiKey, force = false) {
       })
       .map((m) => String(m.name).replace(/^models\//, ""));
 
-    const rank = (id) => {
-      if (id === "gemini-3.8-flash") return 1000;
-      if (id === "gemini-4-hydrogen") return 980;
-      if (id === "gemini-3.5-flash-lite") return 960;
-      if (id === "gemini-3.6-flash") return 940;
-      if (id === "gemini-3-flash") return 910;
-      return id.includes("flash") || id.includes("hydrogen") ? 600 : 400;
+    const rankGemini = (id) => {
+      let s = extractDynamicGenerationAndSizeScore(id, 0);
+      if (id.includes("flash") && !id.includes("lite")) s += 90;
+      if (id.includes("hydrogen")) s += 80;
+      if (id.includes("flash-lite")) s += 45;
+      if (/-pro/.test(id)) s -= 60;
+      return s;
     };
-    valid.sort((a, b) => rank(b) - rank(a));
-    if (valid.length) liveCatalogCache.set("gemini", valid);
+    valid.sort((a, b) => rankGemini(b) - rankGemini(a));
+    if (valid.length) saveDiscoveredCatalogSnapshot("gemini", valid);
     return valid;
   } catch {
     return [];
@@ -508,7 +624,8 @@ async function callGeminiProvider(promptText, { useSearchGrounding = false, expl
   const apiKey = (explicitKey ?? getGeminiApiKey()).trim();
   if (!apiKey) throw new Error("Falta API Key de Google AI Studio.");
 
-  const remembered = forceDiscovery ? "" : loadRememberedModel("gemini");
+  const pinned = getPinnedModelForProvider("gemini");
+  const remembered = forceDiscovery ? "" : (pinned || loadRememberedModel("gemini"));
   const discovered = remembered && !forceDiscovery ? [] : await discoverLiveGeminiModels(apiKey, forceDiscovery);
   const candidates = [];
   const pushM = (m) => {
@@ -523,7 +640,7 @@ async function callGeminiProvider(promptText, { useSearchGrounding = false, expl
     const genConfig = {
       maxOutputTokens: 16384,
       ...(useSearchGrounding ? {} : { responseMimeType: "application/json" }),
-      ...(/^gemini-(?:3|4)/.test(model) ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+      ...(/^gemini-(?:[3-9]|\d{2})/.test(model) ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
     };
 
     const { ctrl, clear } = createFriendlyTimeoutController(timeoutMs, `Google AI (${model})`);
@@ -625,7 +742,8 @@ async function callOpenAiCompatibleProvider(
   }
 
   // 1) Obtener lista real de modelos activos en esta cuenta consultando GET /models
-  const remembered = forceDiscovery ? "" : loadRememberedModel(providerId);
+  const pinned = getPinnedModelForProvider(providerId);
+  const remembered = forceDiscovery ? "" : (pinned || loadRememberedModel(providerId));
   const discovered =
     remembered && !forceDiscovery
       ? []
@@ -767,13 +885,25 @@ async function callOpenAiCompatibleProvider(
 async function runPromptWithSmartFailover(
   gameKey,
   promptText,
-  { releaseYear = null, expectedTotalTrophies = 0, needsWebSearch = false, timeoutMs = 30000 } = {},
+  {
+    releaseYear = null,
+    expectedTotalTrophies = 0,
+    needsWebSearch = false,
+    requireGroundedWebOnly = false,
+    timeoutMs = 30000,
+  } = {},
 ) {
-  const order = selectProviderOrderForTask(gameKey, {
+  const rawOrder = selectProviderOrderForTask(gameKey, {
     releaseYear,
     expectedTotalTrophies,
-    needsWebSearch,
+    needsWebSearch: needsWebSearch || requireGroundedWebOnly,
   });
+  const order = requireGroundedWebOnly ? rawOrder.filter((p) => p === "gemini") : rawOrder;
+  if (requireGroundedWebOnly && order.length === 0) {
+    throw new Error(
+      "Este juego es reciente (2024+) y requiere búsqueda web en vivo (Google AI Studio) para no inventar cómo se consiguen los trofeos.",
+    );
+  }
 
   if (order.length === 0) {
     throw new Error("Configura al menos una API Key (Google AI Studio, Groq, NVIDIA o Mistral) en Configuración.");
@@ -866,6 +996,7 @@ export async function fetchTrophiesProgressiveMultiAi(
     platformHint = "PS5",
     releaseYearHint = null,
     existingPartialNames = [],
+    verifiedGuideSnippets = "",
     existingData = null,
     onBatchProgress = null,
   } = {},
@@ -938,11 +1069,16 @@ JSON compacto obligatorio:
   ]
 }`;
 
-      const res1 = await runPromptWithSmartFailover(effectiveGameKey, step1Prompt, {
+      const groundedPrompt1 = verifiedGuideSnippets
+        ? `${step1Prompt}\n\nTEXTO REAL DE GUÍA VERIFICADA PARA TRADUCIR/RESUMIR EL CAMPO howTo (NO INVENTES NADA FUERA DE ESTO):\n${verifiedGuideSnippets.slice(0, 12000)}`
+        : step1Prompt;
+
+      const res1 = await runPromptWithSmartFailover(effectiveGameKey, groundedPrompt1, {
         releaseYear: releaseYearHint,
         expectedTotalTrophies: expectedTotal || 45,
-        needsWebSearch: isNewYear,
-        timeoutMs: 28000,
+        needsWebSearch: isNewYear && !verifiedGuideSnippets,
+        requireGroundedWebOnly: isNewYear && !verifiedGuideSnippets,
+        timeoutMs: 32000,
       });
 
       const p1 = res1?.parsed;
@@ -966,7 +1102,11 @@ JSON compacto obligatorio:
       }
 
       if (Array.isArray(p1.trophies) && p1.trophies.length > 0) {
-        accumulatedTrophies = [...accumulatedTrophies, ...p1.trophies];
+        const tagged1 = p1.trophies.map((t) => ({
+          ...t,
+          howToSource: t?.howTo ? (verifiedGuideSnippets ? "guide" : "ai") : null,
+        }));
+        accumulatedTrophies = [...accumulatedTrophies, ...tagged1];
       }
 
       if (accumulatedTrophies.length > 0) {
@@ -1020,11 +1160,16 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
 }`;
 
       try {
-        const resBatch = await runPromptWithSmartFailover(effectiveGameKey, nextBatchPrompt, {
+        const groundedBatchPrompt = verifiedGuideSnippets
+          ? `${nextBatchPrompt}\n\nTEXTO REAL DE GUÍA VERIFICADA PARA TRADUCIR/RESUMIR EL CAMPO howTo:\n${verifiedGuideSnippets.slice(0, 10000)}`
+          : nextBatchPrompt;
+
+        const resBatch = await runPromptWithSmartFailover(effectiveGameKey, groundedBatchPrompt, {
           releaseYear: releaseYearHint,
           expectedTotalTrophies: targetTotal,
-          needsWebSearch: isNewYear,
-          timeoutMs: 26000,
+          needsWebSearch: isNewYear && !verifiedGuideSnippets,
+          requireGroundedWebOnly: isNewYear && !verifiedGuideSnippets,
+          timeoutMs: 30000,
         });
 
         const pb = resBatch?.parsed;
@@ -1059,7 +1204,11 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
           break;
         }
 
-        accumulatedTrophies = [...accumulatedTrophies, ...genuinelyNew];
+        const taggedNew = genuinelyNew.map((t) => ({
+          ...t,
+          howToSource: t?.howTo ? (verifiedGuideSnippets ? "guide" : "ai") : null,
+        }));
+        accumulatedTrophies = [...accumulatedTrophies, ...taggedNew];
 
         const stillMore = accumulatedTrophies.length < targetTotal && pb?.hasMore !== false;
         onBatchProgress?.({
@@ -1146,4 +1295,46 @@ JSON exacto:
   } finally {
     inflightMap.delete(dedupeKey);
   }
+}
+
+
+export async function fetchSingleTrophyHowToViaAi(
+  gameTitle,
+  trophyName,
+  trophyRequirement = "",
+  { releaseYear = null, englishGuideExcerpt = "" } = {},
+) {
+  if (!hasGeminiApiKey() || !gameTitle || !trophyName) return null;
+  const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
+
+  const prompt = englishGuideExcerpt
+    ? `Traduce y resume al ESPAÑOL de forma clara y directa (2 a 4 frases prácticas) cómo conseguir el trofeo "${trophyName}" (${trophyRequirement}) del juego "${gameTitle}", basándote EXCLUSIVAMENTE en este fragmento real de guía verificada (no inventes datos fuera del texto):
+---
+${englishGuideExcerpt.slice(0, 4500)}
+---
+Devuelve exactamente este JSON:
+{"howTo": "Explicación clara en español"}`
+    : `Busca cómo conseguir realmente el trofeo oficial "${trophyName}" (requisito: "${trophyRequirement}") del videojuego "${gameTitle}" en PlayStation.
+PROHIBIDO INVENTAR: si no encuentras datos reales verificados sobre cómo lograr este trofeo concreto, devuelve {"howTo": ""}.
+Devuelve exactamente este JSON:
+{"howTo": "Explicación práctica y real en español de 2 a 4 frases"}`;
+
+  const { parsed } = await runPromptWithSmartFailover(
+    `single-trophy:${gameTitle.toLowerCase()}:${trophyName.toLowerCase()}`,
+    prompt,
+    {
+      releaseYear,
+      expectedTotalTrophies: 1,
+      needsWebSearch: !englishGuideExcerpt,
+      requireGroundedWebOnly: isNewYear && !englishGuideExcerpt,
+      timeoutMs: 25000,
+    },
+  );
+
+  const text = String(parsed?.howTo || "").trim();
+  if (!text) return null;
+  return {
+    howTo: text,
+    howToSource: englishGuideExcerpt ? "guide" : "ai",
+  };
 }

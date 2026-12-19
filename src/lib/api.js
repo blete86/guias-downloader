@@ -58,6 +58,7 @@ export {
   saveGameProgress,
 };
 import { fetchText, hasMojibake, resetProxyCooldowns } from "./http";
+import { getManualAiOnlyMode } from "./geminiAi";
 import { scheduleAutoCloudSync } from "./cloudSync";
 import { fetchSectionHtmlCached, fetchSectionPlainTextOnly, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
@@ -81,6 +82,7 @@ import {
   fetchTrofeosPsnGuide,
   resolvePlayStationTrophyIconsInBackground,
   resolvePlayStationTrophyIconsWithReview,
+  resolveSingleTrophyHowToOnDemand,
   shouldCheckTrophiesForGame,
 } from "./trofeosPsn";
 export { detectPlayStationPlatform, fetchSingleTrophyHowTo, shouldCheckTrophiesForGame };
@@ -649,6 +651,9 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     if (previousCached.english_title) {
       baseGame.english_title = previousCached.english_title;
     }
+    if (previousCached.attempted_sections && !refresh) {
+      baseGame.attempted_sections = previousCached.attempted_sections;
+    }
     if (previousCached.custom_cover_art) {
       baseGame.custom_cover_art = previousCached.custom_cover_art;
       baseGame.cover_art = previousCached.custom_cover_art;
@@ -675,69 +680,152 @@ export async function getGame(url, refresh = false, fallbackName = "") {
  * Enriquecimiento no bloqueante en segundo plano: Metacritic, HLTB, YouTube y capturas
  * van apareciendo conforme responde cada servicio sin frenar la navegación ni la descarga de PDFs.
  */
-export async function enrichGameExtras(baseGame, onPartialUpdate) {
+/**
+ * Enriquecimiento con Cerrojo Permanente por Apartado (`attempted_sections` en IndexedDB + Bóveda KV):
+ *  - Si `sections` es null (primera visita histórica al juego): ejecuta solo los apartados que NUNCA se hayan intentado antes,
+ *    respetando el interruptor global `getManualAiOnlyMode()` (0 tokens IA si está en modo manual) y sellando cada apartado
+ *    en `attempted_sections` para que jamás vuelva a reintentarse automáticamente si quedó vacío.
+ *  - Si `sections` es un array explícito (ej. `["screenshots"]`, `["video"]`, `["metadata"]`, `["scores"]`, `["all"]`) lanzado
+ *    por clic manual del usuario: ejecuta ÚNICAMENTE esos apartados solicitados sin tocar los demás!
+ */
+export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = null, manualAi = false } = {}) {
   if (!baseGame || !baseGame.url) return baseGame;
   const title = baseGame.title || baseGame.slug.replace(/-/g, " ");
   const releaseText = baseGame.release || "";
-  let current = { ...baseGame };
+  let current = {
+    ...baseGame,
+    attempted_sections: { ...(baseGame.attempted_sections || {}) },
+  };
+
+  const isExplicitManual = Array.isArray(sections) && sections.length > 0;
+  const wantAllExplicit = isExplicitManual && sections.includes("all");
+  const shouldRunSection = (secKey, alreadyHasValue) => {
+    if (wantAllExplicit) return true;
+    if (isExplicitManual) return sections.includes(secKey);
+    if (alreadyHasValue) return false;
+    return !current.attempted_sections?.[secKey];
+  };
+
+  const allowAiForMetadata = manualAi || (wantAllExplicit ? true : !getManualAiOnlyMode());
+
+  const runVideo = shouldRunSection("video", Boolean(current.youtube_embed));
+  const runMetadata = shouldRunSection(
+    "metadata",
+    Boolean(current.platform && current.developer && current.publisher && current.release),
+  );
+  const runScreenshots = shouldRunSection("screenshots", (current.screenshots?.length || 0) >= 9);
+  const runCover = shouldRunSection("cover", Boolean(current.custom_cover_art || current.cover_art));
+  const runScores = shouldRunSection("scores", Boolean(current.metacritic_score != null && current.hltb));
+
+  if (!runVideo && !runMetadata && !runScreenshots && !runCover && !runScores) {
+    if (!current.extras_loaded || current.extras_version !== 11) {
+      current = { ...current, extras_loaded: true, extras_version: 11, cached_at: new Date().toISOString() };
+      await saveCachedGame(current);
+    }
+    return current;
+  }
 
   const applyPatch = (patch) => {
-    current = { ...current, ...patch, cached_at: new Date().toISOString() };
+    current = {
+      ...current,
+      ...patch,
+      attempted_sections: { ...(current.attempted_sections || {}), ...(patch.attempted_sections || {}) },
+      cached_at: new Date().toISOString(),
+    };
     onPartialUpdate?.(current);
   };
 
-  const wdPromise = resolveWikidataGameIds(title, releaseText);
+  const markAttempted = (secKey, statusVal) => {
+    current.attempted_sections = { ...(current.attempted_sections || {}), [secKey]: statusVal };
+  };
+
+  const needWd = runMetadata || runScreenshots || runCover || runScores;
+  const wdPromise = needWd ? resolveWikidataGameIds(title, releaseText) : Promise.resolve(null);
 
   await Promise.allSettled([
-    fetchYoutube(title).then((yt) => {
-      if (yt) applyPatch(yt);
-    }),
-    wdPromise.then(async (wdInfo) => {
-      if (wdInfo?.englishTitle) applyPatch({ english_title: wdInfo.englishTitle });
-      await Promise.allSettled([
-        resolveMissingGameMetadata(current, wdInfo).then((metaFields) => {
-          if (metaFields && Object.keys(metaFields).length > 0) {
-            applyPatch(metaFields);
+    runVideo
+      ? fetchYoutube(title)
+          .then((yt) => {
+            markAttempted("video", yt?.youtube_embed ? "ok" : "empty");
+            if (yt) applyPatch(yt);
+          })
+          .catch(() => markAttempted("video", "empty"))
+      : Promise.resolve(),
+    needWd
+      ? wdPromise.then(async (wdInfo) => {
+          if (wdInfo?.englishTitle && !current.english_title) {
+            applyPatch({ english_title: wdInfo.englishTitle });
           }
-        }),
-        resolveGameplayScreenshots(current, wdInfo, 9).then((screenshots) => {
-          if (screenshots?.length) {
-            applyPatch({ screenshots });
-          }
-        }),
-        (baseGame.custom_cover_art
-          ? Promise.resolve(baseGame.custom_cover_art)
-          : resolveGameCoverArt(current, wdInfo)
-        ).then((coverArt) => {
-          if (coverArt) {
-            applyPatch({ cover_art: coverArt });
-          }
-        }),
-        (baseGame.custom_metacritic_query
-          ? resolveMetacriticByCustomInput(baseGame.custom_metacritic_query)
-          : resolveMetacriticData(title, releaseText, wdInfo)
-        ).then((meta) => {
-          if (meta && (meta.metacritic_score != null || meta.metacritic_link || meta.metacritic_title)) {
-            applyPatch(meta);
-          }
-        }),
-        (baseGame.custom_hltb_query
-          ? resolveHltbByCustomInput(baseGame.custom_hltb_query).then((r) => r?.hltb || null)
-          : resolveHltbData(title, releaseText, wdInfo)
-        ).then((hltb) => {
-          if (hltb) {
-            applyPatch({ hltb });
-          }
-        }),
-      ]);
-    }),
+          await Promise.allSettled([
+            runMetadata
+              ? resolveMissingGameMetadata(current, wdInfo, {
+                  allowAi: allowAiForMetadata && (!current.attempted_sections?.metadata_ai || manualAi || wantAllExplicit),
+                })
+                  .then((metaFields) => {
+                    markAttempted("metadata", "done");
+                    if (allowAiForMetadata) markAttempted("metadata_ai", "done");
+                    if (metaFields && Object.keys(metaFields).length > 0) {
+                      applyPatch(metaFields);
+                    }
+                  })
+                  .catch(() => {
+                    markAttempted("metadata", "empty");
+                    if (allowAiForMetadata) markAttempted("metadata_ai", "empty");
+                  })
+              : Promise.resolve(),
+            runScreenshots
+              ? resolveGameplayScreenshots(current, wdInfo, 9)
+                  .then((screenshots) => {
+                    markAttempted("screenshots", screenshots?.length ? "ok" : "empty");
+                    if (screenshots?.length) {
+                      applyPatch({ screenshots });
+                    }
+                  })
+                  .catch(() => markAttempted("screenshots", "empty"))
+              : Promise.resolve(),
+            runCover
+              ? (baseGame.custom_cover_art
+                  ? Promise.resolve(baseGame.custom_cover_art)
+                  : resolveGameCoverArt(current, wdInfo)
+                )
+                  .then((coverArt) => {
+                    markAttempted("cover", coverArt ? "ok" : "empty");
+                    if (coverArt) {
+                      applyPatch({ cover_art: coverArt });
+                    }
+                  })
+                  .catch(() => markAttempted("cover", "empty"))
+              : Promise.resolve(),
+            runScores
+              ? Promise.allSettled([
+                  (baseGame.custom_metacritic_query
+                    ? resolveMetacriticByCustomInput(baseGame.custom_metacritic_query)
+                    : resolveMetacriticData(title, releaseText, wdInfo)
+                  ).then((meta) => {
+                    if (meta && (meta.metacritic_score != null || meta.metacritic_link || meta.metacritic_title)) {
+                      applyPatch(meta);
+                    }
+                  }),
+                  (baseGame.custom_hltb_query
+                    ? resolveHltbByCustomInput(baseGame.custom_hltb_query).then((r) => r?.hltb || null)
+                    : resolveHltbData(title, releaseText, wdInfo)
+                  ).then((hltb) => {
+                    if (hltb) {
+                      applyPatch({ hltb });
+                    }
+                  }),
+                ]).then(() => markAttempted("scores", "done"))
+              : Promise.resolve(),
+          ]);
+        })
+      : Promise.resolve(),
   ]);
 
   current = {
     ...current,
     original_title: current.original_title || baseGame.title,
     extras_loaded: true,
-    extras_version: 10,
+    extras_version: 11,
     cached_at: new Date().toISOString(),
   };
   await saveCachedGame(current);
@@ -1002,7 +1090,27 @@ export function splitZipBlobIntoParts(zipBlob, baseZipName, maxPartMb = 50) {
  *    o falta alguna fila "--" en Datos del Platino, o faltan iconos reales de PlayStation, completa ÚNICAMENTE lo que falte!
  *  - mode = "full_reset" (botón Actualizar de arriba del todo de la ficha): regenera la ficha y trofeos desde cero.
  */
-export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPartialData = null } = {}) {
+async function persistTrophyAttemptLockOnGame(gameUrl, statusValue) {
+  if (!gameUrl) return;
+  try {
+    const g = await getCachedGame(gameUrl);
+    if (!g) return;
+    if (g.attempted_sections?.trophies_auto === statusValue) return;
+    await saveCachedGame({
+      ...g,
+      attempted_sections: { ...(g.attempted_sections || {}), trophies_auto: statusValue },
+      cached_at: new Date().toISOString(),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function getOrFetchGameTrophies(
+  game,
+  modeOrBool = "cached",
+  { onPartialData = null, manualAi = false } = {},
+) {
   if (!game?.url) return null;
   if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
 
@@ -1012,14 +1120,34 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
   const cached = mode === "full_reset" ? null : await getCachedTrophies(game.url);
   const cachedData = cached?.data?.trophies?.length ? cached.data : null;
 
+  const isManualTrophyList = Boolean(cachedData?.manual_override || game?.manual_json_override);
+  if (mode === "cached" && isManualTrophyList) {
+    return cachedData;
+  }
+
   const wasInterruptedPartial =
     Boolean(cachedData) &&
     (Boolean(cachedData.partialLoading) ||
       (!cachedData.completedAllBatches &&
         Number(cachedData.expectedTotalTrophies) > cachedData.trophies.length));
 
-  if (mode === "cached" && cachedData && !wasInterruptedPartial) {
-    return cachedData;
+  // CERROJO PERMANENTE EN INDEXEDDB + BÓVEDA KV:
+  // Si estamos en apertura automática (`mode === "cached"`, `!manualAi`):
+  //   1) Si ya hay trofeos guardados (y no era un lote a medias que el usuario esté reanudando con IA permitida), devolver al instante (0 tokens).
+  //   2) Si este juego YA se intentó consultar una vez en la historia (`attempted_sections.trophies_auto`) y no tuvo trofeos o falló,
+  //      JAMÁS volver a intentarlo automáticamente al entrar en la ficha: solo cuando el usuario pulse manualmente el botón de Trofeos!
+  const storedGame = await getCachedGame(game.url).catch(() => null);
+  const alreadyAttemptedOnce = Boolean(
+    game.attempted_sections?.trophies_auto || storedGame?.attempted_sections?.trophies_auto,
+  );
+
+  if (mode === "cached" && !manualAi) {
+    if (cachedData && (!wasInterruptedPartial || getManualAiOnlyMode())) {
+      return cachedData;
+    }
+    if (!cachedData && alreadyAttemptedOnce) {
+      return null;
+    }
   }
 
   if (wasInterruptedPartial && mode === "cached") {
@@ -1029,25 +1157,7 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
   const effectiveExistingData =
     mode === "missing_only" || (mode === "cached" && wasInterruptedPartial) ? cachedData : null;
 
-  const isManualTrophyList = Boolean(cachedData?.manual_override || game?.manual_json_override);
-
-  if (mode === "cached" && isManualTrophyList && cachedData) {
-    return cachedData;
-  }
-
-  const emptyThrottleKey = `guias_no_trophies_checked_${game.url}`;
-  if (mode === "cached" && !cachedData) {
-    try {
-      const prevEmptyTs = Number(localStorage.getItem(emptyThrottleKey) || 0);
-      if (prevEmptyTs > 0 && Date.now() - prevEmptyTs < 7 * 24 * 60 * 60 * 1000) {
-        return null;
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (mode === "missing_only" && cachedData) {
+  if (mode === "missing_only" && cachedData && !manualAi) {
     const haveCount = cachedData.trophies.length;
     const expected = Number(cachedData.expectedTotalTrophies) || 0;
     const hasMissingSpecs = Object.values(cachedData.specs || {}).some((v) => !v || v === "--");
@@ -1065,6 +1175,8 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
       return cleanComplete;
     }
   }
+
+  const allowAiNow = Boolean(manualAi || (mode === "full_reset") || !getManualAiOnlyMode());
 
   const handlePartial = (partial) => {
     if (partial?.trophies?.length) {
@@ -1093,10 +1205,13 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
           gameObj: game,
           existingData: effectiveExistingData,
           onPartialData: handlePartial,
+          allowAi: allowAiNow,
         },
       );
     }
   } catch (err) {
+    // Sellar cerrojo permanente aunque haya fallado para que nunca entre en bucle al reabrir la ficha
+    await persistTrophyAttemptLockOnGame(game.url, "failed_or_empty");
     if (cachedData) {
       const settledFallback = { ...cachedData, partialLoading: false };
       await saveCachedTrophies(game.url, settledFallback).catch(() => {});
@@ -1106,20 +1221,19 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
   }
 
   if (data && data.trophies?.length) {
-    try {
-      localStorage.removeItem(emptyThrottleKey);
-    } catch {
-      // ignore
-    }
     const finalClean = {
       ...data,
       partialLoading: false,
       completedAllBatches: (Number(data.expectedTotalTrophies) || 0) <= data.trophies.length,
     };
     await saveCachedTrophies(game.url, finalClean);
+    await persistTrophyAttemptLockOnGame(game.url, "ok");
     scheduleAutoCloudSync();
     return finalClean;
   }
+
+  // Si no se obtuvieron trofeos (o estamos en Modo IA Solo Manual y no había trofeos web gratuitos), sellar cerrojo permanente
+  await persistTrophyAttemptLockOnGame(game.url, allowAiNow ? "empty" : "web_only_checked");
 
   if (cachedData) {
     const settledFallback = { ...cachedData, partialLoading: false };
@@ -1127,14 +1241,42 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
     return settledFallback;
   }
 
-  try {
-    localStorage.setItem(emptyThrottleKey, String(Date.now()));
-  } catch {
-    // ignore
-  }
   return null;
 }
 
+/**
+ * Consulta bajo clic manual cómo conseguir un único trofeo y lo guarda permanentemente en IndexedDB + Bóveda KV.
+ */
+export async function fetchAndSaveSingleTrophyHowTo(game, currentTrophiesData, trophy) {
+  if (!game?.url || !trophy?.id) return null;
+  const res = await resolveSingleTrophyHowToOnDemand(game, trophy);
+  if (!res?.howTo || !currentTrophiesData?.trophies?.length) return null;
+
+  const nextTrophies = currentTrophiesData.trophies.map((t) =>
+    t.id === trophy.id ? { ...t, howTo: res.howTo, howToSource: res.howToSource || "ai" } : t,
+  );
+  const nextData = {
+    ...currentTrophiesData,
+    trophies: nextTrophies,
+  };
+  await saveCachedTrophies(game.url, nextData);
+  scheduleAutoCloudSync();
+  return { updatedData: nextData, howTo: res.howTo, howToSource: res.howToSource || "ai" };
+}
+
+/**
+ * Devuelve metadatos de sincronización del catálogo de +1.300 guías para mostrar en Configuración.
+ */
+export async function getGuidesCatalogSyncMeta() {
+  const [meta, all] = await Promise.all([
+    getMeta("guides_index_meta").catch(() => null),
+    getAllGuidesIndex().catch(() => []),
+  ]);
+  return {
+    count: all?.length || memoryIndex.size || 0,
+    updatedAt: meta?.updated_at || null,
+  };
+}
 
 export async function enrichCachedTrophiesIconsInBackground(game, currentTrophiesData) {
   if (!game?.url || !currentTrophiesData?.trophies?.length) return null;

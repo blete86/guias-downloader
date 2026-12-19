@@ -7,7 +7,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerSrc;
 
 const PW = 595.276;
 const PH = 841.89;
-const TOP = 24.0;
+const TOP = 22.0;
 const CAP = 6.0;
 const SECTION_GAP = 14.0;
 const IMG_H = 50.0;
@@ -268,7 +268,7 @@ function deduplicateIdenticalStreams(pdfDoc) {
 
     for (const [ref, obj] of indirectObjects) {
       const bytes = obj?.contents;
-      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 4096) continue;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 512) continue;
 
       const len = bytes.byteLength;
       const mid = len >> 1;
@@ -467,15 +467,27 @@ async function layoutAndWrite(analyzedData, gameTitle, pagenum = true, pageStart
 
   const outDoc = await PDFDocument.create();
   const helvetica = await outDoc.embedFont(StandardFonts.Helvetica);
-  const srcDocs = new Map(), xobjs = new Map(), sectPage = new Map(), boxedPagesSet = new Set();
+  const xobjs = new Map(), sectPage = new Map(), boxedPagesSet = new Set();
+
+  const neededPagesBySec = new Map();
+  for (const pgItems of outPages) {
+    for (const { it } of pgItems) {
+      if (!neededPagesBySec.has(it.si)) neededPagesBySec.set(it.si, new Set());
+      neededPagesBySec.get(it.si).add(it.pi);
+    }
+  }
+  for (const [si, piSet] of neededPagesBySec.entries()) {
+    const srcDoc = await PDFDocument.load(analyzedData[si].file.bytes);
+    const srcPages = srcDoc.getPages();
+    for (const pi of piSet) {
+      if (srcPages[pi]) {
+        xobjs.set(`${si}_${pi}`, await outDoc.embedPage(srcPages[pi]));
+      }
+    }
+  }
 
   async function getXObj(si, pi) {
-    const key = `${si}_${pi}`;
-    if (!xobjs.has(key)) {
-      if (!srcDocs.has(si)) srcDocs.set(si, await PDFDocument.load(analyzedData[si].file.bytes));
-      xobjs.set(key, await outDoc.embedPage(srcDocs.get(si).getPages()[pi]));
-    }
-    return xobjs.get(key);
+    return xobjs.get(`${si}_${pi}`);
   }
 
   for (let pn = 0; pn < outPages.length; pn += 1) {

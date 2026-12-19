@@ -1,13 +1,14 @@
-const CACHE_NAME = "guias-downloader-v37";
+const CACHE_NAME = "guias-downloader-v38";
 const PRECACHE_URLS = [
   "./manifest.webmanifest",
   "./favicon.svg",
   "./pwa-192x192.png",
   "./pwa-512x512.png",
   "./apple-touch-icon.png",
-  "./fonts/DejaVuSans.ttf",
-  "./fonts/DejaVuSans-Bold.ttf",
-  "./fonts/DejaVuSans-Oblique.ttf"
+  "./fonts/LiberationSans-Regular.ttf",
+  "./fonts/LiberationSans-Bold.ttf",
+  "./fonts/LiberationSans-Italic.ttf",
+  "./fonts/LiberationSans-BoldItalic.ttf"
 ];
 
 self.addEventListener("install", (event) => {

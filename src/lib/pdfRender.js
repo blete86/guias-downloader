@@ -6,14 +6,22 @@ import { classifySectionLink, extractYoutubeIdFromUrl, parseHtml } from "./scrap
 export const PW = 595.276;
 export const PH = 841.89;
 
-const MARGIN_X = 32;
-const MARGIN_TOP = 42;
-const MARGIN_BOTTOM = 48;
-const CONTENT_W = PW - MARGIN_X * 2;
+const MARGIN_X = 31.5;
+const MARGIN_TOP = 22.0;
+const MARGIN_BOTTOM = 22.0;
+const CONTENT_W = PW - MARGIN_X * 2; // 532.276 pt
 
-const COLOR_TEXT = rgb(0x22 / 255, 0x22 / 255, 0x22 / 255);
-const COLOR_BLUE = rgb(0x1f / 255, 0x6d / 255, 0xb3 / 255);
-const COLOR_QUOTE_BG = rgb(0xee / 255, 0xf4 / 255, 0xfb / 255);
+const QUOTE_PAD_X = 8.3;
+const QUOTE_PAD_Y = 3.8;
+const QUOTE_BAR_W = 2.3;
+
+const PAIR_GAP = 4.1;
+const PAIR_IMG_W_OUTER = 255.5;
+const PAIR_IMG_W_QUOTE = 248.6;
+
+const COLOR_TEXT = rgb(0x11 / 255, 0x11 / 255, 0x11 / 255);
+const COLOR_BLUE = rgb(0x15 / 255, 0x65 / 255, 0xa7 / 255);
+const COLOR_QUOTE_BG = rgb(0xf1 / 255, 0xf5 / 255, 0xf9 / 255);
 const COLOR_TABLE_BORDER = rgb(0xc9 / 255, 0xd4 / 255, 0xe3 / 255);
 
 const REMOVE_TAGS = [
@@ -48,30 +56,39 @@ export function preloadPdfFonts() {
   if (fontCachePromise) return fontCachePromise;
   const base = import.meta.env.BASE_URL || "./";
   fontCachePromise = Promise.all([
-    fetch(`${base}fonts/DejaVuSans.ttf`).then((r) => (r.ok ? r.arrayBuffer() : null)),
-    fetch(`${base}fonts/DejaVuSans-Bold.ttf`).then((r) => (r.ok ? r.arrayBuffer() : null)),
-    fetch(`${base}fonts/DejaVuSans-Oblique.ttf`).then((r) => (r.ok ? r.arrayBuffer() : null)),
-  ]).catch(() => [null, null, null]);
+    fetch(`${base}fonts/LiberationSans-Regular.ttf`).then((r) => (r.ok ? r.arrayBuffer() : null)),
+    fetch(`${base}fonts/LiberationSans-Bold.ttf`).then((r) => (r.ok ? r.arrayBuffer() : null)),
+    fetch(`${base}fonts/LiberationSans-Italic.ttf`).then((r) => (r.ok ? r.arrayBuffer() : null)),
+    fetch(`${base}fonts/LiberationSans-BoldItalic.ttf`).then((r) => (r.ok ? r.arrayBuffer() : null)),
+  ]).catch(() => [null, null, null, null]);
   return fontCachePromise;
 }
 
-async function embedFonts(pdfDoc, needsItalic = false) {
-  const [regBuf, boldBuf, italicBuf] = await preloadPdfFonts();
+async function embedFonts(pdfDoc, { needsItalic = false, needsBoldItalic = false } = {}) {
+  const [regBuf, boldBuf, italicBuf, boldItalicBuf] = await preloadPdfFonts();
   if (regBuf && boldBuf) {
     try {
       pdfDoc.registerFontkit(fontkit);
-      const regular = await pdfDoc.embedFont(regBuf, { subset: false });
-      const bold = await pdfDoc.embedFont(boldBuf, { subset: false });
-      const italic = needsItalic && italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: false }) : regular;
-      return { regular, bold, italic };
+      const regular = await pdfDoc.embedFont(regBuf, { subset: true });
+      const bold = await pdfDoc.embedFont(boldBuf, { subset: true });
+      const italic =
+        needsItalic && italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: true }) : regular;
+      const boldItalic =
+        needsBoldItalic && boldItalicBuf
+          ? await pdfDoc.embedFont(boldItalicBuf, { subset: true })
+          : needsBoldItalic
+            ? bold
+            : regular;
+      return { regular, bold, italic, boldItalic };
     } catch {
-      // Fallback seguro a fuentes estándar WinAnsi de PDF
+      // Fallback seguro a fuentes estándar de PDF
     }
   }
   const regular = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const bold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const italic = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
-  return { regular, bold, italic };
+  const boldItalic = await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique);
+  return { regular, bold, italic, boldItalic };
 }
 
 function normalizeTypography(text) {
@@ -79,8 +96,6 @@ function normalizeTypography(text) {
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\uFEFF]/g, "")
     .replace(/\u00a0/g, " ")
     .replace(/[\u200b-\u200d]/g, "")
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201C\u201D]/g, '"')
     .replace(/\u2026/g, "...");
 }
 
@@ -118,7 +133,6 @@ export function cleanAndExtractRoot(pageHtml, url) {
     : doc.querySelector("article") || doc.querySelector("main") || doc.querySelector("#content") || doc.querySelector(".content");
   if (!root) root = doc.body || doc.documentElement;
 
-  // Antes de limpiar etiquetas, transformar iframes de vídeo (YouTube/Vimeo/Twitch) en miniatura + enlace visible en el PDF
   let embeddedVideosCount = 0;
   for (const ifr of Array.from(root.querySelectorAll("iframe[src]"))) {
     let rawSrc = (ifr.getAttribute("src") || "").trim();
@@ -189,75 +203,181 @@ export function cleanAndExtractRoot(pageHtml, url) {
   return { root, pageTitle, embeddedVideosCount };
 }
 
-function collectInlineRuns(node, style = { bold: false, italic: false, link: false }, out = []) {
-  if (!node) return out;
-  if (node.nodeType === 3) {
-    const txt = node.nodeValue.replace(/\s+/g, " ");
-    if (txt) out.push({ text: txt, ...style });
-    return out;
+function isHighlightedBlueSpan(node) {
+  const cls = (node.className || "").toLowerCase();
+  const st = (node.getAttribute?.("style") || "").toLowerCase();
+  if (
+    /objeto|lugar|personaje|enemigo|jefe|mision|habilidad|arma|hechizo|ceniza|gracia|npc|azul|blue|destacado|nota_titulo/i.test(
+      cls,
+    )
+  ) {
+    return true;
   }
-  if (node.nodeType !== 1) return out;
-  const tag = node.tagName.toLowerCase();
-  if (tag === "br") {
-    out.push({ br: true });
-    return out;
+  if (/color\s*:\s*(?:#(?:0|1|2)[0-9a-f]{2,5}|blue|rgb\s*\(\s*(?:[0-5]?\d),)/i.test(st)) {
+    return true;
   }
-  if (tag === "img") return out;
-
-  const nextStyle = {
-    bold: style.bold || tag === "b" || tag === "strong" || tag === "th",
-    italic: style.italic || tag === "i" || tag === "em",
-    link: style.link || tag === "a",
-  };
-  for (const child of node.childNodes) collectInlineRuns(child, nextStyle, out);
-  return out;
+  return false;
 }
 
-function parseDomBlocks(container) {
+function extractOrderedInlineItems(rootNode, initialStyle = { bold: false, italic: false, link: false }) {
+  const items = [];
+  let curRuns = [];
+
+  const flushRuns = () => {
+    const hasRealText = curRuns.some((r) => !r.br && r.text && r.text.trim().length > 0);
+    if (hasRealText) {
+      while (curRuns.length && curRuns[0].br) curRuns.shift();
+      while (curRuns.length && curRuns[curRuns.length - 1].br) curRuns.pop();
+      if (curRuns.length) items.push({ kind: "runs", runs: curRuns });
+    }
+    curRuns = [];
+  };
+
+  function visit(node, style) {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const txt = node.nodeValue.replace(/\s+/g, " ");
+      if (txt) curRuns.push({ text: txt, ...style });
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = node.tagName.toLowerCase();
+
+    if (tag === "img") {
+      const src = node.getAttribute("src");
+      if (src) {
+        flushRuns();
+        const attrW = parseInt(node.getAttribute("width") || "0", 10);
+        const attrH = parseInt(node.getAttribute("height") || "0", 10);
+        items.push({ kind: "img", src, attrW, attrH });
+      }
+      return;
+    }
+
+    if (tag === "br") {
+      curRuns.push({ br: true });
+      return;
+    }
+
+    const stAttr = (node.getAttribute("style") || "").toLowerCase();
+    const isBoldCss = /font-weight\s*:\s*(?:bold|[6-9]00)/i.test(stAttr);
+    const isItalicCss = /font-style\s*:\s*(?:italic|oblique)/i.test(stAttr);
+
+    const nextStyle = {
+      bold: style.bold || tag === "b" || tag === "strong" || tag === "th" || isBoldCss,
+      italic: style.italic || tag === "i" || tag === "em" || isItalicCss,
+      link: style.link || tag === "a" || isHighlightedBlueSpan(node),
+    };
+
+    for (const child of node.childNodes) {
+      visit(child, nextStyle);
+    }
+  }
+
+  visit(rootNode, initialStyle);
+  flushRuns();
+  return items;
+}
+
+const BLOCK_LEVEL_TAGS = new Set([
+  "div", "p", "h1", "h2", "h3", "h4", "ul", "ol", "li", "table", "blockquote", "section", "article",
+]);
+
+function hasDirectBlockChildren(el) {
+  for (const ch of el.children || []) {
+    const t = ch.tagName.toLowerCase();
+    const id = (ch.id || "").toLowerCase();
+    const cls = (ch.className || "").toLowerCase();
+    if (BLOCK_LEVEL_TAGS.has(t) || id === "quote" || cls.includes("quote")) return true;
+  }
+  return false;
+}
+
+function isNotaHeadingText(runs = []) {
+  const plain = runs.map((r) => r.text || "").join("").trim();
+  return /^NOTA(?:\s*\d+)?(?:\s*\([^)]*\))?\s*:$/i.test(plain) || /^(?:RECURSO|VÍDEO)\b.*:$/i.test(plain);
+}
+
+function parseDomBlocks(container, { insideQuote = false } = {}) {
   const blocks = [];
 
+  const emitMixedInlineNode = (el, defaultStyle = { bold: false, italic: false, link: false }) => {
+    const seq = extractOrderedInlineItems(el, defaultStyle);
+    for (const it of seq) {
+      if (it.kind === "img") {
+        blocks.push({ type: "img", src: it.src, attrW: it.attrW, attrH: it.attrH });
+      } else if (it.kind === "runs") {
+        const runs = isNotaHeadingText(it.runs)
+          ? it.runs.map((r) => (r.br ? r : { ...r, bold: true }))
+          : it.runs;
+        blocks.push({ type: "p", runs });
+      }
+    }
+  };
+
   function walk(el) {
+    let inlineAcc = [];
+
+    const flushInlineAcc = () => {
+      if (!inlineAcc.length) return;
+      const wrapper = el.ownerDocument.createElement("span");
+      for (const n of inlineAcc) wrapper.appendChild(n.cloneNode(true));
+      inlineAcc = [];
+      emitMixedInlineNode(wrapper);
+    };
+
     for (const child of el.childNodes) {
       if (child.nodeType === 3) {
-        const t = child.nodeValue.replace(/\s+/g, " ").trim();
-        if (t) blocks.push({ type: "p", runs: [{ text: t, bold: false, italic: false, link: false }] });
+        if (child.nodeValue && child.nodeValue.trim().length > 0) {
+          inlineAcc.push(child);
+        }
         continue;
       }
       if (child.nodeType !== 1) continue;
+
       const tag = child.tagName.toLowerCase();
       const id = (child.id || "").toLowerCase();
       const cls = (child.className || "").toLowerCase();
 
-      if (id === "quote" || cls.includes("quote") || tag === "blockquote") {
-        const quoteBlocks = [];
-        const subChildren = Array.from(child.children);
-        if (subChildren.length > 0 && subChildren.every((c) => ["div", "p", "ul", "ol"].includes(c.tagName.toLowerCase()))) {
-          subChildren.forEach((sc, idx) => {
-            const runs = collectInlineRuns(sc, { bold: idx === 0, italic: false, link: false });
-            if (runs.length) quoteBlocks.push(runs);
-          });
-        } else {
-          const runs = collectInlineRuns(child, { bold: false, italic: false, link: false });
-          if (runs.length) quoteBlocks.push(runs);
+      const isQuoteBox = !insideQuote && (id === "quote" || cls.includes("quote") || tag === "blockquote");
+      if (isQuoteBox) {
+        flushInlineAcc();
+        const innerBlocks = parseDomBlocks(child, { insideQuote: true });
+        if (innerBlocks.length > 0 && innerBlocks[0].type === "p") {
+          const firstPlain = innerBlocks[0].runs.map((r) => r.text || "").join("").trim();
+          if (firstPlain.length <= 85 && /:$/.test(firstPlain)) {
+            innerBlocks[0].runs = innerBlocks[0].runs.map((r) => (r.br ? r : { ...r, bold: true }));
+          }
         }
-        if (quoteBlocks.length) blocks.push({ type: "quote", paragraphs: quoteBlocks });
+        if (innerBlocks.length > 0) {
+          blocks.push({ type: "quote", blocks: innerBlocks });
+        }
         continue;
       }
 
       if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") {
+        flushInlineAcc();
         const text = (child.textContent || "").replace(/\s+/g, " ").trim();
         if (text) blocks.push({ type: tag, text });
         continue;
       }
 
       if (tag === "img") {
+        flushInlineAcc();
         const src = child.getAttribute("src");
-        const attrW = parseInt(child.getAttribute("width") || "0", 10);
-        if (src) blocks.push({ type: "img", src, attrW });
+        if (src) {
+          blocks.push({
+            type: "img",
+            src,
+            attrW: parseInt(child.getAttribute("width") || "0", 10),
+            attrH: parseInt(child.getAttribute("height") || "0", 10),
+          });
+        }
         continue;
       }
 
       if (tag === "table") {
+        flushInlineAcc();
         const rows = [];
         for (const tr of child.querySelectorAll("tr")) {
           const cells = [];
@@ -274,36 +394,137 @@ function parseDomBlocks(container) {
       }
 
       if (tag === "ul" || tag === "ol") {
+        flushInlineAcc();
         let idx = 1;
         for (const li of child.children) {
           if (li.tagName.toLowerCase() !== "li") continue;
           const prefix = tag === "ol" ? `${idx++}. ` : "• ";
-          const runs = [{ text: prefix, bold: true, italic: false, link: false }, ...collectInlineRuns(li)];
-          blocks.push({ type: "list_item", runs });
-          for (const img of li.querySelectorAll("img[src]")) {
-            blocks.push({ type: "img", src: img.getAttribute("src"), attrW: parseInt(img.getAttribute("width") || "0", 10) });
+          const seq = extractOrderedInlineItems(li);
+          let prefixUsed = false;
+          for (const it of seq) {
+            if (it.kind === "runs") {
+              const runs = !prefixUsed
+                ? [{ text: prefix, bold: true, italic: false, link: false }, ...it.runs]
+                : it.runs;
+              prefixUsed = true;
+              blocks.push({ type: "list_item", runs });
+            } else if (it.kind === "img") {
+              blocks.push({ type: "img", src: it.src, attrW: it.attrW, attrH: it.attrH });
+            }
           }
         }
         continue;
       }
 
       if (tag === "p") {
-        const imgs = Array.from(child.querySelectorAll("img[src]"));
-        const runs = collectInlineRuns(child);
-        const hasText = runs.some((r) => !r.br && r.text && r.text.trim());
-        for (const im of imgs) {
-          blocks.push({ type: "img", src: im.getAttribute("src"), attrW: parseInt(im.getAttribute("width") || "0", 10) });
-        }
-        if (hasText) blocks.push({ type: "p", runs });
+        flushInlineAcc();
+        emitMixedInlineNode(child);
         continue;
       }
 
-      walk(child);
+      if (BLOCK_LEVEL_TAGS.has(tag)) {
+        flushInlineAcc();
+        if (hasDirectBlockChildren(child)) {
+          walk(child);
+        } else {
+          emitMixedInlineNode(child);
+        }
+        continue;
+      }
+
+      inlineAcc.push(child);
     }
+
+    flushInlineAcc();
   }
 
   walk(container);
   return blocks;
+}
+
+function canImageFitInHorizontalPair(imgBlk, embeddedImages, maxPairItemW) {
+  const info = embeddedImages.get(imgBlk.src);
+  if (!info || !info.width || !info.height) return false;
+  if (imgBlk.attrW && imgBlk.attrW > 520) return false;
+  const aspect = info.width / info.height;
+  return aspect <= 3.1 && maxPairItemW >= 180;
+}
+
+function groupConsecutiveImagesIntoRows(blocks = [], embeddedImages, { insideQuote = false } = {}) {
+  const pairTargetW = insideQuote ? PAIR_IMG_W_QUOTE : PAIR_IMG_W_OUTER;
+  const out = [];
+  let i = 0;
+
+  while (i < blocks.length) {
+    const blk = blocks[i];
+
+    if (blk.type === "quote") {
+      out.push({
+        ...blk,
+        blocks: groupConsecutiveImagesIntoRows(blk.blocks || [], embeddedImages, { insideQuote: true }),
+      });
+      i += 1;
+      continue;
+    }
+
+    if (blk.type !== "img") {
+      out.push(blk);
+      i += 1;
+      continue;
+    }
+
+    const run = [];
+    while (i < blocks.length && blocks[i].type === "img") {
+      if (embeddedImages.has(blocks[i].src)) {
+        run.push(blocks[i]);
+      }
+      i += 1;
+    }
+
+    let r = 0;
+    while (r < run.length) {
+      if (
+        r + 1 < run.length &&
+        canImageFitInHorizontalPair(run[r], embeddedImages, pairTargetW) &&
+        canImageFitInHorizontalPair(run[r + 1], embeddedImages, pairTargetW)
+      ) {
+        out.push({ type: "img_row", items: [run[r], run[r + 1]] });
+        r += 2;
+      } else {
+        out.push({ type: "img_row", items: [run[r]] });
+        r += 1;
+      }
+    }
+  }
+
+  return out;
+}
+
+function collectAllImageUrls(blocks = [], set = new Set()) {
+  for (const b of blocks) {
+    if (b.type === "img" && b.src) set.add(b.src);
+    else if (b.type === "quote" && Array.isArray(b.blocks)) collectAllImageUrls(b.blocks, set);
+  }
+  return Array.from(set);
+}
+
+function detectNeededFontStyles(blocks = []) {
+  let needsItalic = false;
+  let needsBoldItalic = false;
+  const checkRuns = (runs = []) => {
+    for (const r of runs) {
+      if (r.bold && r.italic) needsBoldItalic = true;
+      else if (r.italic) needsItalic = true;
+    }
+  };
+  const scan = (list = []) => {
+    for (const b of list) {
+      if (b.runs) checkRuns(b.runs);
+      if (b.type === "quote" && b.blocks) scan(b.blocks);
+    }
+  };
+  scan(blocks);
+  return { needsItalic, needsBoldItalic };
 }
 
 function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
@@ -311,7 +532,13 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
   let currentLine = [];
   let currentW = 0;
 
-  const pickFont = (r) => (r.bold ? fonts.bold : r.italic ? fonts.italic : fonts.regular);
+  const pickFont = (r) => {
+    if (r.bold && r.italic) return fonts.boldItalic || fonts.bold;
+    if (r.bold) return fonts.bold;
+    if (r.italic) return fonts.italic || fonts.regular;
+    return fonts.regular;
+  };
+
   const flush = () => {
     while (currentLine.length && currentLine[currentLine.length - 1].isSpace) currentLine.pop();
     if (currentLine.length) lines.push(currentLine);
@@ -368,9 +595,58 @@ function wrapRunsToLines(runs, fonts, fontSize, maxWidth) {
   return lines;
 }
 
+function computeImageRowGeometry(items, embeddedImages, containerW, { insideQuote = false, maxImgH = 540 } = {}) {
+  const singleCapW = insideQuote ? PAIR_IMG_W_QUOTE : PAIR_IMG_W_OUTER;
+
+  if (items.length === 2) {
+    const i1 = embeddedImages.get(items[0].src);
+    const i2 = embeddedImages.get(items[1].src);
+    if (!i1 || !i2) return null;
+
+    const colW = Math.min(singleCapW, (containerW - PAIR_GAP) / 2);
+    const h1 = (i1.height / i1.width) * colW;
+    const h2 = (i2.height / i2.width) * colW;
+    const rowH = Math.min(maxImgH, Math.min(h1, h2));
+    const w1 = Math.min(colW, (i1.width / i1.height) * rowH);
+    const w2 = Math.min(colW, (i2.width / i2.height) * rowH);
+    const totalW = w1 + PAIR_GAP + w2;
+    const startX = (containerW - totalW) / 2;
+
+    return {
+      rowH,
+      placements: [
+        { emb: i1.emb, relX: startX, w: w1, h: rowH },
+        { emb: i2.emb, relX: startX + w1 + PAIR_GAP, w: w2, h: rowH },
+      ],
+    };
+  }
+
+  const single = items[0];
+  const info = embeddedImages.get(single.src);
+  if (!info) return null;
+
+  let targetW = single.attrW && single.attrW > 560 ? Math.min(containerW, single.attrW * 0.72) : singleCapW;
+  if (info.width < 220 && (!single.attrW || single.attrW < 220)) {
+    targetW = Math.min(singleCapW, info.width * 0.75);
+  }
+  if (targetW > containerW) targetW = containerW;
+
+  let targetH = (info.height / info.width) * targetW;
+  if (targetH > maxImgH) {
+    const ratio = maxImgH / targetH;
+    targetH = maxImgH;
+    targetW *= ratio;
+  }
+
+  return {
+    rowH: targetH,
+    placements: [{ emb: info.emb, relX: (containerW - targetW) / 2, w: targetW, h: targetH }],
+  };
+}
+
 export async function renderSectionPdfBytes(url, sectionFilename = "seccion", gameTitle = "", forceRefresh = false) {
   const linkMeta = classifySectionLink(url, sectionFilename);
-  let blocks = [];
+  let rawBlocks = [];
   let wordCount = 0;
   let extractedPlainText = "";
   let hasUnavailableText = false;
@@ -379,7 +655,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
   if (linkMeta.kind === "video") {
     await preloadPdfFonts();
     isNonTextResource = true;
-    blocks = [
+    rawBlocks = [
       { type: "h1", text: gameTitle ? `Guía ${gameTitle}` : sectionFilename },
       { type: "h2", text: sectionFilename.replace(/^\d+\s*-\s*/, "") },
       ...(linkMeta.youtubeId
@@ -387,9 +663,15 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
         : []),
       {
         type: "quote",
-        paragraphs: [
-          [{ text: "RECURSO EN VÍDEO (SIN GUÍA DE TEXTO):", bold: true, italic: false, link: false }],
-          [{ text: `Este apartado enlaza directamente a un vídeo en ${linkMeta.host}: `, bold: false, italic: false, link: false }, { text: url, bold: false, italic: false, link: true }],
+        blocks: [
+          { type: "p", runs: [{ text: "RECURSO EN VÍDEO (SIN GUÍA DE TEXTO):", bold: true, italic: false, link: false }] },
+          {
+            type: "p",
+            runs: [
+              { text: `Este apartado enlaza directamente a un vídeo en ${linkMeta.host}: `, bold: false, italic: false, link: false },
+              { text: url, bold: false, italic: false, link: true },
+            ],
+          },
         ],
       },
     ];
@@ -400,18 +682,23 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
     try {
       [html] = await Promise.all([fetchSectionHtmlCached(url, forceRefresh), preloadPdfFonts()]);
     } catch (err) {
-      // Si es una web externa que bloquea scraping (ej. SPA con Cloudflare/JS), generar ficha de referencia con su enlace en vez de romper
       if (linkMeta.kind === "external_web") {
         await preloadPdfFonts();
         isNonTextResource = true;
-        blocks = [
+        rawBlocks = [
           { type: "h1", text: gameTitle ? `Guía ${gameTitle}` : sectionFilename },
           { type: "h2", text: sectionFilename.replace(/^\d+\s*-\s*/, "") },
           {
             type: "quote",
-            paragraphs: [
-              [{ text: "RECURSO WEB EXTERNO:", bold: true, italic: false, link: false }],
-              [{ text: `Este apartado enlaza a una web externa (${linkMeta.host}) que debe consultarse en el navegador: `, bold: false, italic: false, link: false }, { text: url, bold: false, italic: false, link: true }],
+            blocks: [
+              { type: "p", runs: [{ text: "RECURSO WEB EXTERNO:", bold: true, italic: false, link: false }] },
+              {
+                type: "p",
+                runs: [
+                  { text: `Este apartado enlaza a una web externa (${linkMeta.host}) que debe consultarse en el navegador: `, bold: false, italic: false, link: false },
+                  { text: url, bold: false, italic: false, link: true },
+                ],
+              },
             ],
           },
         ];
@@ -423,7 +710,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
 
     if (html) {
       const { root, embeddedVideosCount } = cleanAndExtractRoot(html, url);
-      blocks = parseDomBlocks(root);
+      rawBlocks = parseDomBlocks(root, { insideQuote: false });
       const plainText = (root.textContent || "").replace(/\s+/g, " ").trim();
       extractedPlainText = plainText;
       wordCount = (plainText.match(/[\p{L}\p{N}_]+/gu) || []).length;
@@ -434,33 +721,39 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
     }
   }
 
-  if (!blocks.length || blocks[0].type !== "h1") {
+  if (!rawBlocks.length || rawBlocks[0].type !== "h1") {
     const headerTitle = gameTitle ? `Guía ${gameTitle}` : sectionFilename.replace(/^\d+\s*-\s*/, "");
-    blocks.unshift({ type: "h1", text: headerTitle });
+    rawBlocks.unshift({ type: "h1", text: headerTitle });
   }
 
   const pdfDoc = await PDFDocument.create();
   pdfDoc.setTitle(sectionFilename);
-  const hasItalic = blocks.some((b) => b.runs?.some((r) => r.italic) || b.paragraphs?.some((p) => p.some((r) => r.italic)));
-  const fonts = await embedFonts(pdfDoc, hasItalic);
+  const fontNeeds = detectNeededFontStyles(rawBlocks);
+  const fonts = await embedFonts(pdfDoc, fontNeeds);
 
-  // Descargar hasta 10 imágenes simultáneamente desde CDN wsrv.nl (~3-4x más rápido)
-  const uniqueImgUrls = Array.from(new Set(blocks.filter((b) => b.type === "img").map((b) => b.src)));
+  const uniqueImgUrls = collectAllImageUrls(rawBlocks);
   const embeddedImages = new Map();
-  const IMG_CONCURRENCY = 5;
+  const IMG_CONCURRENCY = 6;
   for (let i = 0; i < uniqueImgUrls.length; i += IMG_CONCURRENCY) {
     await Promise.all(
       uniqueImgUrls.slice(i, i + IMG_CONCURRENCY).map(async (src) => {
         try {
           const imgData = await fetchImageForPdf(src);
-          const emb = imgData.format === "jpg" ? await pdfDoc.embedJpg(imgData.bytes) : await pdfDoc.embedPng(imgData.bytes);
+          const emb =
+            imgData.format === "jpg" ? await pdfDoc.embedJpg(imgData.bytes) : await pdfDoc.embedPng(imgData.bytes);
           embeddedImages.set(src, { emb, width: imgData.width, height: imgData.height });
         } catch {
-          // omitir imagen caída sin fallar el PDF
+          // omitir imagen caída sin abortar el PDF
         }
       }),
     );
   }
+
+  const blocks = groupConsecutiveImagesIntoRows(rawBlocks, embeddedImages, { insideQuote: false });
+
+  const BODY_SIZE = 9.3;
+  const BODY_LINE_H = 11.35;
+  const PARA_GAP = 3.9;
 
   let page = pdfDoc.addPage([PW, PH]);
   let yTop = MARGIN_TOP;
@@ -475,7 +768,6 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
     if (yTop + neededH > maxY && yTop > MARGIN_TOP + 1) newPage();
   };
 
-  // Unir tokens consecutivos que comparten la misma fuente y color para generar streams PDF mucho más ligeros y con kerning natural
   const drawWrappedLine = (tokens, xStart, topY, fontSize) => {
     const baselineY = PH - topY - fontSize * 0.82;
     let cx = xStart;
@@ -524,126 +816,237 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
     if (blk.type === "h1") {
       const clean = sanitizeForFont(blk.text, fonts.bold);
       if (!clean) continue;
-      let size = 15;
-      const wAt15 = fonts.bold.widthOfTextAtSize(clean, size);
-      if (wAt15 > CONTENT_W) size = Math.max(9.5, (CONTENT_W / wAt15) * 15);
-      ensureSpace(size + 10);
-      page.drawText(clean, { x: MARGIN_X, y: PH - yTop - size * 0.85, size, font: fonts.bold, color: COLOR_BLUE });
-      yTop += size + 10;
+      let size = 12.0;
+      const wAt12 = fonts.bold.widthOfTextAtSize(clean, size);
+      if (wAt12 > CONTENT_W) size = Math.max(9.3, (CONTENT_W / wAt12) * 12.0);
+      ensureSpace(size + 4.0);
+      page.drawText(clean, {
+        x: MARGIN_X,
+        y: PH - yTop - size * 0.84,
+        size,
+        font: fonts.bold,
+        color: COLOR_BLUE,
+      });
+      yTop += size + 3.9;
       continue;
     }
 
     if (blk.type === "h2" || blk.type === "h3" || blk.type === "h4") {
-      const size = blk.type === "h2" ? 12 : 10.5;
-      const lineH = size * 1.32;
-      const lines = wrapRunsToLines([{ text: blk.text, bold: true, italic: false, link: true }], fonts, size, CONTENT_W);
+      const size = blk.type === "h2" ? 10.5 : 9.8;
+      const lineH = size * 1.24;
+      const lines = wrapRunsToLines(
+        [{ text: blk.text, bold: true, italic: false, link: true }],
+        fonts,
+        size,
+        CONTENT_W,
+      );
       if (!lines.length) continue;
-      if (yTop > MARGIN_TOP + 5) yTop += blk.type === "h2" ? 4 : 6;
-      ensureSpace(lines.length * lineH + 18);
+      if (yTop > MARGIN_TOP + 22) yTop += blk.type === "h2" ? 3.5 : 3.0;
+      ensureSpace(lines.length * lineH + 26);
       for (const ln of lines) {
         drawWrappedLine(ln, MARGIN_X, yTop, size);
         yTop += lineH;
       }
-      yTop += blk.type === "h2" ? 7 : 4;
+      yTop += blk.type === "h2" ? 4.2 : 3.2;
       continue;
     }
 
     if (blk.type === "p" || blk.type === "list_item") {
-      const size = 9.5;
-      const lineH = 13.2;
-      const indent = blk.type === "list_item" ? 14 : 0;
-      const lines = wrapRunsToLines(blk.runs, fonts, size, CONTENT_W - indent);
+      const indent = blk.type === "list_item" ? 12 : 0;
+      const lines = wrapRunsToLines(blk.runs, fonts, BODY_SIZE, CONTENT_W - indent);
       if (!lines.length) continue;
       for (const ln of lines) {
-        ensureSpace(lineH);
-        drawWrappedLine(ln, MARGIN_X + indent, yTop, size);
-        yTop += lineH;
+        ensureSpace(BODY_LINE_H);
+        drawWrappedLine(ln, MARGIN_X + indent, yTop, BODY_SIZE);
+        yTop += BODY_LINE_H;
       }
-      yTop += 6;
+      yTop += PARA_GAP;
+      continue;
+    }
+
+    if (blk.type === "img_row") {
+      const maxImgH = maxY - MARGIN_TOP - 10;
+      const geom = computeImageRowGeometry(blk.items, embeddedImages, CONTENT_W, {
+        insideQuote: false,
+        maxImgH,
+      });
+      if (!geom) continue;
+
+      if (yTop > MARGIN_TOP + 2) yTop += 1.5;
+      ensureSpace(geom.rowH + 4.5);
+      for (const pl of geom.placements) {
+        page.drawImage(pl.emb, {
+          x: MARGIN_X + pl.relX,
+          y: PH - yTop - pl.h,
+          width: pl.w,
+          height: pl.h,
+        });
+      }
+      yTop += geom.rowH + 4.4;
       continue;
     }
 
     if (blk.type === "quote") {
-      const size = 9.5, lineH = 13.2, padX = 9, padY = 5;
-      const innerW = CONTENT_W - padX * 2;
-      const allLines = [];
-      blk.paragraphs.forEach((pRuns, pIdx) => {
-        const pLines = wrapRunsToLines(pRuns, fonts, size, innerW);
-        pLines.forEach((ln) => allLines.push({ type: "line", ln }));
-        if (pIdx < blk.paragraphs.length - 1 && pLines.length) allLines.push({ type: "gap", h: 4 });
-      });
-      if (!allLines.length) continue;
+      const innerW = CONTENT_W - QUOTE_PAD_X * 2;
+      const maxQuoteImgH = maxY - MARGIN_TOP - QUOTE_PAD_Y * 2 - 14;
+      const qUnits = [];
 
-      if (yTop > MARGIN_TOP + 2) yTop += 4;
-      ensureSpace(padY * 2 + Math.min(2, allLines.length) * lineH + 4);
-
-      let idx = 0;
-      while (idx < allLines.length) {
-        const sliceStartTop = yTop;
-        let curH = padY;
-        const sliceItems = [];
-        while (idx < allLines.length) {
-          const item = allLines[idx];
-          const ih = item.type === "gap" ? item.h : lineH;
-          if (sliceItems.length > 0 && sliceStartTop + curH + ih + padY > maxY) break;
-          sliceItems.push(item);
-          curH += ih;
-          idx += 1;
-        }
-        const boxH = curH + padY;
-        const rectBottomY = PH - (sliceStartTop + boxH);
-        page.drawRectangle({ x: MARGIN_X, y: rectBottomY, width: CONTENT_W, height: boxH, color: COLOR_QUOTE_BG });
-        page.drawRectangle({ x: MARGIN_X, y: rectBottomY, width: 3, height: boxH, color: COLOR_BLUE });
-
-        let drawY = sliceStartTop + padY;
-        for (const it of sliceItems) {
-          if (it.type === "gap") drawY += it.h;
-          else {
-            drawWrappedLine(it.ln, MARGIN_X + padX, drawY, size);
-            drawY += lineH;
+      const innerBlocks = blk.blocks || [];
+      innerBlocks.forEach((qb, qIdx) => {
+        if (qb.type === "p" || qb.type === "list_item") {
+          const indent = qb.type === "list_item" ? 11 : 0;
+          const pLines = wrapRunsToLines(qb.runs || [], fonts, BODY_SIZE, innerW - indent);
+          const isHeaderLabel = qIdx === 0 && pLines.length === 1 && isNotaHeadingText(qb.runs || []);
+          pLines.forEach((ln, lIdx) => {
+            qUnits.push({
+              kind: "line",
+              ln,
+              indent,
+              h: BODY_LINE_H,
+              keepWithNext: isHeaderLabel && lIdx === 0,
+            });
+          });
+          if (pLines.length && qIdx < innerBlocks.length - 1) {
+            qUnits.push({ kind: "gap", h: isHeaderLabel ? 2.2 : 3.6 });
+          }
+        } else if (qb.type === "h2" || qb.type === "h3" || qb.type === "h4") {
+          const pLines = wrapRunsToLines(
+            [{ text: qb.text, bold: true, italic: false, link: true }],
+            fonts,
+            9.6,
+            innerW,
+          );
+          pLines.forEach((ln) => qUnits.push({ kind: "line", ln, indent: 0, h: 11.8, keepWithNext: true }));
+          if (pLines.length && qIdx < innerBlocks.length - 1) qUnits.push({ kind: "gap", h: 2.8 });
+        } else if (qb.type === "img_row") {
+          const geom = computeImageRowGeometry(qb.items, embeddedImages, innerW, {
+            insideQuote: true,
+            maxImgH: maxQuoteImgH,
+          });
+          if (geom) {
+            if (qUnits.length && qUnits[qUnits.length - 1].kind !== "gap") {
+              qUnits.push({ kind: "gap", h: 3.0 });
+            }
+            qUnits.push({ kind: "img_row", geom, h: geom.rowH });
+            if (qIdx < innerBlocks.length - 1) {
+              qUnits.push({ kind: "gap", h: 4.0 });
+            }
           }
         }
-        yTop = sliceStartTop + boxH;
-        if (idx < allLines.length) newPage();
-      }
-      yTop += 7;
-      continue;
-    }
-
-    if (blk.type === "img") {
-      const info = embeddedImages.get(blk.src);
-      if (!info) continue;
-      let targetW = blk.attrW === 360 ? 270 : info.width * 0.75;
-      if (targetW > CONTENT_W) targetW = CONTENT_W;
-      let targetH = (info.height / info.width) * targetW;
-      const maxImgH = maxY - MARGIN_TOP - 16;
-      if (targetH > maxImgH) {
-        const ratio = maxImgH / targetH;
-        targetH = maxImgH;
-        targetW *= ratio;
-      }
-      if (yTop > MARGIN_TOP + 2) yTop += 4;
-      ensureSpace(targetH + 6);
-      page.drawImage(info.emb, {
-        x: MARGIN_X + (CONTENT_W - targetW) / 2,
-        y: PH - yTop - targetH,
-        width: targetW,
-        height: targetH,
       });
-      yTop += targetH + 8;
+
+      while (qUnits.length && qUnits[qUnits.length - 1].kind === "gap") qUnits.pop();
+      if (!qUnits.length) continue;
+
+      if (yTop > MARGIN_TOP + 2) yTop += 2.2;
+
+      const totalInnerH = qUnits.reduce((acc, u) => acc + u.h, 0) + QUOTE_PAD_Y * 2;
+      let minFirstChunkH = QUOTE_PAD_Y * 2;
+      for (let k = 0; k < qUnits.length; k += 1) {
+        minFirstChunkH += qUnits[k].h;
+        if (!qUnits[k].keepWithNext && qUnits[k].kind !== "gap") break;
+      }
+
+      if (yTop + totalInnerH > maxY && totalInnerH <= maxY - MARGIN_TOP && yTop > (maxY - MARGIN_TOP) * 0.58) {
+        newPage();
+      } else {
+        ensureSpace(Math.min(maxY - MARGIN_TOP, minFirstChunkH + 4));
+      }
+
+      let idx = 0;
+      while (idx < qUnits.length) {
+        while (idx < qUnits.length && qUnits[idx].kind === "gap") idx += 1;
+        if (idx >= qUnits.length) break;
+
+        const sliceStartTop = yTop;
+        let curH = QUOTE_PAD_Y;
+        const sliceItems = [];
+
+        while (idx < qUnits.length) {
+          const item = qUnits[idx];
+          let requiredH = item.h;
+          if (item.keepWithNext) {
+            let look = idx + 1;
+            while (look < qUnits.length && qUnits[look].kind === "gap") {
+              requiredH += qUnits[look].h;
+              look += 1;
+            }
+            if (look < qUnits.length) requiredH += qUnits[look].h;
+          }
+
+          if (sliceItems.length > 0 && sliceStartTop + curH + requiredH + QUOTE_PAD_Y > maxY) {
+            break;
+          }
+          sliceItems.push(item);
+          curH += item.h;
+          idx += 1;
+        }
+
+        while (sliceItems.length > 1 && sliceItems[sliceItems.length - 1].kind === "gap") {
+          const popped = sliceItems.pop();
+          curH -= popped.h;
+        }
+
+        const boxH = curH + QUOTE_PAD_Y;
+        const rectBottomY = PH - (sliceStartTop + boxH);
+        page.drawRectangle({
+          x: MARGIN_X,
+          y: rectBottomY,
+          width: CONTENT_W,
+          height: boxH,
+          color: COLOR_QUOTE_BG,
+        });
+        page.drawRectangle({
+          x: MARGIN_X,
+          y: rectBottomY,
+          width: QUOTE_BAR_W,
+          height: boxH,
+          color: COLOR_BLUE,
+        });
+
+        let drawY = sliceStartTop + QUOTE_PAD_Y;
+        for (const it of sliceItems) {
+          if (it.kind === "gap") {
+            drawY += it.h;
+          } else if (it.kind === "line") {
+            drawWrappedLine(it.ln, MARGIN_X + QUOTE_PAD_X + (it.indent || 0), drawY, BODY_SIZE);
+            drawY += it.h;
+          } else if (it.kind === "img_row") {
+            for (const pl of it.geom.placements) {
+              page.drawImage(pl.emb, {
+                x: MARGIN_X + QUOTE_PAD_X + pl.relX,
+                y: PH - drawY - pl.h,
+                width: pl.w,
+                height: pl.h,
+              });
+            }
+            drawY += it.h;
+          }
+        }
+
+        yTop = sliceStartTop + boxH;
+        if (idx < qUnits.length) newPage();
+      }
+
+      yTop += 4.5;
       continue;
     }
 
     if (blk.type === "table") {
-      const size = 8.5, lineH = 11.5, cellPad = 4;
+      const size = 8.5, lineH = 10.8, cellPad = 3.5;
       const colCount = Math.max(...blk.rows.map((r) => r.length));
       if (!colCount) continue;
       const colW = CONTENT_W / colCount;
 
-      if (yTop > MARGIN_TOP + 2) yTop += 4;
+      if (yTop > MARGIN_TOP + 2) yTop += 3;
       for (const row of blk.rows) {
         const cellLines = row.map((c) =>
-          wrapRunsToLines([{ text: c.text || " ", bold: c.isHeader, italic: false, link: false }], fonts, size, colW - cellPad * 2),
+          wrapRunsToLines(
+            [{ text: c.text || " ", bold: c.isHeader, italic: false, link: false }],
+            fonts,
+            size,
+            colW - cellPad * 2,
+          ),
         );
         const maxLines = Math.max(1, ...cellLines.map((cl) => cl.length));
         const rowH = maxLines * lineH + cellPad * 2;
@@ -670,19 +1073,21 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
         }
         yTop += rowH;
       }
-      yTop += 7;
+      yTop += 4.5;
     }
   }
 
   const pdfBytes = await pdfDoc.save({ useObjectStreams: true });
-  return { pdfBytes, plainText: extractedPlainText, pageCount: pdfDoc.getPageCount(), wordCount, hasUnavailableText, isNonTextResource };
+  return {
+    pdfBytes,
+    plainText: extractedPlainText,
+    pageCount: pdfDoc.getPageCount(),
+    wordCount,
+    hasUnavailableText,
+    isNonTextResource,
+  };
 }
 
-
-/**
- * Extrae únicamente el texto limpio de un capítulo (sin descargar imágenes ni renderizar PDF)
- * para que el buscador interno dentro de la guía pueda indexar 30-50 capítulos en pocos segundos.
- */
 export async function fetchSectionPlainTextOnly(url) {
   const html = await fetchSectionHtmlCached(url, false);
   const { root } = cleanAndExtractRoot(html, url);

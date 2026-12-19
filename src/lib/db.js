@@ -54,7 +54,7 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 19;
+const DB_VERSION = 20;
 export const PLAYING_PDF_RETENTION_MS = 24 * 60 * 60 * 1000; // Limpieza agresiva 24h solo para binarios PDF fuera de Jugando
 export const MAX_TEMP_PDFS_OUTSIDE_PLAYING = 8;
 
@@ -132,6 +132,9 @@ export function openDb() {
         const pdfStore = req.transaction.objectStore("pdfs");
         if (!pdfStore.indexNames.contains("gameUrl")) {
           pdfStore.createIndex("gameUrl", "gameUrl", { unique: false });
+        }
+        if (event.oldVersion > 0 && event.oldVersion < 20) {
+          pdfStore.clear();
         }
       }
       if (!db.objectStoreNames.contains("playing")) {

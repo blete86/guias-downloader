@@ -78,7 +78,7 @@ function buildImageProxyTargets(imageUrl) {
   }
 
   list.push(
-    { id: "wsrv", url: `https://wsrv.nl/?url=${enc}` },
+    { id: "wsrv", url: `https://wsrv.nl/?url=${enc}&output=jpg&q=86` },
     { id: "wp-photon", url: `https://i0.wp.com/${stripped}` },
     { id: "corsdev-img", url: `https://proxy.cors.dev/${imageUrl}` },
     { id: "corsfix-img", url: `https://proxy.corsfix.com/?${imageUrl}` },
@@ -549,22 +549,28 @@ export async function fetchImageForPdf(imageUrl) {
     const height = bmp.height;
 
     let result;
-    if (isJpg || isPng) {
+    if (isJpg || (isPng && bytes.byteLength < 70 * 1024)) {
       bmp.close();
       result = { bytes, format: isJpg ? "jpg" : "png", width, height };
     } else {
+      const scale = width > 1100 ? 1100 / width : 1;
+      const outW = Math.max(1, Math.round(width * scale));
+      const outH = Math.max(1, Math.round(height * scale));
       const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      canvas.getContext("2d").drawImage(bmp, 0, 0);
+      canvas.width = outW;
+      canvas.height = outH;
+      const ctx2d = canvas.getContext("2d");
+      ctx2d.fillStyle = "#ffffff";
+      ctx2d.fillRect(0, 0, outW, outH);
+      ctx2d.drawImage(bmp, 0, 0, outW, outH);
       bmp.close();
 
-      const pngBlob = await new Promise((resolve, reject) =>
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/png"),
+      const jpgBlob = await new Promise((resolve, reject) =>
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/jpeg", 0.86),
       );
       result = {
-        bytes: new Uint8Array(await pngBlob.arrayBuffer()),
-        format: "png",
+        bytes: new Uint8Array(await jpgBlob.arrayBuffer()),
+        format: "jpg",
         width,
         height,
       };

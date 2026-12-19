@@ -699,6 +699,18 @@ export default function StorageModal({
   const [nvidiaFeedback, setNvidiaFeedback] = useState(null);
 
   const [preferredAi, setPreferredAi] = useState(() => getPreferredAiProvider());
+  const [manualAiOnly, setManualAiOnly] = useState(() => getManualAiOnlyMode());
+  const [catalogMeta, setCatalogMeta] = useState({ count: 0, updatedAt: null });
+  const [pinnedModels, setPinnedModels] = useState(() => ({
+    gemini: getPinnedModelForProvider("gemini") || "auto",
+    groq: getPinnedModelForProvider("groq") || "auto",
+    nvidia: getPinnedModelForProvider("nvidia") || "auto",
+  }));
+  const [discoveredByProv, setDiscoveredByProv] = useState(() => ({
+    gemini: getDiscoveredModelsForProvider("gemini"),
+    groq: getDiscoveredModelsForProvider("groq"),
+    nvidia: getDiscoveredModelsForProvider("nvidia"),
+  }));
   const [retentionDays, setRetentionDaysState] = useState(() => getInfoRetentionDays());
 
   // Estado de Bloque 3: Sincronización Cifrada PC <-> Móvil (Zero-Knowledge AES-256)

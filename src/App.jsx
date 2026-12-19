@@ -36,7 +36,7 @@ export default function App() {
 
   useEffect(() => {
     purgeExpiredPlayingCaches().catch(() => {});
-    initAutomaticCloudSyncLifecycle(() => setLibraryRefreshKey((k) => k + 1));
+    initAutomaticCloudSyncLifecycle(() => setLibraryRev((r) => r + 1));
     const unsub = onCloudSyncStateChange((st) => setSyncStatus(st));
     return () => {
       unsub();

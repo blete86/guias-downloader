@@ -80,6 +80,7 @@ import {
   fetchTrofeosPsnByCustomInput,
   fetchTrofeosPsnGuide,
   resolvePlayStationTrophyIconsInBackground,
+  resolvePlayStationTrophyIconsWithReview,
   shouldCheckTrophiesForGame,
 } from "./trofeosPsn";
 export { detectPlayStationPlatform, fetchSingleTrophyHowTo, shouldCheckTrophiesForGame };
@@ -1028,13 +1029,31 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
   const effectiveExistingData =
     mode === "missing_only" || (mode === "cached" && wasInterruptedPartial) ? cachedData : null;
 
+  const isManualTrophyList = Boolean(cachedData?.manual_override || game?.manual_json_override);
+
+  if (mode === "cached" && isManualTrophyList && cachedData) {
+    return cachedData;
+  }
+
+  const emptyThrottleKey = `guias_no_trophies_checked_${game.url}`;
+  if (mode === "cached" && !cachedData) {
+    try {
+      const prevEmptyTs = Number(localStorage.getItem(emptyThrottleKey) || 0);
+      if (prevEmptyTs > 0 && Date.now() - prevEmptyTs < 7 * 24 * 60 * 60 * 1000) {
+        return null;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   if (mode === "missing_only" && cachedData) {
     const haveCount = cachedData.trophies.length;
     const expected = Number(cachedData.expectedTotalTrophies) || 0;
     const hasMissingSpecs = Object.values(cachedData.specs || {}).some((v) => !v || v === "--");
     const missingTrophyCount = expected > haveCount;
 
-    if (!missingTrophyCount && !hasMissingSpecs) {
+    if (isManualTrophyList || (!missingTrophyCount && !hasMissingSpecs)) {
       const cleanComplete = { ...cachedData, partialLoading: false, completedAllBatches: true };
       if (cachedData.partialLoading) {
         await saveCachedTrophies(game.url, cleanComplete);
@@ -1087,6 +1106,11 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
   }
 
   if (data && data.trophies?.length) {
+    try {
+      localStorage.removeItem(emptyThrottleKey);
+    } catch {
+      // ignore
+    }
     const finalClean = {
       ...data,
       partialLoading: false,
@@ -1103,6 +1127,11 @@ export async function getOrFetchGameTrophies(game, modeOrBool = "cached", { onPa
     return settledFallback;
   }
 
+  try {
+    localStorage.setItem(emptyThrottleKey, String(Date.now()));
+  } catch {
+    // ignore
+  }
   return null;
 }
 
@@ -1120,6 +1149,36 @@ export async function enrichCachedTrophiesIconsInBackground(game, currentTrophie
     // silencioso en segundo plano
   }
   return null;
+}
+
+export async function reviewMissingTrophyIconsInteractive(game, currentTrophiesData) {
+  if (!game?.url || !currentTrophiesData?.trophies?.length) {
+    return { updatedData: currentTrophiesData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
+  }
+  const res = await resolvePlayStationTrophyIconsWithReview(game, currentTrophiesData, {
+    interactiveReview: true,
+  });
+  if (res.autoMatchedCount > 0 && res.updatedData) {
+    await saveCachedTrophies(game.url, res.updatedData);
+    scheduleAutoCloudSync();
+  }
+  return res;
+}
+
+export async function saveSingleTrophyIconChoice(gameUrl, currentTrophiesData, trophyId, chosenIconUrl) {
+  if (!gameUrl || !currentTrophiesData?.trophies?.length || !trophyId) return currentTrophiesData;
+  const cleanIcon = String(chosenIconUrl || "").trim() || null;
+  const nextTrophies = currentTrophiesData.trophies.map((t) =>
+    t.id === trophyId ? { ...t, iconUrl: cleanIcon } : t,
+  );
+  const nextData = {
+    ...currentTrophiesData,
+    trophies: nextTrophies,
+    iconsResolved: nextTrophies.every((t) => Boolean(t.iconUrl)),
+  };
+  await saveCachedTrophies(gameUrl, nextData);
+  scheduleAutoCloudSync();
+  return nextData;
 }
 
 export async function applyCustomTrophies(game, customInput) {

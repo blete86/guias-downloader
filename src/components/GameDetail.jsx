@@ -117,18 +117,13 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
   useEffect(() => {
     if (!game || enrichingUrlRef.current === game.url) return;
-    const missingAnyMetric =
-      game.metacritic_score == null ||
-      !game.hltb ||
-      !game.cover_art ||
-      (game.screenshots?.length || 0) < 9;
-
-    const needsEnrich =
-      !game.extras_loaded ||
-      (!game.manual_json_override && game.extras_version !== 10) ||
-      (missingAnyMetric && !sessionEnrichedUrls.has(game.url));
-
-    if (!needsEnrich) return;
+    // PROTECCIÓN ESTRICTA DE CUOTA DE IA Y RED:
+    // 1) Si el juego fue importado manualmente por plantilla JSON (manual_json_override), jamás re-buscar al abrir la ficha.
+    // 2) Si la ficha ya se cargó una vez (extras_loaded && extras_version === 10), NO volver a ejecutar búsquedas ni gastar tokens de IA
+    //    cada vez que entres aunque le falte fecha/Metacritic/HLTB (ej. juegos aún no lanzados): solo se vuelve a consultar si pulsas "Actualizar".
+    if (game.manual_json_override) return;
+    const needsFirstTimeEnrich = !game.extras_loaded || game.extras_version !== 10;
+    if (!needsFirstTimeEnrich) return;
 
     enrichingUrlRef.current = game.url;
     sessionEnrichedUrls.add(game.url);

@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Circle,
   Edit3,
   ExternalLink,
+  Image as ImageIcon,
   Loader2,
   RotateCcw,
   Search,
+  Sparkles,
   Trophy,
   X,
 } from "lucide-react";
@@ -17,9 +22,12 @@ import {
   enrichCachedTrophiesIconsInBackground,
   fetchSingleTrophyHowTo,
   getOrFetchGameTrophies,
+  reviewMissingTrophyIconsInteractive,
+  saveSingleTrophyIconChoice,
 } from "../lib/api";
 import { hasGeminiApiKey } from "../lib/geminiAi";
 import SafeCoverImage from "./SafeCoverImage";
+import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { cn, normalize } from "../lib/utils";
 
 export function TrophyCupIcon({ grade = "bronze", className = "h-6 w-6" }) {
@@ -315,6 +323,16 @@ export default function TrophiesSection({
   const [savingCustom, setSavingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState(null);
 
+  // Estado para la Ventana Emergente Interactiva de Selección de Iconos Reales de PlayStation
+  const [iconReviewOpen, setIconReviewOpen] = useState(false);
+  const [iconReviewQueue, setIconReviewQueue] = useState([]);
+  const [iconReviewStep, setIconReviewStep] = useState(0);
+  const [allPoolIcons, setAllPoolIcons] = useState([]);
+  const [showFullIconPool, setShowFullIconPool] = useState(false);
+  const [selectedCandidateUrl, setSelectedCandidateUrl] = useState("");
+  const [manualIconUrlInput, setManualIconUrlInput] = useState("");
+  const [savingIconChoice, setSavingIconChoice] = useState(false);
+
   const aiReady = hasGeminiApiKey();
 
   useEffect(() => {
@@ -328,6 +346,7 @@ export default function TrophiesSection({
     setGradeFilter("all");
     setEditingCustom(false);
     setCustomFeedback(null);
+    setIconReviewOpen(false);
 
     getOrFetchGameTrophies(game, isFullReset ? "full_reset" : "cached", {
       onPartialData: (partial) => {
@@ -360,15 +379,61 @@ export default function TrophiesSection({
     };
   }, [game?.url, game?.custom_trophies_query, aiReady, fullRefreshRev]);
 
-  // Botón inferior "Actualizar" de Trofeos: completa ÚNICAMENTE lo que falte (trofeos restantes, Datos del Platino "--" o iconos) sin tocar lo que ya está bien
+  const openInteractiveIconQueue = (queue, poolIcons) => {
+    if (!queue?.length) return;
+    setIconReviewQueue(queue);
+    setAllPoolIcons(poolIcons || []);
+    setIconReviewStep(0);
+    setShowFullIconPool(false);
+    setManualIconUrlInput("");
+    setSelectedCandidateUrl(queue[0]?.suggestions?.[0]?.iconUrl || "");
+    setIconReviewOpen(true);
+  };
+
+  // Botón inferior "Actualizar" de Trofeos:
+  // - Si es importación manual por JSON (`manual_override` / `game.manual_json_override`) o ya tiene todos los trofeos/datos del Platino:
+  //   NO toca textos ni llama a ninguna IA (0 gasto de tokens): solo busca iconos reales que falten y abre el asistente emergente para los parecidos/dudosos!
+  // - Si es una ficha normal a mitad de carga (ej. 15 de 53 trofeos), completa los trofeos restantes y luego revisa iconos.
   const handleUpdateMissingOnly = async () => {
     if (updatingMissing || loading) return;
     setUpdatingMissing(true);
     setLoadError(null);
     setMissingNotice(null);
-    const prevCount = data?.trophies?.length || 0;
+
+    const isManualFicha = Boolean(data?.manual_override || game?.manual_json_override);
+    const haveCount = data?.trophies?.length || 0;
+    const expected = Number(data?.expectedTotalTrophies) || 0;
+    const hasMissingSpecs = data ? Object.values(data.specs || {}).some((v) => !v || v === "--") : true;
+    const onlyNeedsIcons = Boolean(data && haveCount > 0 && (isManualFicha || (haveCount >= expected && !hasMissingSpecs)));
 
     try {
+      if (onlyNeedsIcons) {
+        const missingIconsBefore = data.trophies.filter((t) => !t.iconUrl).length;
+        if (missingIconsBefore === 0) {
+          setMissingNotice("Todos los trofeos tienen ya su icono real asignado (no se ha modificado ningún dato).");
+          return;
+        }
+
+        const reviewRes = await reviewMissingTrophyIconsInteractive(game, data);
+        const latestData = reviewRes.updatedData || data;
+        setData(latestData);
+
+        if (reviewRes.ambiguousQueue?.length > 0) {
+          openInteractiveIconQueue(reviewRes.ambiguousQueue, reviewRes.allPoolIcons);
+          setMissingNotice(
+            reviewRes.autoMatchedCount > 0
+              ? `Asignados ${reviewRes.autoMatchedCount} iconos exactos automáticamente. Revisa en la ventana los ${reviewRes.ambiguousQueue.length} iconos similares pendientes.`
+              : `Se encontraron iconos candidatos similares para ${reviewRes.ambiguousQueue.length} trofeos. Elígelos en la ventana emergente.`,
+          );
+        } else if (reviewRes.autoMatchedCount > 0) {
+          setMissingNotice(`✅ Completados automáticamente ${reviewRes.autoMatchedCount} iconos oficiales sin tocar ningún texto.`);
+        } else {
+          setMissingNotice("No se localizaron iconos públicos adicionales en PSN para los huecos restantes (se mantienen las copas oficiales).");
+        }
+        return;
+      }
+
+      // Caso ficha automática incompleta o vacía: completar trofeos que falten y después revisar iconos
       const res = await getOrFetchGameTrophies(game, "missing_only", {
         onPartialData: (partial) => {
           if (partial?.trophies?.length) {
@@ -378,24 +443,73 @@ export default function TrophiesSection({
       });
 
       if (res) {
-        setData(res);
-        const addedCount = Math.max(0, (res.trophies?.length || 0) - prevCount);
-        if (!res.iconsResolved) {
-          const withIcons = await enrichCachedTrophiesIconsInBackground(game, res);
-          if (withIcons) setData(withIcons);
+        let currentRes = res;
+        setData(currentRes);
+        const addedCount = Math.max(0, (currentRes.trophies?.length || 0) - haveCount);
+
+        if (!currentRes.iconsResolved) {
+          const reviewRes = await reviewMissingTrophyIconsInteractive(game, currentRes);
+          if (reviewRes.updatedData) {
+            currentRes = reviewRes.updatedData;
+            setData(currentRes);
+          }
+          if (reviewRes.ambiguousQueue?.length > 0) {
+            openInteractiveIconQueue(reviewRes.ambiguousQueue, reviewRes.allPoolIcons);
+          }
         }
+
         setMissingNotice(
           addedCount > 0
-            ? `Completados +${addedCount} trofeos que faltaban (conservando intactos los ${prevCount} anteriores).`
-            : prevCount > 0
-              ? "La lista de trofeos y Datos del Platino ya están completos."
-              : null,
+            ? `Completados +${addedCount} trofeos que faltaban (conservando intactos los ${haveCount} anteriores).`
+            : "Lista de trofeos e iconos verificada.",
         );
       }
     } catch (err) {
       setLoadError(err?.message || "No se pudo completar la información faltante.");
     } finally {
       setUpdatingMissing(false);
+    }
+  };
+
+  const currentReviewItem = iconReviewQueue[iconReviewStep] || null;
+
+  const moveReviewStep = (nextIdx) => {
+    if (nextIdx >= iconReviewQueue.length) {
+      setIconReviewOpen(false);
+      return;
+    }
+    const clamped = Math.max(0, nextIdx);
+    setIconReviewStep(clamped);
+    setShowFullIconPool(false);
+    setManualIconUrlInput("");
+    setSelectedCandidateUrl(iconReviewQueue[clamped]?.suggestions?.[0]?.iconUrl || "");
+  };
+
+  const handleAcceptReviewIcon = async () => {
+    if (!currentReviewItem || !data || savingIconChoice) return;
+    const chosenUrl = (manualIconUrlInput.trim() || selectedCandidateUrl || "").trim();
+    if (!chosenUrl || !/^https?:\/\//i.test(chosenUrl)) return;
+
+    setSavingIconChoice(true);
+    try {
+      const updated = await saveSingleTrophyIconChoice(game.url, data, currentReviewItem.trophyId, chosenUrl);
+      setData(updated);
+
+      const remainingQueue = iconReviewQueue.filter((_, idx) => idx !== iconReviewStep);
+      if (remainingQueue.length === 0) {
+        setIconReviewQueue([]);
+        setIconReviewOpen(false);
+        setMissingNotice("✅ Iconos seleccionados guardados correctamente en tu memoria local.");
+      } else {
+        const nextIdx = Math.min(iconReviewStep, remainingQueue.length - 1);
+        setIconReviewQueue(remainingQueue);
+        setIconReviewStep(nextIdx);
+        setShowFullIconPool(false);
+        setManualIconUrlInput("");
+        setSelectedCandidateUrl(remainingQueue[nextIdx]?.suggestions?.[0]?.iconUrl || "");
+      }
+    } finally {
+      setSavingIconChoice(false);
     }
   };
 
@@ -452,6 +566,8 @@ export default function TrophiesSection({
   }
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
+  const isManualProtected = Boolean(data?.manual_override || game?.manual_json_override);
+  const missingIconsCount = (data?.trophies || []).filter((t) => !t.iconUrl).length;
 
   const platinumRows = data
     ? [
@@ -482,26 +598,55 @@ export default function TrophiesSection({
           <span className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-mono2 font-bold uppercase tracking-wider text-sky-300">
             {badgeConsole}
           </span>
+          {isManualProtected && (
+            <span
+              title="Trofeos blindados por JSON manual: Actualizar solo buscará iconos reales pendientes sin modificar textos ni gastar tokens de IA"
+              className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-mono2 font-bold uppercase tracking-wider text-amber-300"
+            >
+              JSON Manual
+            </span>
+          )}
           {isStreamingMore && totalTrophies > 0 && (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
               <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
-              Cargando lote ({totalTrophies}/{expectedTotal > totalTrophies ? expectedTotal : "…"})
+              {onlyIconsStatusLabel(isManualProtected, updatingMissing, totalTrophies, expectedTotal)}
             </span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {!loading && iconReviewQueue.length > 0 && !iconReviewOpen && (
+            <button
+              type="button"
+              data-testid="reopen-icon-review-button"
+              onClick={() => setIconReviewOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-500/15 px-3 py-1 text-xs font-bold text-amber-200 hover:bg-amber-500/25 transition-colors"
+            >
+              <Sparkles className="h-3 w-3 text-amber-300" />
+              <span>Elegir iconos ({iconReviewQueue.length})</span>
+            </button>
+          )}
           {!loading && (
             <button
               type="button"
               data-testid="trophies-update-missing-button"
               disabled={updatingMissing}
               onClick={handleUpdateMissingOnly}
-              title="Completar únicamente los trofeos, iconos o datos del Platino que falten sin volver a descargar lo que ya está bien"
+              title={
+                isManualProtected
+                  ? "Buscar únicamente los iconos reales de PlayStation que falten (con asistente interactivo para similares), sin tocar tus trofeos ni gastar IA"
+                  : "Completar únicamente los trofeos, iconos o datos del Platino que falten sin volver a descargar lo que ya está bien"
+              }
               className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900/70 px-2.5 py-1 text-xs font-semibold text-slate-300 hover:border-cyan-400/50 hover:text-cyan-300 transition-colors disabled:opacity-60"
             >
               <RotateCcw className={cn("h-3 w-3", updatingMissing ? "animate-spin text-cyan-300" : "")} />
-              <span>{updatingMissing ? "Completando…" : "Actualizar"}</span>
+              <span>
+                {updatingMissing
+                  ? "Buscando…"
+                  : isManualProtected && missingIconsCount > 0
+                    ? `Actualizar iconos (${missingIconsCount})`
+                    : "Actualizar"}
+              </span>
             </button>
           )}
           {!loading && (
@@ -623,7 +768,8 @@ export default function TrophiesSection({
           ) : (
             <>
               <span className="text-slate-400">
-                {loadError || `No se pudo obtener la lista de trofeos para «${game.title}». Pulsa reintentar o ajusta el título arriba.`}
+                {loadError ||
+                  `No hay lista oficial de trofeos publicada aún para «${game.title}» (no se volverán a gastar tokens al entrar salvo que pulses Reintentar).`}
               </span>
               <button
                 type="button"
@@ -715,7 +861,10 @@ export default function TrophiesSection({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
-                    { id: "all", label: `Todos (${totalTrophies}${expectedTotal > totalTrophies ? `/${expectedTotal}` : ""})` },
+                    {
+                      id: "all",
+                      label: `Todos (${totalTrophies}${expectedTotal > totalTrophies ? `/${expectedTotal}` : ""})`,
+                    },
                     { id: "platinum", label: "Platino", cup: "platinum" },
                     { id: "gold", label: "Oro", cup: "gold" },
                     { id: "silver", label: "Plata", cup: "silver" },
@@ -761,6 +910,213 @@ export default function TrophiesSection({
           </div>
         </>
       )}
+
+      {/* VENTANA EMERGENTE INTERACTIVA PARA CONFIRMAR / ELEGIR ICONOS REALES SIMILARES DE PLAYSTATION */}
+      <Dialog open={iconReviewOpen && Boolean(currentReviewItem)} onOpenChange={setIconReviewOpen}>
+        <DialogContent
+          className="max-w-2xl max-h-[88vh] overflow-y-auto border-cyan-400/35 bg-[#070b14] p-4 sm:p-6"
+          data-testid="trophy-icon-review-modal"
+        >
+          <DialogTitle className="flex items-center justify-between gap-3 font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white">
+            <span className="flex items-center gap-2">
+              <ImageIcon className="h-5 w-5 text-cyan-400" />
+              Confirmar Icono Real de Trofeo
+            </span>
+            {iconReviewQueue.length > 0 && (
+              <span className="rounded-full border border-cyan-400/40 bg-cyan-500/15 px-3 py-0.5 text-xs font-mono2 text-cyan-300">
+                {iconReviewStep + 1} / {iconReviewQueue.length}
+              </span>
+            )}
+          </DialogTitle>
+
+          {currentReviewItem && (
+            <div className="mt-3 space-y-4">
+              {/* Tarjeta del trofeo actual al que le falta icono */}
+              <div className="rounded-2xl border border-amber-400/35 bg-amber-500/[0.07] p-3.5 flex items-start gap-3">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-amber-400/30 bg-[#05080f]">
+                  <TrophyCupIcon grade={currentReviewItem.trophyGrade} className="h-7 w-7" />
+                </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
+                      Trofeo #{currentReviewItem.trophyIndex}
+                    </span>
+                    <h4 className="font-heading text-base font-black text-white">
+                      {currentReviewItem.trophyName}
+                    </h4>
+                    {currentReviewItem.trophyEnName && (
+                      <span className="text-xs text-slate-400">({currentReviewItem.trophyEnName})</span>
+                    )}
+                  </div>
+                  {currentReviewItem.trophyRequirement && (
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      {currentReviewItem.trophyRequirement}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Candidatos sugeridos por semejanza de nombre, traducción ES/EN o posición PSN */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-cyan-300">
+                    {showFullIconPool
+                      ? `Catálogo completo de iconos detectados del juego (${allPoolIcons.length}):`
+                      : "Iconos candidatos más parecidos encontrados en PlayStation Network:"}
+                  </p>
+                  {allPoolIcons.length > (currentReviewItem.suggestions?.length || 0) && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFullIconPool((v) => !v)}
+                      className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2"
+                    >
+                      {showFullIconPool
+                        ? "Ver solo sugerencias más parecidas"
+                        : `Ver todos los iconos del juego (${allPoolIcons.length})`}
+                    </button>
+                  )}
+                </div>
+
+                {!showFullIconPool ? (
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {(currentReviewItem.suggestions || []).map((sug) => {
+                      const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === sug.iconUrl;
+                      return (
+                        <button
+                          key={sug.iconUrl}
+                          type="button"
+                          onClick={() => {
+                            setManualIconUrlInput("");
+                            setSelectedCandidateUrl(sug.iconUrl);
+                          }}
+                          className={cn(
+                            "flex items-center gap-3 rounded-xl border p-2.5 text-left transition-all",
+                            isPicked
+                              ? "border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50"
+                              : "border-slate-800 bg-[#0b111c]/85 hover:border-cyan-500/40",
+                          )}
+                        >
+                          <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-cyan-500/25 bg-[#05080f]">
+                            <SafeCoverImage
+                              src={sug.iconUrl}
+                              width={128}
+                              alt={sug.name}
+                              className="h-full w-full object-cover"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-bold text-slate-100">{sug.name}</p>
+                            <p className="truncate text-[10px] text-cyan-300">{sug.reason}</p>
+                            <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-400">
+                              <span>Afinidad: {Math.round((sug.score || 0) * 100)}%</span>
+                              {sug.alreadyUsed && <span className="text-amber-300">· Ya usado</span>}
+                            </div>
+                          </div>
+                          {isPicked && <Check className="h-4 w-4 shrink-0 text-cyan-300" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-60 overflow-y-auto pr-1">
+                    {allPoolIcons.map((item) => {
+                      const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === item.iconUrl;
+                      return (
+                        <button
+                          key={item.iconUrl}
+                          type="button"
+                          onClick={() => {
+                            setManualIconUrlInput("");
+                            setSelectedCandidateUrl(item.iconUrl);
+                          }}
+                          title={item.name}
+                          className={cn(
+                            "flex flex-col items-center gap-1.5 rounded-xl border p-2 text-center transition-all",
+                            isPicked
+                              ? "border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50"
+                              : "border-slate-800 bg-[#0b111c]/80 hover:border-cyan-500/40",
+                          )}
+                        >
+                          <div className="h-11 w-11 overflow-hidden rounded-lg border border-cyan-500/20 bg-[#05080f]">
+                            <SafeCoverImage
+                              src={item.iconUrl}
+                              width={128}
+                              alt={item.name}
+                              className="h-full w-full object-cover"
+                            />
+                          </div>
+                          <span className="w-full truncate text-[10px] text-slate-300">{item.name || "Icono PSN"}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Opción adicional para pegar directamente la URL de un icono */}
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  ¿Tienes la URL directa del icono PNG/JPG? Pégala aquí (opcional):
+                </label>
+                <input
+                  type="url"
+                  value={manualIconUrlInput}
+                  onChange={(e) => setManualIconUrlInput(e.target.value)}
+                  placeholder="https://image.api.playstation.com/trophy/..."
+                  className="w-full rounded-xl border border-cyan-500/25 bg-[#05080f] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                />
+              </div>
+
+              {/* Controles: Anterior / Saltar / Cerrar / Aceptar icono */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-cyan-500/15 pt-3">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={iconReviewStep === 0 || savingIconChoice}
+                    onClick={() => moveReviewStep(iconReviewStep - 1)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-700 px-2.5 py-2 text-xs text-slate-300 hover:text-white disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" /> Anterior
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingIconChoice}
+                    onClick={() => moveReviewStep(iconReviewStep + 1)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-300 hover:text-white"
+                  >
+                    Saltar (dejar copa) <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIconReviewOpen(false)}
+                    className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
+                  >
+                    Terminar después
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="accept-trophy-icon-button"
+                    disabled={savingIconChoice || !(manualIconUrlInput.trim() || selectedCandidateUrl)}
+                    onClick={handleAcceptReviewIcon}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
+                  >
+                    {savingIconChoice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                    Aceptar icono
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </section>
   );
+}
+
+function onlyIconsStatusLabel(isManualProtected, updatingMissing, totalTrophies, expectedTotal) {
+  if (isManualProtected && updatingMissing) return "Buscando iconos reales en PSN…";
+  return `Cargando lote (${totalTrophies}/${expectedTotal > totalTrophies ? expectedTotal : "…"})`;
 }

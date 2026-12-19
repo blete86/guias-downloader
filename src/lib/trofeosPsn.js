@@ -1077,38 +1077,214 @@ function extractNameAndPsIconPairsFromHtml(rawHtml, pageUrl) {
  * Prueba páginas reales de trofeos PlayStation (LaPS4 /trofeos/, PSNProfiles ?lang=es / vía Jina Reader, PowerPyx y Bing Images PSN)
  * con emparejamiento flexible por nombre en español, nombre en inglés (`enName`) y orden canónico del listado PSN.
  */
-export async function resolvePlayStationTrophyIconsInBackground(game, trophiesData) {
-  if (!trophiesData?.trophies?.length) return null;
-  const currentList = trophiesData.trophies;
-  if (currentList.every((t) => Boolean(t.iconUrl))) return null;
+const BILINGUAL_TROPHY_SYNONYMS = {
+  king: ["rey"],
+  queen: ["reina"],
+  master: ["maestro", "maestra", "amo"],
+  legend: ["leyenda"],
+  hero: ["heroe"],
+  god: ["dios"],
+  hunter: ["cazador", "cazadora"],
+  slayer: ["asesino", "matador", "exterminador"],
+  killer: ["asesino"],
+  warrior: ["guerrero", "guerrera"],
+  knight: ["caballero"],
+  shadow: ["sombra", "sombras"],
+  light: ["luz"],
+  dark: ["oscuro", "oscuridad", "tinieblas"],
+  fire: ["fuego", "llamas"],
+  ice: ["hielo", "frio"],
+  blood: ["sangre"],
+  gold: ["oro", "dorado"],
+  silver: ["plata", "plateado"],
+  first: ["primero", "primer", "primera"],
+  last: ["ultimo", "ultima", "final"],
+  all: ["todo", "todos", "todas"],
+  collect: ["colecciona", "reune", "consigue", "recoge"],
+  collector: ["coleccionista"],
+  complete: ["completa", "completado", "termina"],
+  defeat: ["derrota", "vence"],
+  win: ["gana", "victoria"],
+  escape: ["escapa", "fuga", "huida"],
+  secret: ["secreto", "secreta", "oculto"],
+  hidden: ["oculto", "oculta", "escondido"],
+  time: ["tiempo", "reloj"],
+  speed: ["velocidad", "rapido"],
+  death: ["muerte", "mortal"],
+  life: ["vida"],
+  world: ["mundo"],
+  home: ["casa", "hogar"],
+  welcome: ["bienvenido", "bienvenida"],
+  begin: ["comienzo", "inicio", "empieza"],
+  end: ["fin", "final"],
+  friend: ["amigo", "amigos"],
+  boss: ["jefe"],
+  sword: ["espada"],
+  shield: ["escudo"],
+  dragon: ["dragon"],
+  wolf: ["lobo"],
+  witcher: ["brujo"],
+  bot: ["bot", "bots", "robot"],
+  ship: ["nave", "barco"],
+  memory: ["memoria", "recuerdo"],
+  cover: ["cubierto", "cubierta"],
+  cool: ["frio", "fria"],
+  performance: ["rendimiento"],
+};
 
+function expandBilingualTokens(text = "") {
+  const toks = tokenizeGameTitle(text, { dropConnectors: true });
+  const out = new Set(toks);
+  for (const [enW, esList] of Object.entries(BILINGUAL_TROPHY_SYNONYMS)) {
+    if (out.has(enW)) {
+      for (const esW of esList) out.add(esW);
+    }
+    if (esList.some((esW) => out.has(esW))) {
+      out.add(enW);
+    }
+  }
+  return Array.from(out);
+}
+
+function diceBigramSimilarity(a = "", b = "") {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const bigramsA = new Map();
+  for (let i = 0; i < a.length - 1; i += 1) {
+    const bg = a.slice(i, i + 2);
+    bigramsA.set(bg, (bigramsA.get(bg) || 0) + 1);
+  }
+  let inter = 0;
+  for (let i = 0; i < b.length - 1; i += 1) {
+    const bg = b.slice(i, i + 2);
+    const c = bigramsA.get(bg) || 0;
+    if (c > 0) {
+      bigramsA.set(bg, c - 1);
+      inter += 1;
+    }
+  }
+  return (2 * inter) / (a.length - 1 + (b.length - 1));
+}
+
+function scoreTrophyCandidateSimilarity(trophy, idx, totalLocal, cand, candIdx, totalCand, sameCountCanonical) {
+  const esK = trophyKey(trophy.name || "");
+  const enK = trophy.enName ? trophyKey(trophy.enName) : "";
+  const reqK = trophyKey(trophy.requirement || "");
+  const cK = cand.key || trophyKey(cand.name || "");
+  const cReqK = trophyKey(cand.requirement || "");
+
+  if (!cK) return { score: 0, reason: "" };
+
+  if (esK && cK === esK) return { score: 1.0, reason: "Nombre exacto en español" };
+  if (enK && cK === enK) return { score: 0.99, reason: "Nombre exacto en inglés" };
+
+  let bestScore = 0;
+  let reason = "Icono del catálogo PSN de este juego";
+
+  if (trophy.grade === "platinum" && candIdx === 0) {
+    bestScore = 0.96;
+    reason = "Trofeo de Platino (#1 de la lista PSN)";
+  }
+
+  if (esK.length >= 4 && cK.length >= 4 && (cK.includes(esK) || esK.includes(cK))) {
+    const ratio = Math.min(esK.length, cK.length) / Math.max(esK.length, cK.length);
+    const s = 0.78 + ratio * 0.18;
+    if (s > bestScore) {
+      bestScore = s;
+      reason = "Nombre muy similar";
+    }
+  }
+  if (enK.length >= 4 && cK.length >= 4 && (cK.includes(enK) || enK.includes(cK))) {
+    const ratio = Math.min(enK.length, cK.length) / Math.max(enK.length, cK.length);
+    const s = 0.78 + ratio * 0.18;
+    if (s > bestScore) {
+      bestScore = s;
+      reason = "Nombre en inglés muy similar";
+    }
+  }
+
+  const diceEs = esK ? diceBigramSimilarity(esK, cK) : 0;
+  const diceEn = enK ? diceBigramSimilarity(enK, cK) : 0;
+  const maxDice = Math.max(diceEs, diceEn);
+  if (maxDice >= 0.48 && maxDice * 0.92 > bestScore) {
+    bestScore = maxDice * 0.92;
+    reason = diceEn > diceEs ? "Semejanza con título en inglés" : "Semejanza de nombre";
+  }
+
+  const localTokens = expandBilingualTokens(`${trophy.name || ""} ${trophy.enName || ""}`);
+  const candTokens = expandBilingualTokens(cand.name || "");
+  if (localTokens.length > 0 && candTokens.length > 0) {
+    const hits = candTokens.filter((ct) =>
+      localTokens.some((lt) => lt === ct || (lt.length >= 4 && ct.length >= 4 && (lt.startsWith(ct) || ct.startsWith(lt)))),
+    );
+    if (hits.length > 0) {
+      const tokScore = 0.45 + (hits.length / Math.max(1, Math.min(localTokens.length, candTokens.length))) * 0.42;
+      if (tokScore > bestScore) {
+        bestScore = tokScore;
+        reason = "Palabras / traducción coincidente";
+      }
+    }
+  }
+
+  if (reqK.length >= 8 && cReqK.length >= 8) {
+    const reqDice = diceBigramSimilarity(reqK, cReqK);
+    if (reqDice >= 0.55) {
+      const rqScore = Math.min(0.89, 0.42 + reqDice * 0.48);
+      if (rqScore > bestScore) {
+        bestScore = rqScore;
+        reason = "Descripción de requisito coincidente";
+      }
+    }
+  }
+
+  if (sameCountCanonical && idx === candIdx) {
+    if (bestScore < 0.72) {
+      bestScore = 0.72;
+      reason = `Misma posición oficial en la lista PSN (#${idx + 1})`;
+    } else {
+      bestScore = Math.min(0.95, bestScore + 0.08);
+    }
+  } else if (totalLocal > 5 && totalCand > 5) {
+    const relDiff = Math.abs(idx / totalLocal - candIdx / totalCand);
+    if (relDiff <= 0.06 && bestScore < 0.38) {
+      bestScore = 0.38 - relDiff;
+      reason = `Posición cercana en el listado PSN (#${candIdx + 1})`;
+    }
+  }
+
+  return { score: Number(bestScore.toFixed(3)), reason };
+}
+
+export async function fetchAllCandidatePsnIconsPool(game, trophiesData) {
   const titleVariants = Array.from(
     new Set(
       [
-        trophiesData.psnEnglishTitle,
+        trophiesData?.psnEnglishTitle,
         game?.english_title,
         cleanGameNameForTrophyLookup(game?.title || ""),
         game?.title,
       ].filter(Boolean),
     ),
   );
-  if (!titleVariants.length) return null;
+  if (!titleVariants.length) return [];
 
   const slugs = buildFlexibleSlugs(titleVariants);
   const candidatePages = [];
 
   for (const s of slugs.slice(0, 3)) {
     candidatePages.push(
-      `https://trofeospsn.com/guia-platino/${s}/`,
       `https://www.exophase.com/game/${s}-psn/trophies/es/`,
       `https://www.exophase.com/game/${s}-ps5/trophies/es/`,
       `https://www.exophase.com/game/${s}-ps4/trophies/es/`,
+      `https://trofeospsn.com/guia-platino/${s}/`,
+      `https://www.exophase.com/game/${s}-psn/trophies/`,
+      `https://www.exophase.com/game/${s}-ps5/trophies/`,
       `https://www.laps4.com/trofeos/${s}-ps5/`,
       `https://www.laps4.com/trofeos/${s}-ps4/`,
     );
   }
 
-  // 2) Descubrir URL exacta de PSNProfiles / TrueTrophies en Yahoo ES / Bing (con variantes flexibles sin ":" ni "-")
   const primarySearchName = buildFlexibleTitleAliases(titleVariants[0])[0] || titleVariants[0];
   try {
     const yHtml = await fetchExternalResource(
@@ -1119,7 +1295,7 @@ export async function resolvePlayStationTrophyIconsInBackground(game, trophiesDa
       try {
         const u = decodeURIComponent(m[1]).split("?")[0];
         if (/psnprofiles\.com\/trophies\//i.test(u)) {
-          candidatePages.unshift(`${u}?lang=es`);
+          candidatePages.unshift(`${u}?lang=es`, u);
         }
       } catch {
         // ignore
@@ -1129,20 +1305,21 @@ export async function resolvePlayStationTrophyIconsInBackground(game, trophiesDa
     // continuar
   }
 
-  let bestPairs = [];
+  let richestSourcePairs = [];
+  const extraMergedByUrl = new Map();
 
-  for (const pageUrl of Array.from(new Set(candidatePages)).slice(0, 5)) {
+  for (const pageUrl of Array.from(new Set(candidatePages)).slice(0, 7)) {
     try {
-      const isPsnp = /psnprofiles\.com|exophase\.com/i.test(pageUrl);
+      const needsJina = /psnprofiles\.com|exophase\.com/i.test(pageUrl);
       let html = "";
       try {
         html = await fetchExternalResource(pageUrl, {
-          timeoutMs: 7000,
+          timeoutMs: 7500,
           allowShort: false,
-          preferJinaReader: isPsnp,
+          preferJinaReader: needsJina,
         });
       } catch {
-        if (!isPsnp) continue;
+        if (!needsJina) continue;
         html = await fetchExternalResource(`https://r.jina.ai/${pageUrl}`, {
           timeoutMs: 8500,
           allowShort: false,
@@ -1153,70 +1330,174 @@ export async function resolvePlayStationTrophyIconsInBackground(game, trophiesDa
       if (!html || /error 404|not found|no encontrada/i.test(html.slice(0, 2200))) continue;
       const doc = parseHtml(repairMojibake(html));
       const heading = cleanText(doc.querySelector("h1, .page h3")?.textContent || doc.title || pageUrl);
-      if (!titleMatchesGameLoosely(titleVariants, heading) && !titleMatchesGameLoosely(titleVariants, pageUrl.replace(/-/g, " "))) {
+      if (
+        !titleMatchesGameLoosely(titleVariants, heading) &&
+        !titleMatchesGameLoosely(titleVariants, pageUrl.replace(/-/g, " "))
+      ) {
         continue;
       }
 
       const pairs = extractNameAndPsIconPairsFromHtml(html, pageUrl);
-      if (pairs.length > bestPairs.length) {
-        bestPairs = pairs;
+      if (pairs.length > richestSourcePairs.length) {
+        richestSourcePairs = pairs;
       }
-      if (bestPairs.length >= Math.min(8, currentList.length * 0.5)) break;
+      for (const p of pairs) {
+        if (p.iconUrl && !extraMergedByUrl.has(p.iconUrl)) {
+          extraMergedByUrl.set(p.iconUrl, p);
+        }
+      }
+
+      if (richestSourcePairs.length >= Math.max(10, (trophiesData?.trophies?.length || 12) * 0.85)) {
+        break;
+      }
     } catch {
       // probar siguiente página
     }
   }
 
-  if (bestPairs.length === 0) return null;
+  if (richestSourcePairs.length === 0) return Array.from(extraMergedByUrl.values());
 
-  const byKey = new Map();
-  for (const p of bestPairs) {
-    if (p.key && !byKey.has(p.key)) byKey.set(p.key, p.iconUrl);
+  const seenUrls = new Set(richestSourcePairs.map((p) => p.iconUrl));
+  const combined = [...richestSourcePairs];
+  for (const [u, p] of extraMergedByUrl.entries()) {
+    if (!seenUrls.has(u)) {
+      seenUrls.add(u);
+      combined.push(p);
+    }
+  }
+  return combined;
+}
+
+export async function resolvePlayStationTrophyIconsWithReview(
+  game,
+  trophiesData,
+  { interactiveReview = false } = {},
+) {
+  if (!trophiesData?.trophies?.length) return { updatedData: null, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
+  const currentList = trophiesData.trophies;
+  if (currentList.every((t) => Boolean(t.iconUrl))) {
+    return { updatedData: trophiesData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
   }
 
-  let updatedAny = false;
-  const sameCountCanonical = Math.abs(bestPairs.length - currentList.length) <= 1;
+  const pool = await fetchAllCandidatePsnIconsPool(game, trophiesData);
+  if (!pool.length) {
+    return { updatedData: null, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
+  }
+
+  const sameCountCanonical = Math.abs(pool.length - currentList.length) <= 1;
+  const usedIconUrls = new Set(currentList.map((t) => t.iconUrl).filter(Boolean));
+  let autoMatchedCount = 0;
+
+  const autoThreshold = interactiveReview ? 0.93 : 0.88;
 
   const updatedTrophies = currentList.map((t, idx) => {
     if (t.iconUrl) return t;
-    const esK = trophyKey(t.name);
-    const enK = t.enName ? trophyKey(t.enName) : "";
 
-    let foundIcon = byKey.get(esK) || (enK ? byKey.get(enK) : null) || null;
-
-    // Emparejamiento difuso por prefijo/palabras si difiere un signo de puntuación (ej. ":" vs "-")
-    if (!foundIcon) {
-      const hit = bestPairs.find(
-        (p) =>
-          p.key &&
-          p.key.length >= 5 &&
-          ((esK.length >= 5 && (p.key.includes(esK) || esK.includes(p.key))) ||
-            (enK.length >= 5 && (p.key.includes(enK) || enK.includes(p.key)))),
+    let bestCand = null;
+    let bestScore = 0;
+    for (let cIdx = 0; cIdx < pool.length; cIdx += 1) {
+      const cand = pool[cIdx];
+      const { score } = scoreTrophyCandidateSimilarity(
+        t,
+        idx,
+        currentList.length,
+        cand,
+        cIdx,
+        pool.length,
+        sameCountCanonical,
       );
-      if (hit) foundIcon = hit.iconUrl;
+      if (score > bestScore) {
+        bestScore = score;
+        bestCand = cand;
+      }
     }
 
-    // Si es el Platino y la primera imagen de la lista PSN es el icono del Platino (L1.png / trofeo #1)
-    if (!foundIcon && t.grade === "platinum" && bestPairs[0]?.iconUrl) {
-      foundIcon = bestPairs[0].iconUrl;
-    } else if (!foundIcon && sameCountCanonical && bestPairs[idx]?.iconUrl) {
-      foundIcon = bestPairs[idx].iconUrl;
+    if (bestCand && bestScore >= autoThreshold) {
+      autoMatchedCount += 1;
+      usedIconUrls.add(bestCand.iconUrl);
+      return { ...t, iconUrl: bestCand.iconUrl };
     }
 
-    if (foundIcon) {
-      updatedAny = true;
-      return { ...t, iconUrl: foundIcon };
-    }
     return t;
   });
 
-  if (!updatedAny) return null;
+  const ambiguousQueue = [];
+  if (interactiveReview) {
+    updatedTrophies.forEach((t, idx) => {
+      if (t.iconUrl) return;
 
-  return {
+      const scoredCandidates = pool.map((cand, cIdx) => {
+        const { score, reason } = scoreTrophyCandidateSimilarity(
+          t,
+          idx,
+          updatedTrophies.length,
+          cand,
+          cIdx,
+          pool.length,
+          sameCountCanonical,
+        );
+        const unusedBonus = usedIconUrls.has(cand.iconUrl) ? 0 : 0.04;
+        return {
+          name: cand.name || `Icono #${cIdx + 1}`,
+          iconUrl: cand.iconUrl,
+          score: Number(Math.min(0.99, score + unusedBonus).toFixed(3)),
+          reason,
+          alreadyUsed: usedIconUrls.has(cand.iconUrl),
+        };
+      });
+
+      scoredCandidates.sort((a, b) => b.score - a.score);
+
+      const uniqueCands = [];
+      const seenU = new Set();
+      for (const sc of scoredCandidates) {
+        if (!sc.iconUrl || seenU.has(sc.iconUrl)) continue;
+        seenU.add(sc.iconUrl);
+        uniqueCands.push(sc);
+      }
+
+      if (uniqueCands.length > 0) {
+        ambiguousQueue.push({
+          trophyId: t.id,
+          trophyIndex: idx + 1,
+          trophyName: t.name,
+          trophyEnName: t.enName || "",
+          trophyGrade: t.grade,
+          trophyRequirement: t.requirement || "",
+          suggestions: uniqueCands.slice(0, 6),
+        });
+      }
+    });
+  }
+
+  const nextData = {
     ...trophiesData,
     trophies: updatedTrophies,
     iconsResolved: updatedTrophies.every((t) => Boolean(t.iconUrl)),
   };
+
+  const allPoolIcons = [];
+  const seenAll = new Set();
+  for (const p of pool) {
+    if (p.iconUrl && !seenAll.has(p.iconUrl)) {
+      seenAll.add(p.iconUrl);
+      allPoolIcons.push({ name: p.name || "", iconUrl: p.iconUrl });
+    }
+  }
+
+  return {
+    updatedData: autoMatchedCount > 0 ? nextData : trophiesData,
+    autoMatchedCount,
+    ambiguousQueue,
+    allPoolIcons,
+  };
+}
+
+export async function resolvePlayStationTrophyIconsInBackground(game, trophiesData) {
+  const { updatedData, autoMatchedCount } = await resolvePlayStationTrophyIconsWithReview(game, trophiesData, {
+    interactiveReview: false,
+  });
+  return autoMatchedCount > 0 ? updatedData : null;
 }
 
 export async function fetchSingleTrophyHowTo(detailUrl, trophyName = "") {

@@ -54,7 +54,7 @@ function clearTombstone(group, url) {
 }
 
 const DB_NAME = "guias_downloader_db";
-const DB_VERSION = 18;
+const DB_VERSION = 19;
 export const PLAYING_PDF_RETENTION_MS = 24 * 60 * 60 * 1000; // Limpieza agresiva 24h solo para binarios PDF fuera de Jugando
 export const MAX_TEMP_PDFS_OUTSIDE_PLAYING = 8;
 
@@ -148,14 +148,20 @@ export function openDb() {
       }
       if (!db.objectStoreNames.contains("trophies")) {
         db.createObjectStore("trophies", { keyPath: "url" });
-      } else if (event.oldVersion > 0 && event.oldVersion < 18) {
+      } else if (event.oldVersion > 0 && event.oldVersion < 19) {
         const tStore = req.transaction.objectStore("trophies");
         tStore.openCursor().onsuccess = (ev) => {
           const cur = ev.target.result;
           if (cur) {
             const rec = cur.value;
             if (!rec?.data?.manual_override) {
-              cur.delete();
+              const list = rec?.data?.trophies || [];
+              const hasNavGarbage = list.some((t) =>
+                /gu[íi]as\s+platino|no\s+cuentan\s+para\s+el\s+platino|trucos\s+desactivan/i.test(t?.name || ""),
+              );
+              if (event.oldVersion < 18 || hasNavGarbage || list.length < 8) {
+                cur.delete();
+              }
             }
             cur.continue();
           }

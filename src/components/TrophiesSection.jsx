@@ -9,11 +9,12 @@ import {
   ChevronUp,
   Circle,
   ExternalLink,
+  Globe,
   Image as ImageIcon,
   Loader2,
-  RotateCcw,
   Search,
   Sparkles,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -110,11 +111,128 @@ const GRADE_META = {
   bronze: { label: "Bronce", badge: "border-orange-500/40 bg-orange-500/10 text-orange-300" },
 };
 
-/**
- * Distintivo minimalista SOLO SÍMBOLO (sin texto) indicando el origen de la explicación:
- *  - Libro abierto esmeralda/cian -> Guía humana verificada / JSON manual
- *  - Estrella Gemini de 4 puntas -> Búsqueda web con IA
- */
+// ----------------------------------------------------------------------------
+// Extractor Universal de Icono Arrastrado o Pegado desde otra web (ej. psn.gg) o Archivo Local
+// ----------------------------------------------------------------------------
+
+function cleanExtractedImageUrl(rawUrl = "") {
+  let u = String(rawUrl || "").trim();
+  if (!u) return "";
+  if (u.startsWith("data:image/")) return u;
+  if (u.startsWith("//")) u = `https:${u}`;
+  if (!/^https?:\/\//i.test(u)) return "";
+
+  try {
+    const parsed = new URL(u);
+    // Si la web origen (ej. psn.gg con Next.js) usa /_next/image?url=..., extraer la URL real de máxima calidad
+    if (parsed.pathname.includes("/_next/image") && parsed.searchParams.get("url")) {
+      const inner = parsed.searchParams.get("url");
+      return new URL(inner, parsed.origin).href;
+    }
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+function resizeImageFileToCompactWebpDataUrl(file, targetSize = 112) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("No se pudo leer la imagen."));
+    reader.onload = () => {
+      const img = new window.Image();
+      img.onerror = () => reject(new Error("Formato de imagen no soportado."));
+      img.onload = () => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = targetSize;
+          canvas.height = targetSize;
+          const ctx = canvas.getContext("2d");
+          // Recorte centrado cuadrado (object-cover) para que encaje exacto en el marco del trofeo
+          const scale = Math.max(targetSize / img.width, targetSize / img.height);
+          const drawW = img.width * scale;
+          const drawH = img.height * scale;
+          const dx = (targetSize - drawW) / 2;
+          const dy = (targetSize - drawH) / 2;
+          ctx.clearRect(0, 0, targetSize, targetSize);
+          ctx.drawImage(img, dx, dy, drawW, drawH);
+          const webp = canvas.toDataURL("image/webp", 0.88);
+          resolve(webp.startsWith("data:image/") ? webp : canvas.toDataURL("image/png"));
+        } catch (err) {
+          reject(err);
+        }
+      };
+      img.src = String(reader.result || "");
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function extractIconFromDataTransfer(dt) {
+  if (!dt) return "";
+
+  // 1) PRIORIDAD MÁXIMA: Leer `text/html` primero!
+  // Si en psn.gg u otra web el icono está dentro de un enlace `<a href="..."><img src="..." srcset="..."></a>`,
+  // `text/uri-list` trae la página HTML en lugar del PNG, mientras que `text/html` SIEMPRE contiene el `<img>` real!
+  const htmlData = dt.getData?.("text/html") || "";
+  if (htmlData && /<img\b/i.test(htmlData)) {
+    try {
+      const doc = new DOMParser().parseFromString(htmlData, "text/html");
+      const img = doc.querySelector("img");
+      if (img) {
+        const bestFromSrcset = (img.getAttribute("srcset") || "")
+          .split(",")
+          .map((s) => s.trim().split(/\s+/)[0])
+          .filter(Boolean)
+          .pop();
+        const rawCandidate =
+          bestFromSrcset ||
+          img.getAttribute("data-src") ||
+          img.getAttribute("src") ||
+          "";
+        const cleaned = cleanExtractedImageUrl(rawCandidate);
+        if (cleaned) return cleaned;
+      }
+    } catch {
+      // continuar
+    }
+  }
+
+  // 2) Si arrastró o pegó un archivo de imagen real (desde escritorio o portapapeles de imagen)
+  const files = Array.from(dt.files || []);
+  const imgFile = files.find((f) => f?.type?.startsWith("image/"));
+  if (imgFile) {
+    try {
+      return await resizeImageFileToCompactWebpDataUrl(imgFile, 112);
+    } catch {
+      // continuar
+    }
+  }
+
+  // 3) Leer `text/uri-list` o `text/plain` (URL directa de imagen arrastrada o copiada)
+  const rawUri = (dt.getData?.("text/uri-list") || dt.getData?.("text/plain") || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith("#"));
+
+  if (rawUri) {
+    const cleaned = cleanExtractedImageUrl(rawUri);
+    // Evitar guardar por error la URL de una página web completa que no sea imagen si arrastró un enlace de texto
+    if (
+      cleaned &&
+      (cleaned.startsWith("data:image/") ||
+        /\.(?:png|jpe?g|webp|gif|avif)(?:\?|$)/i.test(cleaned) ||
+        /image\.api\.playstation\.com|playstation\.net|psnprofiles\.com|exophase\.com|psn\.gg|wsrv\.nl|truetrophies\.com/i.test(
+          cleaned,
+        ))
+    ) {
+      return cleaned;
+    }
+  }
+
+  return "";
+}
+
 function ProvenanceSymbolBadge({ sourceType }) {
   if (!sourceType) return null;
   if (sourceType === "guide") {
@@ -141,13 +259,24 @@ function ProvenanceSymbolBadge({ sourceType }) {
   );
 }
 
-function TrophyItemCard({ trophy, completed, sourceLabel, aiAvailable, onToggleDone, onRequestSingleAiHowTo }) {
+function TrophyItemCard({
+  trophy,
+  completed,
+  sourceLabel,
+  aiAvailable,
+  onToggleDone,
+  onRequestSingleAiHowTo,
+  onDirectIconDrop,
+  onOpenQuickIconEditor,
+}) {
   const [expanded, setExpanded] = useState(false);
   const [extraText, setExtraText] = useState(null);
   const [loadingExtra, setLoadingExtra] = useState(false);
   const [askingSingleAi, setAskingSingleAi] = useState(false);
   const [iconFailed, setIconFailed] = useState(false);
   const [iconLoaded, setIconLoaded] = useState(false);
+  const [isDragOverIcon, setIsDragOverIcon] = useState(false);
+  const [justDroppedOk, setJustDroppedOk] = useState(false);
 
   const meta = GRADE_META[trophy.grade] || GRADE_META.bronze;
 
@@ -155,12 +284,16 @@ function TrophyItemCard({ trophy, completed, sourceLabel, aiAvailable, onToggleD
     setIconFailed(false);
     setIconLoaded(false);
     if (!trophy.iconUrl) return undefined;
+    if (trophy.iconUrl.startsWith("data:image/")) {
+      setIconLoaded(true);
+      return undefined;
+    }
     const timer = setTimeout(() => {
       setIconLoaded((loaded) => {
         if (!loaded) setIconFailed(true);
         return loaded;
       });
-    }, 3500);
+    }, 4000);
     return () => clearTimeout(timer);
   }, [trophy.iconUrl]);
 
@@ -191,6 +324,32 @@ function TrophyItemCard({ trophy, completed, sourceLabel, aiAvailable, onToggleD
     }
   };
 
+  const handleIconDragOver = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    if (!isDragOverIcon) setIsDragOverIcon(true);
+  };
+
+  const handleIconDragLeave = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOverIcon(false);
+  };
+
+  const handleIconDrop = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOverIcon(false);
+    if (!onDirectIconDrop) return;
+    const extracted = await extractIconFromDataTransfer(e.dataTransfer);
+    if (extracted) {
+      await onDirectIconDrop(trophy.id, extracted);
+      setJustDroppedOk(true);
+      setTimeout(() => setJustDroppedOk(false), 1600);
+    }
+  };
+
   const fullExplanation = trophy.howTo || extraText || "";
   const hasGuideOrExplanation = Boolean(trophy.howTo || trophy.detailUrl || extraText);
   const provenanceType = hasGuideOrExplanation
@@ -200,11 +359,16 @@ function TrophyItemCard({ trophy, completed, sourceLabel, aiAvailable, onToggleD
   return (
     <div
       data-testid="trophy-card"
+      onDragOver={handleIconDragOver}
+      onDragLeave={handleIconDragLeave}
+      onDrop={handleIconDrop}
       className={cn(
-        "rounded-xl border px-3 sm:px-4 py-3 sm:py-3.5 transition-colors",
-        completed
-          ? "border-emerald-500/40 bg-emerald-500/5"
-          : "border-cyan-500/15 bg-[#0b111c]/75 hover:border-cyan-500/35",
+        "rounded-xl border px-3 sm:px-4 py-3 sm:py-3.5 transition-all",
+        isDragOverIcon
+          ? "border-cyan-300 bg-cyan-500/15 ring-2 ring-cyan-400/60 shadow-[0_0_24px_rgba(0,240,255,0.35)]"
+          : completed
+            ? "border-emerald-500/40 bg-emerald-500/5"
+            : "border-cyan-500/15 bg-[#0b111c]/75 hover:border-cyan-500/35",
       )}
     >
       <div className="flex items-start justify-between gap-2.5 sm:gap-3">
@@ -227,7 +391,24 @@ function TrophyItemCard({ trophy, completed, sourceLabel, aiAvailable, onToggleD
             {completed ? <CheckCircle2 className="h-5 w-5 text-emerald-400" /> : <Circle className="h-5 w-5" />}
           </button>
 
-          <div className="relative h-11 w-11 sm:h-12 sm:w-12 shrink-0 overflow-hidden rounded-xl border border-cyan-400/25 bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center">
+          {/* Recuadro del icono: soporta ARRASTRAR Y SOLTAR directo desde psn.gg u otra web + CLIC para cambiar/pegar icono */}
+          <button
+            type="button"
+            data-testid="trophy-icon-dropzone"
+            onClick={() => onOpenQuickIconEditor?.(trophy)}
+            onDragOver={handleIconDragOver}
+            onDragLeave={handleIconDragLeave}
+            onDrop={handleIconDrop}
+            title="Arrastra aquí un icono desde psn.gg u otra web (o haz clic para elegir/pegar icono)"
+            className={cn(
+              "group/icon relative h-11 w-11 sm:h-12 sm:w-12 shrink-0 overflow-hidden rounded-xl border bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center transition-all cursor-pointer focus:outline-none",
+              isDragOverIcon
+                ? "scale-110 border-cyan-300 ring-2 ring-cyan-400 shadow-[0_0_20px_rgba(0,240,255,0.6)]"
+                : justDroppedOk
+                  ? "border-emerald-400 ring-2 ring-emerald-400/60"
+                  : "border-cyan-400/25 hover:border-cyan-400/75",
+            )}
+          >
             {(!trophy.iconUrl || iconFailed || !iconLoaded) && (
               <TrophyCupIcon grade={trophy.grade} className="h-7 w-7" />
             )}
@@ -240,12 +421,25 @@ function TrophyItemCard({ trophy, completed, sourceLabel, aiAvailable, onToggleD
                 onLoad={() => setIconLoaded(true)}
                 onAllFailed={() => setIconFailed(true)}
                 className={cn(
-                  "absolute inset-0 h-full w-full object-cover transition-opacity duration-200",
+                  "absolute inset-0 h-full w-full object-cover transition-opacity duration-200 pointer-events-none",
                   iconLoaded ? "opacity-100" : "opacity-0",
                 )}
               />
             )}
-          </div>
+            {isDragOverIcon ? (
+              <span className="absolute inset-0 flex items-center justify-center bg-cyan-950/80 text-cyan-200">
+                <Upload className="h-4 w-4 animate-bounce" />
+              </span>
+            ) : justDroppedOk ? (
+              <span className="absolute inset-0 flex items-center justify-center bg-emerald-950/75 text-emerald-300">
+                <Check className="h-4 w-4" />
+              </span>
+            ) : (
+              <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover/icon:opacity-100">
+                <ImageIcon className="h-3.5 w-3.5 text-cyan-300" />
+              </span>
+            )}
+          </button>
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
@@ -379,7 +573,7 @@ export default function TrophiesSection({
   const [query, setQuery] = useState("");
   const [gradeFilter, setGradeFilter] = useState("all");
 
-  // Ventana Emergente Interactiva de Selección de Iconos Reales de PlayStation
+  // Ventana Emergente Interactiva de Selección / Arrastrar / Pegar Iconos Reales de PlayStation
   const [iconReviewOpen, setIconReviewOpen] = useState(false);
   const [iconReviewQueue, setIconReviewQueue] = useState([]);
   const [iconReviewStep, setIconReviewStep] = useState(0);
@@ -387,6 +581,9 @@ export default function TrophiesSection({
   const [showFullIconPool, setShowFullIconPool] = useState(false);
   const [selectedCandidateUrl, setSelectedCandidateUrl] = useState("");
   const [manualIconUrlInput, setManualIconUrlInput] = useState("");
+  const [customSourcePageUrl, setCustomSourcePageUrl] = useState("");
+  const [loadingCustomSource, setLoadingCustomSource] = useState(false);
+  const [modalDragActive, setModalDragActive] = useState(false);
   const [savingIconChoice, setSavingIconChoice] = useState(false);
 
   const aiReady = hasGeminiApiKey();
@@ -445,39 +642,85 @@ export default function TrophiesSection({
     setIconReviewOpen(true);
   };
 
-  // Acción 1 (GRATIS, 0 tokens IA): Buscar solo iconos reales de PlayStation + abrir asistente interactivo para similares
-  const handleManualIconsOnly = async () => {
+  // Guardar al instante cuando el usuario arrastra y suelta un icono directamente encima de cualquier tarjeta de trofeo!
+  const handleDirectCardIconDrop = async (trophyId, extractedIconUrl) => {
+    if (!data || !trophyId || !extractedIconUrl) return;
+    const updated = await saveSingleTrophyIconChoice(game.url, data, trophyId, extractedIconUrl);
+    setData(updated);
+    // Si ese trofeo estaba en la cola pendiente, quitarlo también de la cola
+    setIconReviewQueue((prev) => prev.filter((item) => item.trophyId !== trophyId));
+  };
+
+  // Abrir el editor rápido haciendo clic en el icono de un trofeo concreto (permite arrastrar, pegar Ctrl+V o elegir del catálogo)
+  const handleOpenQuickSingleIconEditor = (trophy) => {
+    if (!data?.trophies?.length || !trophy) return;
+    const idx = data.trophies.findIndex((t) => t.id === trophy.id);
+    const singleQueueItem = {
+      trophyId: trophy.id,
+      trophyIndex: idx >= 0 ? idx + 1 : 1,
+      trophyName: trophy.name,
+      trophyEnName: trophy.enName || "",
+      trophyGrade: trophy.grade,
+      trophyRequirement: trophy.requirement || "",
+      suggestions: allPoolIcons.slice(0, 6).map((p) => ({
+        name: p.name || "Icono PSN",
+        iconUrl: p.iconUrl,
+        score: 0.85,
+        reason: "Catálogo detectado de este juego",
+      })),
+    };
+    setIconReviewQueue([singleQueueItem]);
+    setIconReviewStep(0);
+    setShowFullIconPool(allPoolIcons.length > 0);
+    setManualIconUrlInput(trophy.iconUrl && !trophy.iconUrl.startsWith("data:") ? trophy.iconUrl : "");
+    setSelectedCandidateUrl(trophy.iconUrl || allPoolIcons[0]?.iconUrl || "");
+    setIconReviewOpen(true);
+  };
+
+  // Acción 1 (GRATIS, 0 tokens IA): Buscar solo iconos reales (psn.gg, Exophase ES/EN, PSNProfiles, TrofeosPSN) + abrir asistente SIEMPRE si quedan huecos
+  const handleManualIconsOnly = async (explicitSourceUrl = "") => {
     if (searchingIcons || updatingMissing || loading || !data?.trophies?.length) return;
+    const cleanExplicit = typeof explicitSourceUrl === "string" ? explicitSourceUrl.trim() : "";
     setSearchingIcons(true);
+    if (cleanExplicit) setLoadingCustomSource(true);
     setLoadError(null);
     setMissingNotice(null);
+
     try {
       const missingBefore = data.trophies.filter((t) => !t.iconUrl).length;
-      if (missingBefore === 0) {
-        setMissingNotice("Todos los trofeos cuentan ya con su icono real asignado (0 tokens consumidos).");
+      if (missingBefore === 0 && !cleanExplicit) {
+        setMissingNotice("Todos los trofeos cuentan ya con su icono real asignado. (Haz clic en cualquier icono o arrástrale otro encima si deseas cambiarlo).");
         return;
       }
 
-      const reviewRes = await reviewMissingTrophyIconsInteractive(game, data);
+      const reviewRes = await reviewMissingTrophyIconsInteractive(game, data, {
+        customSourceUrl: cleanExplicit,
+      });
       const latestData = reviewRes.updatedData || data;
       setData(latestData);
+      if (reviewRes.allPoolIcons?.length) {
+        setAllPoolIcons(reviewRes.allPoolIcons);
+      }
 
       if (reviewRes.ambiguousQueue?.length > 0) {
         openInteractiveIconQueue(reviewRes.ambiguousQueue, reviewRes.allPoolIcons);
+        const foundAnyCandidates = (reviewRes.allPoolIcons?.length || 0) > 0;
         setMissingNotice(
-          reviewRes.autoMatchedCount > 0
-            ? `Asignados ${reviewRes.autoMatchedCount} iconos exactos. Confirma los ${reviewRes.ambiguousQueue.length} similares en la ventana.`
-            : `Se encontraron iconos candidatos para ${reviewRes.ambiguousQueue.length} trofeos. Elígelos en la ventana emergente.`,
+          foundAnyCandidates
+            ? reviewRes.autoMatchedCount > 0
+              ? `Asignados ${reviewRes.autoMatchedCount} iconos exactos. Confirma los ${reviewRes.ambiguousQueue.length} restantes en la ventana (o arrástralos desde psn.gg).`
+              : `Catálogo de ${reviewRes.allPoolIcons.length} iconos cargado. Confirma cada trofeo en la ventana emergente.`
+            : "No se detectó automáticamente la URL del juego en PSN: pega abajo el enlace de psn.gg (ej. https://psn.gg/games/...) o arrastra los iconos directamente encima de cada trofeo.",
         );
       } else if (reviewRes.autoMatchedCount > 0) {
         setMissingNotice(`✅ Completados automáticamente ${reviewRes.autoMatchedCount} iconos oficiales (0 tokens IA).`);
-      } else {
-        setMissingNotice("No se localizaron iconos públicos adicionales en PSN para los huecos restantes.");
+        setIconReviewOpen(false);
       }
     } catch (err) {
       setLoadError(err?.message || "No se pudieron consultar los iconos en PSN.");
     } finally {
       setSearchingIcons(false);
+      setLoadingCustomSource(false);
     }
   };
 
@@ -486,8 +729,7 @@ export default function TrophiesSection({
     if (updatingMissing || searchingIcons || loading) return;
     const isManualFicha = Boolean(data?.manual_override || game?.manual_json_override);
     if (isManualFicha && data?.trophies?.length > 0) {
-      // Si es ficha de plantilla JSON manual, proteger textos y redirigir a búsqueda de iconos gratuitos
-      return handleManualIconsOnly();
+      return handleManualIconsOnly("");
     }
 
     setUpdatingMissing(true);
@@ -531,7 +773,6 @@ export default function TrophiesSection({
     }
   };
 
-  // Conectar disparos desde el menú superior "Actualizar ▾" de GameDetail (Opción B)
   useEffect(() => {
     if (manualTrophiesAiRev > 0) {
       handleManualSearchTrophiesAi();
@@ -540,9 +781,26 @@ export default function TrophiesSection({
 
   useEffect(() => {
     if (manualIconsOnlyRev > 0) {
-      handleManualIconsOnly();
+      handleManualIconsOnly("");
     }
   }, [manualIconsOnlyRev]);
+
+  // Soporte para pegar con Ctrl+V directamente cuando la ventana emergente de icono está abierta!
+  useEffect(() => {
+    if (!iconReviewOpen) return undefined;
+    const onWindowPaste = async (e) => {
+      // Si el foco está escribiendo texto normal en el input de URL de página fuente, dejar que pegue el texto normalmente
+      if (e.target?.dataset?.sourceUrlInput === "1") return;
+      const extracted = await extractIconFromDataTransfer(e.clipboardData);
+      if (extracted) {
+        e.preventDefault();
+        setManualIconUrlInput(extracted);
+        setSelectedCandidateUrl(extracted);
+      }
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, [iconReviewOpen]);
 
   const handleSingleTrophyAiLookup = async (trophy) => {
     const res = await fetchAndSaveSingleTrophyHowTo(game, data, trophy);
@@ -565,10 +823,10 @@ export default function TrophiesSection({
     setSelectedCandidateUrl(iconReviewQueue[clamped]?.suggestions?.[0]?.iconUrl || "");
   };
 
-  const handleAcceptReviewIcon = async () => {
+  const saveAndAdvanceModalIcon = async (explicitUrl = "") => {
     if (!currentReviewItem || !data || savingIconChoice) return;
-    const chosenUrl = (manualIconUrlInput.trim() || selectedCandidateUrl || "").trim();
-    if (!chosenUrl || !/^https?:\/\//i.test(chosenUrl)) return;
+    const chosenUrl = (explicitUrl || manualIconUrlInput.trim() || selectedCandidateUrl || "").trim();
+    if (!chosenUrl || (!/^https?:\/\//i.test(chosenUrl) && !chosenUrl.startsWith("data:image/"))) return;
 
     setSavingIconChoice(true);
     try {
@@ -579,7 +837,7 @@ export default function TrophiesSection({
       if (remainingQueue.length === 0) {
         setIconReviewQueue([]);
         setIconReviewOpen(false);
-        setMissingNotice("✅ Iconos seleccionados guardados correctamente en tu memoria local.");
+        setMissingNotice("✅ Iconos guardados correctamente en tu memoria local.");
       } else {
         const nextIdx = Math.min(iconReviewStep, remainingQueue.length - 1);
         setIconReviewQueue(remainingQueue);
@@ -590,6 +848,16 @@ export default function TrophiesSection({
       }
     } finally {
       setSavingIconChoice(false);
+    }
+  };
+
+  const handleModalDropZone = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setModalDragActive(false);
+    const extracted = await extractIconFromDataTransfer(e.dataTransfer);
+    if (extracted) {
+      await saveAndAdvanceModalIcon(extracted);
     }
   };
 
@@ -658,13 +926,12 @@ export default function TrophiesSection({
             <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
               <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
               {searchingIcons
-                ? "Buscando iconos reales en PSN…"
+                ? "Buscando iconos en psn.gg / PSN…"
                 : `Cargando lote (${totalTrophies}/${expectedTotal > totalTrophies ? expectedTotal : "…"})`}
             </span>
           )}
         </div>
 
-        {/* Micro-botones manuales separados por apartado (Opción A, sin el antiguo "Ajustar búsqueda") */}
         <div className="flex flex-wrap items-center gap-2">
           {!loading && iconReviewQueue.length > 0 && !iconReviewOpen && (
             <button
@@ -678,13 +945,13 @@ export default function TrophiesSection({
             </button>
           )}
 
-          {!loading && data && missingIconsCount > 0 && (
+          {!loading && data && (
             <button
               type="button"
               data-testid="trophies-icons-only-button"
               disabled={searchingIcons || updatingMissing}
-              onClick={handleManualIconsOnly}
-              title="Buscar únicamente los iconos reales de PlayStation que falten (0 tokens de IA)"
+              onClick={() => handleManualIconsOnly("")}
+              title="Buscar iconos reales en psn.gg / Exophase / PSNProfiles o abrir el asistente interactivo (0 tokens IA)"
               className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20 transition-colors disabled:opacity-55"
             >
               {searchingIcons ? (
@@ -692,7 +959,7 @@ export default function TrophiesSection({
               ) : (
                 <ImageIcon className="h-3 w-3 text-cyan-300" />
               )}
-              <span>Iconos ({missingIconsCount})</span>
+              <span>{missingIconsCount > 0 ? `Iconos (${missingIconsCount})` : "Iconos"}</span>
             </button>
           )}
 
@@ -726,6 +993,13 @@ export default function TrophiesSection({
           )}
         </div>
       </div>
+
+      {data && missingIconsCount > 0 && (
+        <p className="text-[11px] text-slate-400">
+          💡 Puedes <strong className="text-cyan-300">arrastrar cualquier icono directamente desde psn.gg</strong> (u otra web)
+          y soltarlo encima de la copa de cada trofeo, o pulsar <strong className="text-cyan-300">Iconos ({missingIconsCount})</strong> para emparejarlos con el asistente.
+        </p>
+      )}
 
       {missingNotice && (
         <p className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300">
@@ -902,6 +1176,8 @@ export default function TrophiesSection({
                       aiAvailable={aiReady && !isManualProtected}
                       onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
                       onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
+                      onDirectIconDrop={handleDirectCardIconDrop}
+                      onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
                     />
                   ))}
                 </div>
@@ -911,16 +1187,16 @@ export default function TrophiesSection({
         </>
       )}
 
-      {/* VENTANA EMERGENTE INTERACTIVA PARA CONFIRMAR / ELEGIR ICONOS REALES SIMILARES DE PLAYSTATION */}
+      {/* VENTANA EMERGENTE INTERACTIVA PARA CONFIRMAR, ARRASTRAR, PEGAR O IMPORTAR ICONOS DESDE PSN.GG */}
       <Dialog open={iconReviewOpen && Boolean(currentReviewItem)} onOpenChange={setIconReviewOpen}>
         <DialogContent
-          className="max-w-2xl max-h-[88vh] overflow-y-auto border-cyan-400/35 bg-[#070b14] p-4 sm:p-6"
+          className="max-w-2xl max-h-[90vh] overflow-y-auto border-cyan-400/35 bg-[#070b14] p-4 sm:p-6"
           data-testid="trophy-icon-review-modal"
         >
           <DialogTitle className="flex items-center justify-between gap-3 font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white">
             <span className="flex items-center gap-2">
               <ImageIcon className="h-5 w-5 text-cyan-400" />
-              Confirmar Icono Real de Trofeo
+              Asignar Icono Real de Trofeo
             </span>
             {iconReviewQueue.length > 0 && (
               <span className="rounded-full border border-cyan-400/40 bg-cyan-500/15 px-3 py-0.5 text-xs font-mono2 text-cyan-300">
@@ -931,135 +1207,214 @@ export default function TrophiesSection({
 
           {currentReviewItem && (
             <div className="mt-3 space-y-4">
-              <div className="rounded-2xl border border-amber-400/35 bg-amber-500/[0.07] p-3.5 flex items-start gap-3">
-                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-amber-400/30 bg-[#05080f]">
-                  <TrophyCupIcon grade={currentReviewItem.trophyGrade} className="h-7 w-7" />
+              {/* Barra para cargar todos los iconos directamente pegando la URL del juego en psn.gg / PSNProfiles / Exophase */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (customSourcePageUrl.trim()) {
+                    handleManualIconsOnly(customSourcePageUrl.trim());
+                  }
+                }}
+                className="rounded-xl border border-cyan-500/25 bg-[#0b111c]/90 p-2.5 space-y-1.5"
+              >
+                <label className="flex items-center gap-1.5 text-[11px] font-semibold text-cyan-300">
+                  <Globe className="h-3.5 w-3.5 text-cyan-400" />
+                  ¿Tienes abierta la página del juego en psn.gg, PSNProfiles o Exophase? Pega su enlace para extraer todos sus iconos:
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    data-source-url-input="1"
+                    value={customSourcePageUrl}
+                    onChange={(e) => setCustomSourcePageUrl(e.target.value)}
+                    placeholder="Ej: https://psn.gg/games/grand-theft-auto-vi"
+                    className="min-w-0 flex-1 rounded-lg border border-cyan-500/30 bg-[#05080f] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!customSourcePageUrl.trim() || loadingCustomSource}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+                  >
+                    {loadingCustomSource ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    Cargar iconos
+                  </button>
                 </div>
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
-                      Trofeo #{currentReviewItem.trophyIndex}
-                    </span>
-                    <h4 className="font-heading text-base font-black text-white">
-                      {currentReviewItem.trophyName}
-                    </h4>
-                    {currentReviewItem.trophyEnName && (
-                      <span className="text-xs text-slate-400">({currentReviewItem.trophyEnName})</span>
+              </form>
+
+              {/* Tarjeta del trofeo actual + Zona Drag & Drop directa */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setModalDragActive(true);
+                }}
+                onDragLeave={() => setModalDragActive(false)}
+                onDrop={handleModalDropZone}
+                className={cn(
+                  "rounded-2xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-all",
+                  modalDragActive
+                    ? "border-cyan-300 bg-cyan-500/20 ring-2 ring-cyan-400"
+                    : "border-amber-400/35 bg-amber-500/[0.07]",
+                )}
+              >
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="relative flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-amber-400/30 bg-[#05080f]">
+                    {(manualIconUrlInput.trim() || selectedCandidateUrl) ? (
+                      <SafeCoverImage
+                        src={manualIconUrlInput.trim() || selectedCandidateUrl}
+                        width={128}
+                        alt={currentReviewItem.trophyName}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <TrophyCupIcon grade={currentReviewItem.trophyGrade} className="h-7 w-7" />
                     )}
                   </div>
-                  {currentReviewItem.trophyRequirement && (
-                    <p className="text-xs text-slate-300 leading-relaxed">
-                      {currentReviewItem.trophyRequirement}
-                    </p>
-                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
+                        Trofeo #{currentReviewItem.trophyIndex}
+                      </span>
+                      <h4 className="font-heading text-base font-black text-white">
+                        {currentReviewItem.trophyName}
+                      </h4>
+                      {currentReviewItem.trophyEnName && (
+                        <span className="text-xs text-slate-400">({currentReviewItem.trophyEnName})</span>
+                      )}
+                    </div>
+                    {currentReviewItem.trophyRequirement && (
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        {currentReviewItem.trophyRequirement}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="shrink-0 rounded-xl border border-dashed border-cyan-400/45 bg-[#05080f]/80 px-3 py-2 text-center text-[11px] text-cyan-200">
+                  <Upload className="mx-auto mb-0.5 h-3.5 w-3.5 text-cyan-400" />
+                  <span>Suelta aquí el icono</span>
+                  <span className="block text-[10px] text-slate-400">o pulsa Ctrl+V</span>
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-cyan-300">
-                    {showFullIconPool
-                      ? `Catálogo completo de iconos detectados del juego (${allPoolIcons.length}):`
-                      : "Iconos candidatos más parecidos encontrados en PlayStation Network:"}
-                  </p>
-                  {allPoolIcons.length > (currentReviewItem.suggestions?.length || 0) && (
-                    <button
-                      type="button"
-                      onClick={() => setShowFullIconPool((v) => !v)}
-                      className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2"
-                    >
+              {/* Sugerencias bilingües ES <-> EN o Catálogo completo */}
+              {allPoolIcons.length > 0 ? (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-cyan-300">
                       {showFullIconPool
-                        ? "Ver solo sugerencias más parecidas"
-                        : `Ver todos los iconos del juego (${allPoolIcons.length})`}
-                    </button>
+                        ? `Catálogo completo de iconos detectados (${allPoolIcons.length}):`
+                        : "Iconos candidatos más parecidos (comparando título, requisito ES ↔ EN, cifras y orden):"}
+                    </p>
+                    {allPoolIcons.length > (currentReviewItem.suggestions?.length || 0) && (
+                      <button
+                        type="button"
+                        onClick={() => setShowFullIconPool((v) => !v)}
+                        className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2"
+                      >
+                        {showFullIconPool
+                          ? "Ver solo los 6 más parecidos"
+                          : `Ver todos los iconos del juego (${allPoolIcons.length})`}
+                      </button>
+                    )}
+                  </div>
+
+                  {!showFullIconPool ? (
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {(currentReviewItem.suggestions || []).map((sug) => {
+                        const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === sug.iconUrl;
+                        return (
+                          <button
+                            key={sug.iconUrl}
+                            type="button"
+                            onClick={() => {
+                              setManualIconUrlInput("");
+                              setSelectedCandidateUrl(sug.iconUrl);
+                            }}
+                            onDoubleClick={() => saveAndAdvanceModalIcon(sug.iconUrl)}
+                            className={cn(
+                              "flex items-center gap-3 rounded-xl border p-2.5 text-left transition-all",
+                              isPicked
+                                ? "border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50"
+                                : "border-slate-800 bg-[#0b111c]/85 hover:border-cyan-500/40",
+                            )}
+                          >
+                            <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-cyan-500/25 bg-[#05080f]">
+                              <SafeCoverImage
+                                src={sug.iconUrl}
+                                width={128}
+                                alt={sug.name}
+                                className="h-full w-full object-cover"
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-xs font-bold text-slate-100">{sug.name}</p>
+                              {sug.requirement && (
+                                <p className="truncate text-[10px] text-slate-400" title={sug.requirement}>
+                                  {sug.requirement}
+                                </p>
+                              )}
+                              <p className="truncate text-[10px] text-cyan-300">{sug.reason}</p>
+                              <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-400">
+                                <span>Afinidad: {Math.round((sug.score || 0) * 100)}%</span>
+                                {sug.alreadyUsed && <span className="text-amber-300">· Ya usado</span>}
+                              </div>
+                            </div>
+                            {isPicked && <Check className="h-4 w-4 shrink-0 text-cyan-300" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-60 overflow-y-auto pr-1">
+                      {allPoolIcons.map((item) => {
+                        const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === item.iconUrl;
+                        return (
+                          <button
+                            key={item.iconUrl}
+                            type="button"
+                            onClick={() => {
+                              setManualIconUrlInput("");
+                              setSelectedCandidateUrl(item.iconUrl);
+                            }}
+                            onDoubleClick={() => saveAndAdvanceModalIcon(item.iconUrl)}
+                            title={item.requirement ? `${item.name} — ${item.requirement}` : item.name}
+                            className={cn(
+                              "flex flex-col items-center gap-1.5 rounded-xl border p-2 text-center transition-all",
+                              isPicked
+                                ? "border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50"
+                                : "border-slate-800 bg-[#0b111c]/80 hover:border-cyan-500/40",
+                            )}
+                          >
+                            <div className="h-11 w-11 overflow-hidden rounded-lg border border-cyan-500/20 bg-[#05080f]">
+                              <SafeCoverImage
+                                src={item.iconUrl}
+                                width={128}
+                                alt={item.name}
+                                className="h-full w-full object-cover"
+                              />
+                            </div>
+                            <span className="w-full truncate text-[10px] text-slate-300">{item.name || "Icono PSN"}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
-
-                {!showFullIconPool ? (
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {(currentReviewItem.suggestions || []).map((sug) => {
-                      const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === sug.iconUrl;
-                      return (
-                        <button
-                          key={sug.iconUrl}
-                          type="button"
-                          onClick={() => {
-                            setManualIconUrlInput("");
-                            setSelectedCandidateUrl(sug.iconUrl);
-                          }}
-                          className={cn(
-                            "flex items-center gap-3 rounded-xl border p-2.5 text-left transition-all",
-                            isPicked
-                              ? "border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50"
-                              : "border-slate-800 bg-[#0b111c]/85 hover:border-cyan-500/40",
-                          )}
-                        >
-                          <div className="relative h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-cyan-500/25 bg-[#05080f]">
-                            <SafeCoverImage
-                              src={sug.iconUrl}
-                              width={128}
-                              alt={sug.name}
-                              className="h-full w-full object-cover"
-                            />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-xs font-bold text-slate-100">{sug.name}</p>
-                            <p className="truncate text-[10px] text-cyan-300">{sug.reason}</p>
-                            <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-400">
-                              <span>Afinidad: {Math.round((sug.score || 0) * 100)}%</span>
-                              {sug.alreadyUsed && <span className="text-amber-300">· Ya usado</span>}
-                            </div>
-                          </div>
-                          {isPicked && <Check className="h-4 w-4 shrink-0 text-cyan-300" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-60 overflow-y-auto pr-1">
-                    {allPoolIcons.map((item) => {
-                      const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === item.iconUrl;
-                      return (
-                        <button
-                          key={item.iconUrl}
-                          type="button"
-                          onClick={() => {
-                            setManualIconUrlInput("");
-                            setSelectedCandidateUrl(item.iconUrl);
-                          }}
-                          title={item.name}
-                          className={cn(
-                            "flex flex-col items-center gap-1.5 rounded-xl border p-2 text-center transition-all",
-                            isPicked
-                              ? "border-cyan-400 bg-cyan-500/15 ring-1 ring-cyan-400/50"
-                              : "border-slate-800 bg-[#0b111c]/80 hover:border-cyan-500/40",
-                          )}
-                        >
-                          <div className="h-11 w-11 overflow-hidden rounded-lg border border-cyan-500/20 bg-[#05080f]">
-                            <SafeCoverImage
-                              src={item.iconUrl}
-                              width={128}
-                              alt={item.name}
-                              className="h-full w-full object-cover"
-                            />
-                          </div>
-                          <span className="w-full truncate text-[10px] text-slate-300">{item.name || "Icono PSN"}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              ) : (
+                <p className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
+                  Pega arriba la URL de la página del juego en <strong>psn.gg</strong> para cargar todos sus iconos de golpe, o simplemente arrastra el icono desde <strong>psn.gg</strong> a este recuadro (o directamente encima de cada trofeo en la lista).
+                </p>
+              )}
 
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">
-                  ¿Tienes la URL directa del icono PNG/JPG? Pégala aquí (opcional):
+                  O pega aquí la URL directa de un icono PNG/JPG/WebP individual:
                 </label>
                 <input
-                  type="url"
+                  type="text"
                   value={manualIconUrlInput}
                   onChange={(e) => setManualIconUrlInput(e.target.value)}
-                  placeholder="https://image.api.playstation.com/trophy/..."
+                  placeholder="https://... (o pega una imagen copiada con Ctrl+V)"
                   className="w-full rounded-xl border border-cyan-500/25 bg-[#05080f] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
                 />
               </div>
@@ -1080,7 +1435,7 @@ export default function TrophiesSection({
                     onClick={() => moveReviewStep(iconReviewStep + 1)}
                     className="inline-flex items-center gap-1 rounded-xl border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-300 hover:text-white"
                   >
-                    Saltar (dejar copa) <ChevronRight className="h-3.5 w-3.5" />
+                    Saltar <ChevronRight className="h-3.5 w-3.5" />
                   </button>
                 </div>
 
@@ -1090,13 +1445,13 @@ export default function TrophiesSection({
                     onClick={() => setIconReviewOpen(false)}
                     className="rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-400 hover:text-white"
                   >
-                    Terminar después
+                    Cerrar
                   </button>
                   <button
                     type="button"
                     data-testid="accept-trophy-icon-button"
                     disabled={savingIconChoice || !(manualIconUrlInput.trim() || selectedCandidateUrl)}
-                    onClick={handleAcceptReviewIcon}
+                    onClick={() => saveAndAdvanceModalIcon("")}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
                   >
                     {savingIconChoice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}

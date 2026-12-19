@@ -51,6 +51,7 @@ export function wrapSgdbImageUrl(rawUrl, { width = 0 } = {}) {
  */
 export function getCoverImageFallbacks(rawUrl, { width = 0 } = {}) {
   if (!rawUrl || typeof rawUrl !== "string") return [];
+  if (rawUrl.startsWith("data:image/") || rawUrl.startsWith("blob:")) return [rawUrl];
   // Si ya venía envuelta en wsrv.nl, extraer también la URL original subyacente para tener todos los respaldos
   let original = rawUrl;
   try {

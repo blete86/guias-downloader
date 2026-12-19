@@ -1293,12 +1293,13 @@ export async function enrichCachedTrophiesIconsInBackground(game, currentTrophie
   return null;
 }
 
-export async function reviewMissingTrophyIconsInteractive(game, currentTrophiesData) {
+export async function reviewMissingTrophyIconsInteractive(game, currentTrophiesData, { customSourceUrl = "" } = {}) {
   if (!game?.url || !currentTrophiesData?.trophies?.length) {
     return { updatedData: currentTrophiesData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
   }
   const res = await resolvePlayStationTrophyIconsWithReview(game, currentTrophiesData, {
     interactiveReview: true,
+    customSourceUrl,
   });
   if (res.autoMatchedCount > 0 && res.updatedData) {
     await saveCachedTrophies(game.url, res.updatedData);

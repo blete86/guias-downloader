@@ -1,6 +1,6 @@
 {
-  "_instrucciones_para_ia": "PLANTILLA DE SOLICITUD MÚLTIPLE (LISTADO) PARA GUÍAS DOWNLOADER (v31): Al recibir este archivo con la lista de juegos en 'lista_juegos', genera y devuélvele un único archivo JSON válido con schema 'guias-downloader-manual-ficha-v1' y mode: 'batch', incluyendo 'games': [ ... ] con un objeto completo e individual por cada juego pedido (title, english_title, platform, developer, publisher, release, cover_art, metacritic_score, metacritic_link, hltb, youtube_url, screenshots in-game reales y trophiesData oficial Sony PSN España). La app creará o actualizará cada juego individualmente y lo marcará en Favoritos.",
-  "schema": "guias-downloader-solicitud-ia-v1",
+  "_instrucciones_para_ia": "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). Devuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze') y 'tags' en (['Perdible'|'Online'|'Historia']).",
+  "schema": "guias-downloader-solicitud-ia-v2",
   "modo": "listado_multiple",
   "plataforma_por_defecto": "PS5",
   "lista_juegos": [

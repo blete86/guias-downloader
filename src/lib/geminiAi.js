@@ -13,6 +13,7 @@
  *     - Rotación anti-bucle por juego: si una IA falla en un juego, no vuelve a probarse en ese juego hasta haber rotado por las demás configuradas.
  */
 import { getCustomProxy } from "./http";
+import { recordApiKeyMutationTimestamp } from "./appLogger";
 
 const STORAGE_KEYS = {
   GEMINI: "guias_gemini_ai_studio_api_key",
@@ -151,6 +152,7 @@ export function getGeminiApiKey() {
 }
 
 export function setGeminiApiKey(key) {
+  recordApiKeyMutationTimestamp("gemini");
   try {
     const clean = (key || "").trim();
     clearRememberedModel("gemini");
@@ -170,6 +172,7 @@ export function getGroqApiKey() {
 }
 
 export function setGroqApiKey(key) {
+  recordApiKeyMutationTimestamp("groq");
   try {
     const clean = (key || "").trim();
     clearRememberedModel("groq");
@@ -189,6 +192,7 @@ export function getMistralApiKey() {
 }
 
 export function setMistralApiKey(key) {
+  recordApiKeyMutationTimestamp("mistral");
   try {
     const clean = (key || "").trim();
     clearRememberedModel("mistral");
@@ -208,6 +212,7 @@ export function getNvidiaApiKey() {
 }
 
 export function setNvidiaApiKey(key) {
+  recordApiKeyMutationTimestamp("nvidia");
   try {
     const clean = (key || "").trim();
     clearRememberedModel("nvidia");
@@ -227,6 +232,7 @@ export function getPreferredAiProvider() {
 }
 
 export function setPreferredAiProvider(providerId) {
+  recordApiKeyMutationTimestamp("preferredAi");
   try {
     localStorage.setItem(STORAGE_KEYS.PREFERRED_PROVIDER, providerId || "auto");
   } catch {
@@ -1038,7 +1044,7 @@ export async function fetchTrophiesProgressiveMultiAi(
           : "";
 
       const step1Prompt = `Trofeos oficiales de PlayStation (${platformHint || "PS5/PS4"}) en ESPAÑOL del juego base "${aliases[0] || cleanTitle}"${aliasLine} (sin DLCs).
-Indica en "totalBaseTrophies" el número total exacto de trofeos del juego base (ej. 53 en The Witcher 3).${excludeClause}${hintClause}
+Indica en "totalBaseTrophies" el número total de trofeos (prioriza todos los del juego base con dlcGroup: null; si el juego tiene expansiones/DLCs oficiales conocidos en PlayStation, puedes añadirlos al final indicando en "dlcGroup" el nombre oficial exacto de cada DLC). Marca SIEMPRE con "Perdible" en "tags" cualquier trofeo perdible.${excludeClause}${hintClause}
 PROHIBIDO INVENTAR TROFEOS: los nombres ("name") y requisitos ("requirement") DEBEN ser los oficiales exactos de Sony PlayStation Network España (ej. en Astro Bot: "¡Astro-nómico!", "¡Inolvidable!", "Alto rendimiento", "Lo hago por ti", "Mente fría", "¡A cubierto!"). Si NO conoces con certeza absoluta los nombres oficiales reales de PSN España sin buscar en internet, devuelve OBLIGATORIAMENTE {"needsWebSearch":true} y JAMÁS inventes nombres genéricos. Si NO existe en PlayStation devuelve {"notOnPlayStation":true}.
 
 JSON compacto obligatorio:
@@ -1064,7 +1070,8 @@ JSON compacto obligatorio:
       "grade": "platinum",
       "requirement": "Descripción oficial corta.",
       "howTo": "Consejo breve de 1-2 frases para lograrlo.",
-      "tags": ["Perdible"]
+      "tags": ["Perdible"],
+      "dlcGroup": null
     }
   ]
 }`;
@@ -1154,7 +1161,8 @@ Devuelve ÚNICAMENTE los siguientes ${batchLimit} trofeos que FALTAN en este JSO
       "grade": "bronze",
       "requirement": "Descripción oficial corta.",
       "howTo": "Consejo breve de 1-2 frases para lograrlo.",
-      "tags": []
+      "tags": ["Perdible"],
+      "dlcGroup": null
     }
   ]
 }`;

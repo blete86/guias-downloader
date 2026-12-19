@@ -1,3 +1,4 @@
+import { recordApiKeyMutationTimestamp } from "./appLogger";
 /**
  * Integración con SteamGridDB API v2 + optimizador CORS/CORP para miniaturas e imágenes de cdn2.steamgriddb.com.
  * IMPORTANTE: La API Key NUNCA se guarda en el código fuente; vive únicamente en localStorage del navegador.
@@ -17,6 +18,7 @@ export function getSteamGridDbApiKey() {
 }
 
 export function setSteamGridDbApiKey(key) {
+  recordApiKeyMutationTimestamp("sgdb");
   try {
     const clean = (key || "").trim();
     if (clean) localStorage.setItem(SGDB_LOCAL_STORAGE_KEY, clean);

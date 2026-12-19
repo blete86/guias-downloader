@@ -27,13 +27,14 @@ import { normalize } from "./utils";
 
 export function buildSingleGameRequestTemplate(prefillName = "") {
   return {
-    _instrucciones_para_ia:
-      "PLANTILLA DE SOLICITUD INDIVIDUAL PARA GUÍAS DOWNLOADER (v31): Al recibir este archivo relleno por el usuario, genera y devuélvele un archivo JSON válido con schema 'guias-downloader-manual-ficha-v1' (mode: 'single') que contenga todos los datos reales verificados del juego indicado en 'solicitud.nombre_juego': title, english_title, platform, developer, publisher, release, cover_art (URL vertical HD), metacritic_score (número 0-100), metacritic_link, hltb ({ main, main_extra, completionist } en horas numéricas), youtube_url (enlace YouTube gameplay español real), screenshots (array de hasta 9 URLs horizontales 16:9 reales in-game, sin miniaturas de YouTube), y trophiesData ({ consoleBadge: 'PS5'|'PS4', specs: { hours, difficulty, minPlaythroughs, onlineTrophies, missableTrophies, difficultyAffects, cheatsAffect, requiresPsPlus }, trophies: [lista oficial completa de Sony PSN España en castellano con name, enName, grade ('platinum'|'gold'|'silver'|'bronze'), iconUrl (PNG oficial de PSN si disponible o null), requirement (descripción oficial exacta), howTo (explicación clara de cómo lograrlo), tags (['Perdible'|'Online'|'Historia'])] }).",
-    schema: "guias-downloader-solicitud-ia-v1",
+    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo para alimentar su app PWA 'Guías Downloader'. NO pidas aclaraciones ni expliques el código. Busca información real y verificada en internet (si el juego aún no se ha lanzado o no tiene lista oficial confirmada de trofeos, indícalo claramente en 'notas_verificacion' y NUNCA inventes nombres de trofeos ni URLs falsas; usa null cuando no exista dato real). MUY IMPORTANTE SOBRE TROFEOS PERDIBLES Y DLCs:\n1) TROFEOS PERDIBLES: Verifica cuidadosamente qué trofeos son PERDIBLES (missable: aquellos que pueden perderse en una partida si avanzas en la historia o tomas una decisión sin cumplirlos antes). A TODO trofeo perdible DEBES añadirle obligatoriamente la etiqueta exacta \"Perdible\" dentro de su array \"tags\" (ej. \"tags\": [\"Perdible\"]) e indicar el número total de trofeos perdibles del juego base en \"specs.missableTrophies\".\n2) TROFEOS DE DLC / EXPANSIONES: Incluye todos los trofeos del juego base con \"dlcGroup\": null. Si el juego cuenta con expansiones o DLCs con trofeos adicionales en PlayStation, inclúyelos también al final poniendo en \"dlcGroup\" el nombre oficial exacto de cada DLC (ej. \"dlcGroup\": \"Blood and Wine\" o \"dlcGroup\": \"Phantom Liberty\") para que la app agrupe cada DLC por separado con su nombre.\nDevuelve SIEMPRE un archivo .JSON descargable (o bloque JSON limpio) con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"mode\": \"single\",\n  \"notas_verificacion\": \"...\",\n  \"game\": {\n    \"title\": \"Título en español\",\n    \"english_title\": \"Official English Title\",\n    \"platform\": \"PS5, Xbox Series X/S, PC\",\n    \"developer\": \"Estudio desarrollador\",\n    \"publisher\": \"Editora / Distribuidora\",\n    \"release\": \"Fecha oficial o estado\",\n    \"cover_art\": \"https://... (URL HTTPS real vertical HD verificada, o null)\",\n    \"metacritic_score\": null,\n    \"metacritic_link\": null,\n    \"hltb\": { \"main\": null, \"main_extra\": null, \"completionist\": null },\n    \"youtube_url\": \"https://... (URL real de gameplay en español, o null)\",\n    \"screenshots\": [\"https://... (hasta 9 URLs HTTPS horizontales 16:9 reales in-game, sin ytimg.com)\"],\n    \"trophiesData\": {\n      \"consoleBadge\": \"PS5\",\n      \"specs\": {\n        \"hours\": \"--\",\n        \"difficulty\": \"--\",\n        \"minPlaythroughs\": \"--\",\n        \"onlineTrophies\": \"--\",\n        \"missableTrophies\": \"--\",\n        \"difficultyAffects\": \"--\",\n        \"cheatsAffect\": \"--\",\n        \"requiresPsPlus\": \"--\"\n      },\n      \"trophies\": [\n        {\n          \"name\": \"Nombre oficial en Sony PSN España\",\n          \"enName\": \"Official English PSN name\",\n          \"grade\": \"platinum|gold|silver|bronze\",\n          \"iconUrl\": null,\n          \"requirement\": \"Descripción oficial exacta\",\n          \"howTo\": \"Explicación clara de cómo lograrlo (avisa al inicio si es perdible)\",\n          \"tags\": [\"Perdible\"|\"Online\"|\"Historia\"],\n          \"dlcGroup\": null\n        }\n      ]\n    }\n  }\n}\nReglas para 'specs': usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0'), nunca booleanos.",
+    schema: "guias-downloader-solicitud-ia-v3",
     modo: "individual",
     solicitud: {
       nombre_juego: prefillName || "ESCRIBE_AQUI_EL_NOMBRE_DEL_JUEGO",
       plataforma_preferida: "PS5",
+      incluir_dlcs_si_existen: true,
+      detectar_trofeos_perdibles: true,
       notas_opcionales: "",
     },
   };
@@ -41,11 +42,12 @@ export function buildSingleGameRequestTemplate(prefillName = "") {
 
 export function buildBatchGamesRequestTemplate() {
   return {
-    _instrucciones_para_ia:
-      "PLANTILLA DE SOLICITUD MÚLTIPLE (LISTADO) PARA GUÍAS DOWNLOADER (v31): Al recibir este archivo con la lista de juegos en 'lista_juegos', genera y devuélvele un único archivo JSON válido con schema 'guias-downloader-manual-ficha-v1' y mode: 'batch', incluyendo el array 'games': [ ... ] con un objeto completo e individual por cada juego pedido. Cada objeto dentro de 'games' debe incluir: title, english_title, platform, developer, publisher, release, cover_art (URL vertical HD), metacritic_score (número), metacritic_link, hltb ({ main, main_extra, completionist }), youtube_url (enlace gameplay español), screenshots (hasta 9 URLs horizontales in-game reales sin miniaturas de YouTube), y trophiesData ({ consoleBadge, specs (las 8 filas del Platino), trophies (lista oficial Sony PSN España con name, grade, iconUrl, requirement, howTo, tags) }). La app creará o actualizará cada juego individualmente y lo marcará en Favoritos.",
-    schema: "guias-downloader-solicitud-ia-v1",
+    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). MUY IMPORTANTE SOBRE TROFEOS PERDIBLES Y DLCs:\n1) TROFEOS PERDIBLES: Detecta todos los trofeos perdibles (missable) de cada juego y añádeles obligatoriamente \"Perdible\" en su array \"tags\" (\"tags\": [\"Perdible\"]), indicando también el total en \"specs.missableTrophies\".\n2) TROFEOS DE DLC: Pon \"dlcGroup\": null en todos los trofeos del juego base; si el juego tiene DLCs/expansiones con trofeos, inclúyelos al final indicando en \"dlcGroup\" el nombre oficial exacto de cada DLC para que la app los separe y agrupe por DLC.\nDevuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual, incluyendo tags:['Perdible'] y dlcGroup */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze').",
+    schema: "guias-downloader-solicitud-ia-v3",
     modo: "listado_multiple",
     plataforma_por_defecto: "PS5",
+    incluir_dlcs_si_existen: true,
+    detectar_trofeos_perdibles: true,
     lista_juegos: [
       "ESCRIBE_AQUI_JUEGO_1",
       "ESCRIBE_AQUI_JUEGO_2",
@@ -346,17 +348,43 @@ export async function applyManualGamesJsonPayload(
           const name = String(tr?.name || "").trim();
           if (!name) return null;
           const icon = tr?.iconUrl && /^https?:\/\//i.test(String(tr.iconUrl).trim()) ? String(tr.iconUrl).trim() : null;
+          const reqStr = String(tr?.requirement || tr?.description || "").trim();
+          const howToStr = String(tr?.howTo || tr?.guide || "").trim();
+          const rawTags = Array.isArray(tr?.tags) ? tr.tags.map((x) => String(x || "").trim()).filter(Boolean) : [];
+          const normTags = [];
+          const isMissable =
+            Boolean(tr?.missable || tr?.perdible || tr?.isMissable) ||
+            rawTags.some((tg) => /perdible|missable/i.test(tg)) ||
+            (/\b(?:trofeo\s+perdible|perdible|missable)\b/i.test(`${reqStr} ${howToStr}`) &&
+              !/\b(?:no\s+es\s+perdible|imposible\s+de\s+perder|sin\s+trofeos?\s+perdibles?|not\s+missable|unmissable)\b/i.test(
+                `${reqStr} ${howToStr}`,
+              ));
+          if (isMissable) normTags.push("Perdible");
+          if (rawTags.some((tg) => /online|multijugador|multiplayer/i.test(tg))) normTags.push("Online");
+          if (!isMissable && rawTags.some((tg) => /historia|story/i.test(tg))) normTags.push("Historia");
+
+          const rawDlc = tr?.dlcGroup ?? tr?.dlc ?? tr?.expansion ?? null;
+          const cleanDlc =
+            rawDlc &&
+            typeof rawDlc === "string" &&
+            rawDlc.trim() &&
+            !/^(?:base|juego\s+base|base\s+game|main\s+game|principal|none|null)$/i.test(rawDlc.trim())
+              ? rawDlc.trim()
+              : null;
+
           return {
             id: `${toCleanSlug(name).slice(0, 44)}-${tIdx + 1}`,
             name,
             enName: String(tr?.enName || "").trim(),
             grade: normalizeManualGrade(tr?.grade, tIdx),
             iconUrl: icon,
-            requirement: String(tr?.requirement || tr?.description || "").trim(),
-            howTo: String(tr?.howTo || tr?.guide || "").trim(),
-            howToSource: tr?.howToSource || (String(tr?.howTo || tr?.guide || "").trim() ? "guide" : null),
+            iconLocked: Boolean(icon),
+            requirement: reqStr,
+            howTo: howToStr,
+            howToSource: tr?.howToSource || (howToStr ? "guide" : null),
             detailUrl: tr?.detailUrl || null,
-            tags: Array.isArray(tr?.tags) ? tr.tags.filter(Boolean) : [],
+            tags: normTags,
+            dlcGroup: cleanDlc,
           };
         })
         .filter(Boolean);
@@ -368,7 +396,13 @@ export async function applyManualGamesJsonPayload(
           difficulty: String(rawSpecs.difficulty || prevTr?.data?.specs?.difficulty || "--"),
           minPlaythroughs: String(rawSpecs.minPlaythroughs || prevTr?.data?.specs?.minPlaythroughs || "--"),
           onlineTrophies: String(rawSpecs.onlineTrophies ?? prevTr?.data?.specs?.onlineTrophies ?? "--"),
-          missableTrophies: String(rawSpecs.missableTrophies ?? prevTr?.data?.specs?.missableTrophies ?? "--"),
+          missableTrophies: String(
+            rawSpecs.missableTrophies && rawSpecs.missableTrophies !== "--"
+              ? rawSpecs.missableTrophies
+              : prevTr?.data?.specs?.missableTrophies && prevTr.data.specs.missableTrophies !== "--"
+                ? prevTr.data.specs.missableTrophies
+                : String(formattedList.filter((t) => !t.dlcGroup && t.tags?.includes("Perdible")).length),
+          ),
           difficultyAffects: String(rawSpecs.difficultyAffects || prevTr?.data?.specs?.difficultyAffects || "--"),
           cheatsAffect: String(rawSpecs.cheatsAffect || prevTr?.data?.specs?.cheatsAffect || "--"),
           requiresPsPlus: String(rawSpecs.requiresPsPlus || prevTr?.data?.specs?.requiresPsPlus || "--"),

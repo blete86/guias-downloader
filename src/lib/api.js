@@ -59,6 +59,7 @@ export {
 };
 import { fetchText, hasMojibake, resetProxyCooldowns } from "./http";
 import { getManualAiOnlyMode } from "./geminiAi";
+import { learnFromUserIconSelection } from "./appLogger";
 import { scheduleAutoCloudSync } from "./cloudSync";
 import { fetchSectionHtmlCached, fetchSectionPlainTextOnly, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
@@ -1278,15 +1279,85 @@ export async function getGuidesCatalogSyncMeta() {
   };
 }
 
-export async function enrichCachedTrophiesIconsInBackground(game, currentTrophiesData) {
-  if (!game?.url || !currentTrophiesData?.trophies?.length) return null;
-  if (currentTrophiesData.iconsResolved) return null;
-  try {
-    const updated = await resolvePlayStationTrophyIconsInBackground(game, currentTrophiesData);
-    if (updated) {
-      await saveCachedTrophies(game.url, updated);
-      return updated;
+async function bakeManualIconToPermanentDataUrl(rawUrl, targetSize = 112) {
+  if (!rawUrl || typeof rawUrl !== "string") return rawUrl;
+  const clean = rawUrl.trim();
+  if (!clean || clean.startsWith("data:image/")) return clean;
+  if (typeof document === "undefined") return clean;
+
+  const tryUrls = [
+    `https://wsrv.nl/?url=${encodeURIComponent(clean)}&w=${targetSize}&h=${targetSize}&fit=cover&output=webp&q=90`,
+    `https://i0.wp.com/${clean.replace(/^https?:\/\//i, "")}?w=${targetSize}`,
+    clean,
+  ];
+
+  for (const candidateUrl of tryUrls) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4500);
+      const res = await fetch(candidateUrl, { signal: ctrl.signal, credentials: "omit" });
+      clearTimeout(timer);
+      if (!res.ok) continue;
+      const blob = await res.blob();
+      if (!blob || blob.size < 40) continue;
+
+      const bmp = await createImageBitmap(blob);
+      const canvas = document.createElement("canvas");
+      canvas.width = targetSize;
+      canvas.height = targetSize;
+      const ctx = canvas.getContext("2d");
+      const scale = Math.max(targetSize / bmp.width, targetSize / bmp.height);
+      const dw = bmp.width * scale;
+      const dh = bmp.height * scale;
+      ctx.clearRect(0, 0, targetSize, targetSize);
+      ctx.drawImage(bmp, (targetSize - dw) / 2, (targetSize - dh) / 2, dw, dh);
+      bmp.close();
+
+      const webpData = canvas.toDataURL("image/webp", 0.88);
+      if (webpData && webpData.startsWith("data:image/")) return webpData;
+      const pngData = canvas.toDataURL("image/png");
+      if (pngData && pngData.startsWith("data:image/")) return pngData;
+    } catch {
+      // probar siguiente pasarela
     }
+  }
+  return clean;
+}
+
+export async function enrichCachedTrophiesIconsInBackground(game, currentTrophiesData) {
+  if (!game?.url) return null;
+  const freshRec = await getCachedTrophies(game.url).catch(() => null);
+  const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  if (!baseData?.trophies?.length || baseData.iconsResolved) return null;
+
+  try {
+    const resolved = await resolvePlayStationTrophyIconsInBackground(game, baseData);
+    if (!resolved) return null;
+
+    const latestRec = await getCachedTrophies(game.url).catch(() => null);
+    const latestBase = latestRec?.data?.trophies?.length ? latestRec.data : baseData;
+    const resolvedById = new Map(resolved.trophies.map((t) => [t.id, t]));
+
+    let changed = false;
+    const safeMerged = latestBase.trophies.map((lt) => {
+      if (lt.iconLocked || lt.iconUrl) return lt;
+      const cand = resolvedById.get(lt.id);
+      if (cand?.iconUrl) {
+        changed = true;
+        return { ...lt, iconUrl: cand.iconUrl };
+      }
+      return lt;
+    });
+
+    if (!changed) return latestBase;
+
+    const finalData = {
+      ...latestBase,
+      trophies: safeMerged,
+      iconsResolved: safeMerged.every((t) => Boolean(t.iconUrl)),
+    };
+    await saveCachedTrophies(game.url, finalData);
+    return finalData;
   } catch {
     // silencioso en segundo plano
   }
@@ -1294,34 +1365,72 @@ export async function enrichCachedTrophiesIconsInBackground(game, currentTrophie
 }
 
 export async function reviewMissingTrophyIconsInteractive(game, currentTrophiesData, { customSourceUrl = "" } = {}) {
-  if (!game?.url || !currentTrophiesData?.trophies?.length) {
+  if (!game?.url) {
     return { updatedData: currentTrophiesData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
   }
-  const res = await resolvePlayStationTrophyIconsWithReview(game, currentTrophiesData, {
+  const freshRec = await getCachedTrophies(game.url).catch(() => null);
+  const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  if (!baseData?.trophies?.length) {
+    return { updatedData: baseData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
+  }
+
+  const res = await resolvePlayStationTrophyIconsWithReview(game, baseData, {
     interactiveReview: true,
     customSourceUrl,
   });
   if (res.autoMatchedCount > 0 && res.updatedData) {
     await saveCachedTrophies(game.url, res.updatedData);
+    const savedRec = await getCachedTrophies(game.url).catch(() => null);
+    if (savedRec?.data) res.updatedData = savedRec.data;
     scheduleAutoCloudSync();
   }
   return res;
 }
 
-export async function saveSingleTrophyIconChoice(gameUrl, currentTrophiesData, trophyId, chosenIconUrl) {
-  if (!gameUrl || !currentTrophiesData?.trophies?.length || !trophyId) return currentTrophiesData;
-  const cleanIcon = String(chosenIconUrl || "").trim() || null;
-  const nextTrophies = currentTrophiesData.trophies.map((t) =>
-    t.id === trophyId ? { ...t, iconUrl: cleanIcon } : t,
-  );
+export async function saveSingleTrophyIconChoice(
+  gameUrl,
+  currentTrophiesData,
+  trophyId,
+  chosenIconUrl,
+  { chosenCandidate = null } = {},
+) {
+  if (!gameUrl || !trophyId) return currentTrophiesData;
+  const freshRec = await getCachedTrophies(gameUrl).catch(() => null);
+  const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  if (!baseData?.trophies?.length) return currentTrophiesData;
+
+  const rawCleanIcon = String(chosenIconUrl || "").trim() || null;
+  const cleanIcon = rawCleanIcon ? await bakeManualIconToPermanentDataUrl(rawCleanIcon, 112) : null;
+  const nowTs = Date.now();
+  let targetTrophy = null;
+
+  const nextTrophies = baseData.trophies.map((t) => {
+    if (t.id === trophyId) {
+      targetTrophy = t;
+      return {
+        ...t,
+        iconUrl: cleanIcon,
+        iconSourceUrl: rawCleanIcon || null,
+        iconLocked: Boolean(cleanIcon),
+        iconUpdatedTs: nowTs,
+      };
+    }
+    return t;
+  });
+
+  if (targetTrophy && cleanIcon) {
+    learnFromUserIconSelection(targetTrophy, chosenCandidate, rawCleanIcon || cleanIcon);
+  }
+
   const nextData = {
-    ...currentTrophiesData,
+    ...baseData,
     trophies: nextTrophies,
     iconsResolved: nextTrophies.every((t) => Boolean(t.iconUrl)),
   };
-  await saveCachedTrophies(gameUrl, nextData);
+  await saveCachedTrophies(gameUrl, nextData, { explicitManualTrophyId: trophyId });
+  const verifiedRec = await getCachedTrophies(gameUrl).catch(() => null);
   scheduleAutoCloudSync();
-  return nextData;
+  return verifiedRec?.data || nextData;
 }
 
 export async function applyCustomTrophies(game, customInput) {

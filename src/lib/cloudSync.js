@@ -11,6 +11,13 @@ import { applyVaultDatabaseSnapshot, exportVaultDatabaseSnapshot } from "./db";
 import { getCustomProxy } from "./http";
 import { getSteamGridDbApiKey, setSteamGridDbApiKey } from "./steamGridDb";
 import {
+  loadApiKeyTimestamps,
+  loadLearnedIconBrain,
+  mergeLearnedIconBrains,
+  saveApiKeyTimestamps,
+  saveLearnedIconBrain,
+} from "./appLogger";
+import {
   getGeminiApiKey,
   getGroqApiKey,
   getMistralApiKey,
@@ -266,6 +273,7 @@ async function buildLocalSnapshot(includeApis = true) {
     exportedAt: Date.now(),
     ...dbSnap,
   };
+  payload.iconBrain = loadLearnedIconBrain();
   if (includeApis) {
     payload.apis = {
       sgdb: getSteamGridDbApiKey(),
@@ -274,6 +282,7 @@ async function buildLocalSnapshot(includeApis = true) {
       mistral: getMistralApiKey(),
       nvidia: getNvidiaApiKey(),
       preferredAi: getPreferredAiProvider(),
+      timestamps: loadApiKeyTimestamps(),
     };
   }
   return payload;
@@ -404,6 +413,76 @@ function mergeGameFicha(loc, rem) {
   };
 }
 
+function normTrophyKeySimple(str = "") {
+  return String(str || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function mergeTrophyRecordEntry(locRec, remRec) {
+  if (locRec && !remRec) return locRec;
+  if (!locRec && remRec) return remRec;
+
+  const locTs = Number(locRec.cached_ts) || toTimestamp(locRec, "cached_at");
+  const remTs = Number(remRec.cached_ts) || toTimestamp(remRec, "cached_at");
+  const newerRec = remTs > locTs ? remRec : locRec;
+  const olderRec = newerRec === remRec ? locRec : remRec;
+
+  const newerList = newerRec?.data?.trophies || [];
+  const olderList = olderRec?.data?.trophies || [];
+  if (!newerList.length) return olderRec;
+
+  const olderByKey = new Map();
+  for (const ot of olderList) {
+    const k = ot?.id || normTrophyKeySimple(ot?.name);
+    if (k) olderByKey.set(k, ot);
+    const nk = normTrophyKeySimple(ot?.name);
+    if (nk && !olderByKey.has(nk)) olderByKey.set(nk, ot);
+  }
+
+  const mergedList = newerList.map((nt) => {
+    const matchOld = olderByKey.get(nt?.id) || olderByKey.get(normTrophyKeySimple(nt?.name));
+    if (!matchOld) return nt;
+
+    if (nt.iconLocked && matchOld.iconLocked) {
+      const nIconTs = Number(nt.iconUpdatedTs) || (newerRec === remRec ? remTs : locTs);
+      const oIconTs = Number(matchOld.iconUpdatedTs) || (olderRec === remRec ? remTs : locTs);
+      return oIconTs > nIconTs
+        ? { ...nt, iconUrl: matchOld.iconUrl, iconSourceUrl: matchOld.iconSourceUrl || null, iconLocked: true, iconUpdatedTs: oIconTs }
+        : nt;
+    }
+    if (matchOld.iconLocked && matchOld.iconUrl && !nt.iconLocked) {
+      return {
+        ...nt,
+        iconUrl: matchOld.iconUrl,
+        iconSourceUrl: matchOld.iconSourceUrl || null,
+        iconLocked: true,
+        iconUpdatedTs: matchOld.iconUpdatedTs || Date.now(),
+      };
+    }
+    if (!nt.iconUrl && matchOld.iconUrl) {
+      return { ...nt, iconUrl: matchOld.iconUrl, iconSourceUrl: matchOld.iconSourceUrl || null, iconLocked: Boolean(matchOld.iconLocked) };
+    }
+    return nt;
+  });
+
+  const mergedTs = Math.max(locTs, remTs);
+  return {
+    ...olderRec,
+    ...newerRec,
+    cached_ts: mergedTs,
+    cached_at: new Date(mergedTs).toISOString(),
+    data: {
+      ...(olderRec.data || {}),
+      ...(newerRec.data || {}),
+      trophies: mergedList,
+      iconsResolved: mergedList.length > 0 && mergedList.every((t) => Boolean(t.iconUrl)),
+    },
+  };
+}
+
 export function smartMergeSnapshots(localSnap, remoteSnap) {
   const mergedPlayTombs = { ...(remoteSnap.tombstones?.playing || {}) };
   for (const [u, ts] of Object.entries(localSnap.tombstones?.playing || {})) {
@@ -517,19 +596,42 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
     mergedGames[url] = mergeGameFicha(localSnap.games?.[url], remoteSnap.games?.[url]);
   }
 
-  const mergedTrophies = {
-    ...(remoteSnap.trophies || {}),
-    ...(localSnap.trophies || {}),
+  const allTrophyUrls = new Set([
+    ...Object.keys(remoteSnap.trophies || {}),
+    ...Object.keys(localSnap.trophies || {}),
+  ]);
+  const mergedTrophies = {};
+  for (const url of allTrophyUrls) {
+    mergedTrophies[url] = mergeTrophyRecordEntry(localSnap.trophies?.[url], remoteSnap.trophies?.[url]);
+  }
+
+  const locApiTs = localSnap.apis?.timestamps || {};
+  const remApiTs = remoteSnap.apis?.timestamps || {};
+  const mergedApiTs = { ...remApiTs };
+  const resolveApiField = (field, fallback = "") => {
+    const lTs = Number(locApiTs[field]) || 0;
+    const rTs = Number(remApiTs[field]) || 0;
+    const lVal = localSnap.apis?.[field];
+    const rVal = remoteSnap.apis?.[field];
+    if (lTs > 0 || rTs > 0) {
+      mergedApiTs[field] = Math.max(lTs, rTs);
+      if (lTs >= rTs) return lVal !== undefined ? lVal : (rVal ?? fallback);
+      return rVal !== undefined ? rVal : (lVal ?? fallback);
+    }
+    return lVal || rVal || fallback;
   };
 
   const mergedApis = {
-    sgdb: localSnap.apis?.sgdb || remoteSnap.apis?.sgdb || "",
-    gemini: localSnap.apis?.gemini || remoteSnap.apis?.gemini || "",
-    groq: localSnap.apis?.groq || remoteSnap.apis?.groq || "",
-    mistral: localSnap.apis?.mistral || remoteSnap.apis?.mistral || "",
-    nvidia: localSnap.apis?.nvidia || remoteSnap.apis?.nvidia || "",
-    preferredAi: localSnap.apis?.preferredAi || remoteSnap.apis?.preferredAi || "auto",
+    sgdb: resolveApiField("sgdb", ""),
+    gemini: resolveApiField("gemini", ""),
+    groq: resolveApiField("groq", ""),
+    mistral: resolveApiField("mistral", ""),
+    nvidia: resolveApiField("nvidia", ""),
+    preferredAi: resolveApiField("preferredAi", "auto"),
+    timestamps: mergedApiTs,
   };
+
+  const mergedIconBrain = mergeLearnedIconBrains(localSnap.iconBrain, remoteSnap.iconBrain);
 
   return {
     mergedPayload: {
@@ -547,6 +649,7 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
         recents: mergedRecTombs,
       },
       apis: mergedApis,
+      iconBrain: mergedIconBrain,
     },
     stats: {
       totalPlaying: Object.keys(mergedPlaying).length,
@@ -617,15 +720,43 @@ export async function diagnoseCloudVault(overrideCreds = null) {
 async function applyPayloadAndRefreshUi(payload, includeApis, { replaceAll = false } = {}) {
   const { missingPlayingGames } = await applyVaultDatabaseSnapshot(payload, { replaceAll });
 
+  if (payload.iconBrain) {
+    const mergedBrain = mergeLearnedIconBrains(loadLearnedIconBrain(), payload.iconBrain);
+    saveLearnedIconBrain(mergedBrain);
+  }
+
   if (includeApis && payload.apis) {
-    if (payload.apis.sgdb && !getSteamGridDbApiKey()) setSteamGridDbApiKey(payload.apis.sgdb);
-    if (payload.apis.gemini && !getGeminiApiKey()) setGeminiApiKey(payload.apis.gemini);
-    if (payload.apis.groq && !getGroqApiKey()) setGroqApiKey(payload.apis.groq);
-    if (payload.apis.mistral && !getMistralApiKey()) setMistralApiKey(payload.apis.mistral);
-    if (payload.apis.nvidia && !getNvidiaApiKey()) setNvidiaApiKey(payload.apis.nvidia);
-    if (payload.apis.preferredAi && getPreferredAiProvider() === "auto") {
-      setPreferredAiProvider(payload.apis.preferredAi);
+    const curTsMap = loadApiKeyTimestamps();
+    const incomingTsMap = payload.apis.timestamps || {};
+    const nextTsMap = { ...curTsMap };
+
+    const syncSingleKey = (field, rawVal, getterFn, setterFn) => {
+      const incTs = Number(incomingTsMap[field]) || 0;
+      const locTs = Number(curTsMap[field]) || 0;
+      if (replaceAll || incTs > locTs) {
+        setterFn(rawVal || "");
+        if (incTs > 0) nextTsMap[field] = incTs;
+      } else if (!locTs && !incTs && rawVal && !getterFn()) {
+        setterFn(rawVal);
+      }
+    };
+
+    syncSingleKey("sgdb", payload.apis.sgdb, getSteamGridDbApiKey, setSteamGridDbApiKey);
+    syncSingleKey("gemini", payload.apis.gemini, getGeminiApiKey, setGeminiApiKey);
+    syncSingleKey("groq", payload.apis.groq, getGroqApiKey, setGroqApiKey);
+    syncSingleKey("mistral", payload.apis.mistral, getMistralApiKey, setMistralApiKey);
+    syncSingleKey("nvidia", payload.apis.nvidia, getNvidiaApiKey, setNvidiaApiKey);
+
+    if (payload.apis.preferredAi) {
+      const incPrefTs = Number(incomingTsMap.preferredAi) || 0;
+      const locPrefTs = Number(curTsMap.preferredAi) || 0;
+      if (replaceAll || incPrefTs > locPrefTs || getPreferredAiProvider() === "auto") {
+        setPreferredAiProvider(payload.apis.preferredAi);
+        if (incPrefTs > 0) nextTsMap.preferredAi = incPrefTs;
+      }
     }
+
+    saveApiKeyTimestamps(nextTsMap);
   }
 
   queryClient.invalidateQueries();

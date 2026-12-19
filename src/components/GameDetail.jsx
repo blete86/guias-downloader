@@ -49,6 +49,7 @@ import CoverPickerModal from "./CoverPickerModal";
 import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { scheduleAutoCloudSync } from "../lib/cloudSync";
+import { notifyAppEvent } from "../lib/appLogger";
 import { cn } from "../lib/utils";
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
@@ -174,6 +175,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
       const updated = await applyCustomGameTitle(game, titleInput.trim(), { useMetacritic: false });
       qc.setQueryData(["game", picked.url], updated);
       setEditingTitle(false);
+      notifyAppEvent(`Título actualizado a «${updated.title}»`, "ok");
     } catch (err) {
       setTitleFeedback(apiErrorMessage(err));
     } finally {
@@ -363,6 +365,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         },
         { sections: [sectionKey], manualAi },
       );
+      notifyAppEvent(`Apartado actualizado correctamente (${sectionKey}).`, "ok");
     } catch (err) {
       setRefreshError(apiErrorMessage(err));
     } finally {

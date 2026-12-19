@@ -1,3 +1,4 @@
+import { notifyAppEvent } from "../lib/appLogger";
 import { useEffect, useState } from "react";
 import { AlertTriangle, CheckCircle2, Download, Eye, FileStack, FolderArchive, Loader2, Package, RefreshCw } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";

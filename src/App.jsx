@@ -1,12 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Cloud, Download, Gamepad2, Loader2, Settings, X, Zap } from "lucide-react";
+import { ArrowUp, Cloud, Download, Gamepad2, Loader2, Settings, X, Zap } from "lucide-react";
 import SearchBar from "./components/SearchBar";
 import GameDetail from "./components/GameDetail";
 import StorageModal from "./components/StorageModal";
 import PersonalLibrary from "./components/PersonalLibrary";
 import { purgeExpiredPlayingCaches } from "./lib/api";
-import { getCloudSyncStatus, initAutomaticCloudSyncLifecycle, onCloudSyncStateChange, runEncryptedCloudSync } from "./lib/cloudSync";
+import { notifyAppEvent, onAppToastEvent } from "./lib/appLogger";
+import {
+  getCloudSyncStatus,
+  initAutomaticCloudSyncLifecycle,
+  onCloudSyncStateChange,
+  runEncryptedCloudSync,
+} from "./lib/cloudSync";
 import { cn } from "./lib/utils";
 
 export default function App() {
@@ -16,8 +22,13 @@ export default function App() {
   const [installPrompt, setInstallPrompt] = useState(null);
   const [libraryRev, setLibraryRev] = useState(0);
   const [syncStatus, setSyncStatus] = useState(() => getCloudSyncStatus());
+
   const [toast, setToast] = useState(null);
-  const toastTimerRef = useRef(null);
+  const [toastFading, setToastFading] = useState(false);
+  const fadeTimerRef = useRef(null);
+  const closeTimerRef = useRef(null);
+
+  const [showScrollTop, setShowScrollTop] = useState(false);
 
   const selectedRef = useRef(selected);
   const storageOpenRef = useRef(storageOpen);
@@ -28,11 +39,43 @@ export default function App() {
     storageOpenRef.current = storageOpen;
   }, [storageOpen]);
 
-  const showSyncToast = (text, tone = "ok") => {
-    clearTimeout(toastTimerRef.current);
-    setToast({ text, tone });
-    toastTimerRef.current = setTimeout(() => setToast(null), 5500);
+  const dismissToastNow = () => {
+    clearTimeout(fadeTimerRef.current);
+    clearTimeout(closeTimerRef.current);
+    setToastFading(false);
+    setToast(null);
   };
+
+  useEffect(() => {
+    const unsubToast = onAppToastEvent((entry) => {
+      clearTimeout(fadeTimerRef.current);
+      clearTimeout(closeTimerRef.current);
+      setToastFading(false);
+      setToast(entry);
+      fadeTimerRef.current = setTimeout(() => {
+        setToastFading(true);
+      }, 7800);
+      closeTimerRef.current = setTimeout(() => {
+        setToastFading(false);
+        setToast(null);
+      }, 10000);
+    });
+
+    return () => {
+      unsubToast();
+      clearTimeout(fadeTimerRef.current);
+      clearTimeout(closeTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onScroll = () => {
+      setShowScrollTop(window.scrollY > 360);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
 
   useEffect(() => {
     purgeExpiredPlayingCaches().catch(() => {});
@@ -40,11 +83,9 @@ export default function App() {
     const unsub = onCloudSyncStateChange((st) => setSyncStatus(st));
     return () => {
       unsub();
-      clearTimeout(toastTimerRef.current);
     };
   }, []);
 
-  // Gestión del historial para que el botón físico / gesto "Atrás" del móvil vuelva al buscador sin cerrar la app
   useEffect(() => {
     if (!window.history.state || !window.history.state.guiasView) {
       window.history.replaceState({ guiasView: "home" }, "");
@@ -55,7 +96,6 @@ export default function App() {
       if (storageOpenRef.current) {
         setStorageOpen(false);
         setFocusSyncSection(false);
-        // Si estábamos dentro de un juego, mantener la entrada del juego en el historial
         if (selectedRef.current && (!st || st.guiasView !== "game")) {
           window.history.pushState({ guiasView: "game", game: selectedRef.current }, "");
         }
@@ -121,7 +161,7 @@ export default function App() {
     if (syncStatus.syncing) return;
     if (!syncStatus.ready) {
       openSettings(true);
-      showSyncToast(
+      notifyAppEvent(
         "Configura tu Worker, SYNC_SECRET y Contraseña Maestra en el apartado 3 para sincronizar PC ↔ Móvil.",
         "info",
       );
@@ -131,17 +171,81 @@ export default function App() {
     try {
       const msg = await runEncryptedCloudSync("merge");
       setLibraryRev((r) => r + 1);
-      showSyncToast(msg, "ok");
+      notifyAppEvent(msg, "ok");
     } catch (err) {
       if (err?.needsSetup) {
         openSettings(true);
       }
-      showSyncToast(err?.message || "Error al sincronizar con Cloudflare KV.", "err");
+      notifyAppEvent(err?.message || "Error al sincronizar con Cloudflare KV.", "err");
     }
+  };
+
+  const scrollToTopSmooth = () => {
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-clip grid-overlay">
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            key={toast.id}
+            data-testid="top-event-toast"
+            initial={{ opacity: 0, y: -22, scale: 0.97 }}
+            animate={{ opacity: toastFading ? 0.05 : 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -16, scale: 0.97 }}
+            transition={{ duration: toastFading ? 2.1 : 0.24, ease: "easeOut" }}
+            onMouseEnter={() => {
+              if (toastFading) setToastFading(false);
+            }}
+            className={cn(
+              "fixed top-3.5 left-1/2 -translate-x-1/2 z-[120] w-[calc(100%-1.5rem)] max-w-xl overflow-hidden rounded-2xl border px-4 py-3 text-xs sm:text-sm shadow-[0_12px_36px_rgba(0,0,0,0.75)] backdrop-blur-xl",
+              toast.tone === "err"
+                ? "border-rose-500/55 bg-[#19090e]/95 text-rose-100 shadow-[0_0_24px_rgba(244,63,94,0.25)]"
+                : toast.tone === "warn"
+                  ? "border-amber-400/55 bg-[#191206]/95 text-amber-100 shadow-[0_0_24px_rgba(251,191,36,0.22)]"
+                  : toast.tone === "info"
+                    ? "border-indigo-400/55 bg-[#0b1022]/95 text-indigo-100 shadow-[0_0_24px_rgba(99,102,241,0.25)]"
+                    : "border-cyan-400/55 bg-[#06121c]/95 text-cyan-100 shadow-[0_0_26px_rgba(0,240,255,0.25)]",
+            )}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1 leading-relaxed break-words">
+                <span className="mr-2 font-mono2 text-[10px] uppercase tracking-wider opacity-70">
+                  [{toast.time}]
+                </span>
+                <span>{toast.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={dismissToastNow}
+                data-testid="close-top-toast-button"
+                className="shrink-0 rounded-lg p-1 text-slate-300 hover:bg-white/10 hover:text-white transition-colors"
+                aria-label="Cerrar aviso"
+                title="Cerrar aviso"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <motion.div
+              initial={{ width: "100%" }}
+              animate={{ width: "0%" }}
+              transition={{ duration: 10, ease: "linear" }}
+              className={cn(
+                "absolute bottom-0 left-0 h-[2px]",
+                toast.tone === "err"
+                  ? "bg-rose-400"
+                  : toast.tone === "warn"
+                    ? "bg-amber-400"
+                    : toast.tone === "info"
+                      ? "bg-indigo-400"
+                      : "bg-cyan-400",
+              )}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       <header className="sticky top-0 z-40 border-b border-cyan-500/15 bg-[#070a10]/85 backdrop-blur-xl">
         <div className="mx-auto max-w-6xl px-3.5 sm:px-5 py-3 flex items-center justify-between gap-2">
           <button
@@ -173,7 +277,6 @@ export default function App() {
               </button>
             )}
 
-            {/* En móvil muestra únicamente la nube y la bolita de estado; en escritorio incluye el texto Sincronizar */}
             <button
               type="button"
               onClick={handleHeaderQuickSync}
@@ -199,7 +302,7 @@ export default function App() {
               )}
               <span className="hidden sm:inline">{syncStatus.syncing ? "Sincronizando…" : "Sincronizar"}</span>
               {syncStatus.configured && !syncStatus.syncing && (
-                <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+                <span className="h-2 w-2 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
               )}
             </button>
 
@@ -233,7 +336,12 @@ export default function App() {
               transition={{ duration: 0.25 }}
               className="w-full min-w-0"
             >
-              <GameDetail game={selected} syncRev={libraryRev} onBack={goHome} onOpenSettings={() => openSettings(false)} />
+              <GameDetail
+                game={selected}
+                syncRev={libraryRev}
+                onBack={goHome}
+                onOpenSettings={() => openSettings(false)}
+              />
             </motion.div>
           ) : (
             <motion.section
@@ -278,30 +386,21 @@ export default function App() {
       </footer>
 
       <AnimatePresence>
-        {toast && (
-          <motion.div
-            initial={{ opacity: 0, y: 18 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 18 }}
-            className={cn(
-              "fixed bottom-4 right-4 left-4 sm:left-auto sm:max-w-md z-50 flex items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-xs shadow-2xl backdrop-blur-xl",
-              toast.tone === "ok"
-                ? "border-emerald-400/45 bg-[#071512]/95 text-emerald-200"
-                : toast.tone === "err"
-                  ? "border-rose-500/45 bg-[#19090e]/95 text-rose-200"
-                  : "border-indigo-400/45 bg-[#0b1022]/95 text-indigo-200",
-            )}
+        {showScrollTop && (
+          <motion.button
+            type="button"
+            data-testid="scroll-to-top-button"
+            initial={{ opacity: 0, scale: 0.85, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.85, y: 12 }}
+            transition={{ duration: 0.18 }}
+            onClick={scrollToTopSmooth}
+            aria-label="Subir arriba"
+            title="Subir al inicio de la página"
+            className="fixed bottom-6 right-5 sm:bottom-8 sm:right-7 z-40 flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-full border border-cyan-400/55 bg-[#08121e]/90 text-cyan-300 shadow-[0_0_22px_rgba(0,240,255,0.32)] backdrop-blur-md hover:border-cyan-300 hover:bg-cyan-500/25 hover:text-white transition-colors"
           >
-            <span className="leading-relaxed">{toast.text}</span>
-            <button
-              type="button"
-              onClick={() => setToast(null)}
-              className="shrink-0 text-slate-400 hover:text-white"
-              aria-label="Cerrar aviso"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </motion.div>
+            <ArrowUp className="h-5 w-5" />
+          </motion.button>
         )}
       </AnimatePresence>
 
@@ -313,7 +412,7 @@ export default function App() {
           setFocusSyncSection(false);
         }}
         onMemoryChanged={() => setLibraryRev((r) => r + 1)}
-        onSyncMessage={(m) => showSyncToast(m, "ok")}
+        onSyncMessage={(m) => notifyAppEvent(m, "ok")}
       />
     </div>
   );

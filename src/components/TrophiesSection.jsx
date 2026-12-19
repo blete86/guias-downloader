@@ -11,7 +11,9 @@ import {
   ExternalLink,
   Globe,
   Image as ImageIcon,
+  Layers,
   Loader2,
+  Lock,
   Search,
   Sparkles,
   Upload,
@@ -26,6 +28,7 @@ import {
   saveSingleTrophyIconChoice,
 } from "../lib/api";
 import { getManualAiOnlyMode, hasGeminiApiKey } from "../lib/geminiAi";
+import { notifyAppEvent } from "../lib/appLogger";
 import SafeCoverImage from "./SafeCoverImage";
 import { GeminiStarGlyph } from "./Stats";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
@@ -399,7 +402,7 @@ function TrophyItemCard({
             onDragOver={handleIconDragOver}
             onDragLeave={handleIconDragLeave}
             onDrop={handleIconDrop}
-            title="Arrastra aquí un icono desde psn.gg u otra web (o haz clic para elegir/pegar icono)"
+            title={trophy.iconLocked ? "Icono bloqueado manualmente (solo editable a mano)" : "Arrastra aquí un icono o haz clic para asignarlo manualmente"}
             className={cn(
               "group/icon relative h-11 w-11 sm:h-12 sm:w-12 shrink-0 overflow-hidden rounded-xl border bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center transition-all cursor-pointer focus:outline-none",
               isDragOverIcon
@@ -435,9 +438,19 @@ function TrophyItemCard({
                 <Check className="h-4 w-4" />
               </span>
             ) : (
-              <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover/icon:opacity-100">
-                <ImageIcon className="h-3.5 w-3.5 text-cyan-300" />
-              </span>
+              <>
+                {trophy.iconLocked && trophy.iconUrl && (
+                  <span
+                    data-testid="locked-trophy-icon-badge"
+                    className="pointer-events-none absolute bottom-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-slate-950/85 border border-cyan-400/50 text-cyan-300"
+                  >
+                    <Lock className="h-2 w-2" />
+                  </span>
+                )}
+                <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover/icon:opacity-100">
+                  <ImageIcon className="h-3.5 w-3.5 text-cyan-300" />
+                </span>
+              </>
             )}
           </button>
 
@@ -569,11 +582,10 @@ export default function TrophiesSection({
   const [loading, setLoading] = useState(true);
   const [updatingMissing, setUpdatingMissing] = useState(false);
   const [searchingIcons, setSearchingIcons] = useState(false);
-  const [missingNotice, setMissingNotice] = useState(null);
   const [query, setQuery] = useState("");
   const [gradeFilter, setGradeFilter] = useState("all");
 
-  // Ventana Emergente Interactiva de Selección / Arrastrar / Pegar Iconos Reales de PlayStation
+  // Ventana Emergente Interactiva de Selección / Aprendizaje de Iconos Reales de PlayStation
   const [iconReviewOpen, setIconReviewOpen] = useState(false);
   const [iconReviewQueue, setIconReviewQueue] = useState([]);
   const [iconReviewStep, setIconReviewStep] = useState(0);
@@ -594,7 +606,6 @@ export default function TrophiesSection({
     setLoading(true);
     if (isFullReset) setData(null);
     setLoadError(null);
-    setMissingNotice(null);
     setQuery("");
     setGradeFilter("all");
     setIconReviewOpen(false);
@@ -611,7 +622,8 @@ export default function TrophiesSection({
       .then((res) => {
         if (cancelled) return;
         setData(res);
-        if (res && !res.iconsResolved) {
+        // Solo enriquecer en 2.º plano los trofeos que NO tengan icono ni estén bloqueados manualmente
+        if (res && !res.iconsResolved && res.trophies?.some((t) => !t.iconUrl && !t.iconLocked)) {
           enrichCachedTrophiesIconsInBackground(game, res).then((withIcons) => {
             if (!cancelled && withIcons) setData(withIcons);
           });
@@ -631,6 +643,21 @@ export default function TrophiesSection({
     };
   }, [game?.url, fullRefreshRev]);
 
+  // Conjunto en vivo de TODOS los iconos ya asignados a algún trofeo para no volver a ofrecerlos repetidos
+  const usedIconsSet = useMemo(() => {
+    const s = new Set();
+    for (const t of data?.trophies || []) {
+      if (t?.iconUrl) s.add(t.iconUrl);
+      if (t?.iconSourceUrl) s.add(t.iconSourceUrl);
+    }
+    return s;
+  }, [data]);
+
+  const availablePoolIcons = useMemo(
+    () => allPoolIcons.filter((item) => item?.iconUrl && !usedIconsSet.has(item.iconUrl)),
+    [allPoolIcons, usedIconsSet],
+  );
+
   const openInteractiveIconQueue = (queue, poolIcons) => {
     if (!queue?.length) return;
     setIconReviewQueue(queue);
@@ -642,19 +669,30 @@ export default function TrophiesSection({
     setIconReviewOpen(true);
   };
 
-  // Guardar al instante cuando el usuario arrastra y suelta un icono directamente encima de cualquier tarjeta de trofeo!
+  // Arrastrar y soltar directo sobre cualquier tarjeta de trofeo -> bloquea el icono permanentemente!
   const handleDirectCardIconDrop = async (trophyId, extractedIconUrl) => {
     if (!data || !trophyId || !extractedIconUrl) return;
+    const targetName = data.trophies.find((t) => t.id === trophyId)?.name || "trofeo";
     const updated = await saveSingleTrophyIconChoice(game.url, data, trophyId, extractedIconUrl);
     setData(updated);
-    // Si ese trofeo estaba en la cola pendiente, quitarlo también de la cola
-    setIconReviewQueue((prev) => prev.filter((item) => item.trophyId !== trophyId));
+    setIconReviewQueue((prev) =>
+      prev
+        .filter((item) => item.trophyId !== trophyId)
+        .map((item) => ({
+          ...item,
+          suggestions: (item.suggestions || []).filter((s) => s.iconUrl !== extractedIconUrl),
+        })),
+    );
+    notifyAppEvent(`Icono fijado y bloqueado manualmente en «${targetName}».`, "ok");
   };
 
-  // Abrir el editor rápido haciendo clic en el icono de un trofeo concreto (permite arrastrar, pegar Ctrl+V o elegir del catálogo)
+  // Clic sobre el icono de un trofeo concreto para cambiarlo manualmente
   const handleOpenQuickSingleIconEditor = (trophy) => {
     if (!data?.trophies?.length || !trophy) return;
     const idx = data.trophies.findIndex((t) => t.id === trophy.id);
+    const unusedPool = allPoolIcons.filter(
+      (p) => p?.iconUrl && (!usedIconsSet.has(p.iconUrl) || p.iconUrl === trophy.iconSourceUrl || p.iconUrl === trophy.iconUrl),
+    );
     const singleQueueItem = {
       trophyId: trophy.id,
       trophyIndex: idx >= 0 ? idx + 1 : 1,
@@ -662,34 +700,35 @@ export default function TrophiesSection({
       trophyEnName: trophy.enName || "",
       trophyGrade: trophy.grade,
       trophyRequirement: trophy.requirement || "",
-      suggestions: allPoolIcons.slice(0, 6).map((p) => ({
+      dlcGroup: trophy.dlcGroup || null,
+      suggestions: unusedPool.slice(0, 8).map((p) => ({
         name: p.name || "Icono PSN",
+        requirement: p.requirement || "",
         iconUrl: p.iconUrl,
         score: 0.85,
-        reason: "Catálogo detectado de este juego",
+        reason: "Catálogo disponible de este juego",
       })),
     };
     setIconReviewQueue([singleQueueItem]);
     setIconReviewStep(0);
-    setShowFullIconPool(allPoolIcons.length > 0);
-    setManualIconUrlInput(trophy.iconUrl && !trophy.iconUrl.startsWith("data:") ? trophy.iconUrl : "");
-    setSelectedCandidateUrl(trophy.iconUrl || allPoolIcons[0]?.iconUrl || "");
+    setShowFullIconPool(unusedPool.length > 0);
+    setManualIconUrlInput("");
+    setSelectedCandidateUrl(unusedPool[0]?.iconUrl || "");
     setIconReviewOpen(true);
   };
 
-  // Acción 1 (GRATIS, 0 tokens IA): Buscar solo iconos reales (psn.gg, Exophase ES/EN, PSNProfiles, TrofeosPSN) + abrir asistente SIEMPRE si quedan huecos
+  // Acción 1 (GRATIS, 0 tokens IA): Buscar iconos en Exophase ES / LaPS4 / PSN + abrir asistente respetando iconos bloqueados
   const handleManualIconsOnly = async (explicitSourceUrl = "") => {
     if (searchingIcons || updatingMissing || loading || !data?.trophies?.length) return;
     const cleanExplicit = typeof explicitSourceUrl === "string" ? explicitSourceUrl.trim() : "";
     setSearchingIcons(true);
     if (cleanExplicit) setLoadingCustomSource(true);
     setLoadError(null);
-    setMissingNotice(null);
 
     try {
-      const missingBefore = data.trophies.filter((t) => !t.iconUrl).length;
+      const missingBefore = data.trophies.filter((t) => !t.iconUrl && !t.iconLocked).length;
       if (missingBefore === 0 && !cleanExplicit) {
-        setMissingNotice("Todos los trofeos cuentan ya con su icono real asignado. (Haz clic en cualquier icono o arrástrale otro encima si deseas cambiarlo).");
+        notifyAppEvent("Todos los trofeos tienen ya su icono asignado (los manuales están bloqueados).", "info");
         return;
       }
 
@@ -705,26 +744,31 @@ export default function TrophiesSection({
       if (reviewRes.ambiguousQueue?.length > 0) {
         openInteractiveIconQueue(reviewRes.ambiguousQueue, reviewRes.allPoolIcons);
         const foundAnyCandidates = (reviewRes.allPoolIcons?.length || 0) > 0;
-        setMissingNotice(
+        notifyAppEvent(
           foundAnyCandidates
             ? reviewRes.autoMatchedCount > 0
-              ? `Asignados ${reviewRes.autoMatchedCount} iconos exactos. Confirma los ${reviewRes.ambiguousQueue.length} restantes en la ventana (o arrástralos desde psn.gg).`
-              : `Catálogo de ${reviewRes.allPoolIcons.length} iconos cargado. Confirma cada trofeo en la ventana emergente.`
-            : "No se detectó automáticamente la URL del juego en PSN: pega abajo el enlace de psn.gg (ej. https://psn.gg/games/...) o arrastra los iconos directamente encima de cada trofeo.",
+              ? `Asignados ${reviewRes.autoMatchedCount} iconos exactos (Exophase/LaPS4). Confirma los ${reviewRes.ambiguousQueue.length} restantes.`
+              : `Catálogo de ${reviewRes.allPoolIcons.length} iconos cargado. Elige cada icono en la ventana.`
+            : "Pega en la ventana el enlace del juego en Exophase, LaPS4 o psn.gg para extraer todos sus iconos.",
+          foundAnyCandidates ? "ok" : "info",
         );
       } else if (reviewRes.autoMatchedCount > 0) {
-        setMissingNotice(`✅ Completados automáticamente ${reviewRes.autoMatchedCount} iconos oficiales (0 tokens IA).`);
+        notifyAppEvent(`Completados automáticamente ${reviewRes.autoMatchedCount} iconos oficiales en español.`, "ok");
         setIconReviewOpen(false);
+      } else {
+        notifyAppEvent("No quedaron iconos pendientes por asignar.", "info");
       }
     } catch (err) {
-      setLoadError(err?.message || "No se pudieron consultar los iconos en PSN.");
+      const msg = err?.message || "No se pudieron consultar los iconos en PSN.";
+      setLoadError(msg);
+      notifyAppEvent(msg, "err");
     } finally {
       setSearchingIcons(false);
       setLoadingCustomSource(false);
     }
   };
 
-  // Acción 2 (MANUAL CON IA): Buscar o completar trofeos expresamente bajo orden del usuario
+  // Acción 2 (MANUAL CON IA): Buscar o completar trofeos bajo clic expreso
   const handleManualSearchTrophiesAi = async () => {
     if (updatingMissing || searchingIcons || loading) return;
     const isManualFicha = Boolean(data?.manual_override || game?.manual_json_override);
@@ -734,7 +778,6 @@ export default function TrophiesSection({
 
     setUpdatingMissing(true);
     setLoadError(null);
-    setMissingNotice(null);
     const haveCount = data?.trophies?.length || 0;
 
     try {
@@ -751,23 +794,26 @@ export default function TrophiesSection({
         let currentRes = res;
         setData(currentRes);
         const addedCount = Math.max(0, currentRes.trophies.length - haveCount);
-        if (!currentRes.iconsResolved) {
+        if (!currentRes.iconsResolved && currentRes.trophies.some((t) => !t.iconUrl && !t.iconLocked)) {
           const withIcons = await enrichCachedTrophiesIconsInBackground(game, currentRes);
           if (withIcons) {
             currentRes = withIcons;
             setData(currentRes);
           }
         }
-        setMissingNotice(
+        notifyAppEvent(
           addedCount > 0
             ? `Completados +${addedCount} trofeos (${currentRes.trophies.length} en total).`
             : "Lista de trofeos verificada.",
+          "ok",
         );
       } else {
-        setMissingNotice("No se encontraron trofeos oficiales publicados para este título todavía.");
+        notifyAppEvent("No se encontraron trofeos oficiales publicados para este título todavía.", "warn");
       }
     } catch (err) {
-      setLoadError(err?.message || "No se pudo completar la consulta de trofeos.");
+      const msg = err?.message || "No se pudo completar la consulta de trofeos.";
+      setLoadError(msg);
+      notifyAppEvent(msg, "err");
     } finally {
       setUpdatingMissing(false);
     }
@@ -785,11 +831,9 @@ export default function TrophiesSection({
     }
   }, [manualIconsOnlyRev]);
 
-  // Soporte para pegar con Ctrl+V directamente cuando la ventana emergente de icono está abierta!
   useEffect(() => {
     if (!iconReviewOpen) return undefined;
     const onWindowPaste = async (e) => {
-      // Si el foco está escribiendo texto normal en el input de URL de página fuente, dejar que pegue el texto normalmente
       if (e.target?.dataset?.sourceUrlInput === "1") return;
       const extracted = await extractIconFromDataTransfer(e.clipboardData);
       if (extracted) {
@@ -806,10 +850,17 @@ export default function TrophiesSection({
     const res = await fetchAndSaveSingleTrophyHowTo(game, data, trophy);
     if (res?.updatedData) {
       setData(res.updatedData);
+      notifyAppEvent(`Explicación añadida para «${trophy.name}».`, "ok");
     }
   };
 
   const currentReviewItem = iconReviewQueue[iconReviewStep] || null;
+
+  // Filtrar en vivo las sugerencias del paso actual para que NINGÚN icono ya seleccionado aparezca de nuevo!
+  const currentVisibleSuggestions = useMemo(() => {
+    if (!currentReviewItem?.suggestions?.length) return [];
+    return currentReviewItem.suggestions.filter((s) => s?.iconUrl && !usedIconsSet.has(s.iconUrl));
+  }, [currentReviewItem, usedIconsSet]);
 
   const moveReviewStep = (nextIdx) => {
     if (nextIdx >= iconReviewQueue.length) {
@@ -820,7 +871,10 @@ export default function TrophiesSection({
     setIconReviewStep(clamped);
     setShowFullIconPool(false);
     setManualIconUrlInput("");
-    setSelectedCandidateUrl(iconReviewQueue[clamped]?.suggestions?.[0]?.iconUrl || "");
+    const nextSugs = (iconReviewQueue[clamped]?.suggestions || []).filter(
+      (s) => s?.iconUrl && !usedIconsSet.has(s.iconUrl),
+    );
+    setSelectedCandidateUrl(nextSugs[0]?.iconUrl || availablePoolIcons[0]?.iconUrl || "");
   };
 
   const saveAndAdvanceModalIcon = async (explicitUrl = "") => {
@@ -828,23 +882,44 @@ export default function TrophiesSection({
     const chosenUrl = (explicitUrl || manualIconUrlInput.trim() || selectedCandidateUrl || "").trim();
     if (!chosenUrl || (!/^https?:\/\//i.test(chosenUrl) && !chosenUrl.startsWith("data:image/"))) return;
 
+    // Buscar metadatos del candidato elegido para que el cerebro adaptativo aprenda el emparejamiento!
+    const matchedCand =
+      (currentReviewItem.suggestions || []).find((s) => s.iconUrl === chosenUrl) ||
+      allPoolIcons.find((p) => p.iconUrl === chosenUrl) ||
+      null;
+
     setSavingIconChoice(true);
     try {
-      const updated = await saveSingleTrophyIconChoice(game.url, data, currentReviewItem.trophyId, chosenUrl);
+      const updated = await saveSingleTrophyIconChoice(game.url, data, currentReviewItem.trophyId, chosenUrl, {
+        chosenCandidate: matchedCand,
+      });
       setData(updated);
 
-      const remainingQueue = iconReviewQueue.filter((_, idx) => idx !== iconReviewStep);
+      // Eliminar este trofeo de la cola Y quitar `chosenUrl` de todos los siguientes pasos para que jamás vuelva a salir repetido!
+      const nextUsed = new Set(usedIconsSet);
+      nextUsed.add(chosenUrl);
+
+      const remainingQueue = iconReviewQueue
+        .filter((_, idx) => idx !== iconReviewStep)
+        .map((item) => ({
+          ...item,
+          suggestions: (item.suggestions || []).filter((s) => s?.iconUrl && !nextUsed.has(s.iconUrl)),
+        }));
+
       if (remainingQueue.length === 0) {
         setIconReviewQueue([]);
         setIconReviewOpen(false);
-        setMissingNotice("✅ Iconos guardados correctamente en tu memoria local.");
+        notifyAppEvent("Iconos guardados, bloqueados y aprendidos en memoria local.", "ok");
       } else {
         const nextIdx = Math.min(iconReviewStep, remainingQueue.length - 1);
         setIconReviewQueue(remainingQueue);
         setIconReviewStep(nextIdx);
         setShowFullIconPool(false);
         setManualIconUrlInput("");
-        setSelectedCandidateUrl(remainingQueue[nextIdx]?.suggestions?.[0]?.iconUrl || "");
+        const nextAvailPool = allPoolIcons.filter((p) => p?.iconUrl && !nextUsed.has(p.iconUrl));
+        setSelectedCandidateUrl(
+          remainingQueue[nextIdx]?.suggestions?.[0]?.iconUrl || nextAvailPool[0]?.iconUrl || "",
+        );
       }
     } finally {
       setSavingIconChoice(false);
@@ -863,19 +938,55 @@ export default function TrophiesSection({
 
   const completedSet = useMemo(() => new Set(completedTrophies), [completedTrophies]);
 
+  const allTrophiesList = data?.trophies || [];
+  const baseTrophiesAll = useMemo(() => allTrophiesList.filter((t) => !t.dlcGroup), [allTrophiesList]);
+  const dlcTrophiesAll = useMemo(() => allTrophiesList.filter((t) => Boolean(t.dlcGroup)), [allTrophiesList]);
+
   const filteredTrophies = useMemo(() => {
-    const list = data?.trophies || [];
     const term = normalize(query);
     const words = term ? term.split(/\s+/).filter(Boolean) : [];
 
-    return list.filter((t) => {
+    return allTrophiesList.filter((t) => {
+      if (gradeFilter === "dlc" && !t.dlcGroup) return false;
+      if (gradeFilter === "base" && t.dlcGroup) return false;
       if (gradeFilter === "pending" && completedSet.has(t.id)) return false;
-      if (gradeFilter !== "all" && gradeFilter !== "pending" && t.grade !== gradeFilter) return false;
+      if (
+        gradeFilter !== "all" &&
+        gradeFilter !== "pending" &&
+        gradeFilter !== "dlc" &&
+        gradeFilter !== "base" &&
+        t.grade !== gradeFilter
+      ) {
+        return false;
+      }
       if (!words.length) return true;
-      const hay = normalize(`${t.name} ${t.requirement || ""} ${t.howTo || ""} ${(t.tags || []).join(" ")}`);
+      const hay = normalize(
+        `${t.name} ${t.requirement || ""} ${t.howTo || ""} ${(t.tags || []).join(" ")} ${t.dlcGroup || ""}`,
+      );
       return words.every((w) => hay.includes(w));
     });
-  }, [data, query, gradeFilter, completedSet]);
+  }, [allTrophiesList, query, gradeFilter, completedSet]);
+
+  // Separar los trofeos filtrados en Juego Base vs Grupos por nombre de cada DLC
+  const { filteredBaseTrophies, filteredDlcGroups } = useMemo(() => {
+    const base = [];
+    const dlcMap = new Map();
+    for (const t of filteredTrophies) {
+      if (!t.dlcGroup) {
+        base.push(t);
+      } else {
+        const gName = String(t.dlcGroup).trim();
+        if (!dlcMap.has(gName)) dlcMap.set(gName, []);
+        dlcMap.get(gName).push(t);
+      }
+    }
+    const groups = Array.from(dlcMap.entries()).map(([dlcName, items]) => ({
+      dlcName,
+      items,
+      doneInDlc: items.filter((x) => completedSet.has(x.id)).length,
+    }));
+    return { filteredBaseTrophies: base, filteredDlcGroups: groups };
+  }, [filteredTrophies, completedSet]);
 
   if (!loading && !data && !explicitPsConsole && !game?.is_catalog_only) {
     return null;
@@ -883,7 +994,7 @@ export default function TrophiesSection({
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
   const isManualProtected = Boolean(data?.manual_override || game?.manual_json_override);
-  const missingIconsCount = (data?.trophies || []).filter((t) => !t.iconUrl).length;
+  const missingIconsCount = allTrophiesList.filter((t) => !t.iconUrl && !t.iconLocked).length;
 
   const platinumRows = data
     ? [
@@ -898,7 +1009,6 @@ export default function TrophiesSection({
       ]
     : [];
 
-  const allTrophiesList = data?.trophies || [];
   const totalTrophies = allTrophiesList.length;
   const expectedTotal = Number(data?.expectedTotalTrophies) || totalTrophies;
   const doneCount = allTrophiesList.filter((t) => completedSet.has(t.id)).length;
@@ -926,7 +1036,7 @@ export default function TrophiesSection({
             <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
               <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
               {searchingIcons
-                ? "Buscando iconos en psn.gg / PSN…"
+                ? "Buscando iconos en Exophase / LaPS4…"
                 : `Cargando lote (${totalTrophies}/${expectedTotal > totalTrophies ? expectedTotal : "…"})`}
             </span>
           )}
@@ -951,7 +1061,7 @@ export default function TrophiesSection({
               data-testid="trophies-icons-only-button"
               disabled={searchingIcons || updatingMissing}
               onClick={() => handleManualIconsOnly("")}
-              title="Buscar iconos reales en psn.gg / Exophase / PSNProfiles o abrir el asistente interactivo (0 tokens IA)"
+              title="Buscar iconos reales pendientes en Exophase ES / LaPS4 (respeta intactos los iconos puestos a mano)"
               className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20 transition-colors disabled:opacity-55"
             >
               {searchingIcons ? (
@@ -993,19 +1103,6 @@ export default function TrophiesSection({
           )}
         </div>
       </div>
-
-      {data && missingIconsCount > 0 && (
-        <p className="text-[11px] text-slate-400">
-          💡 Puedes <strong className="text-cyan-300">arrastrar cualquier icono directamente desde psn.gg</strong> (u otra web)
-          y soltarlo encima de la copa de cada trofeo, o pulsar <strong className="text-cyan-300">Iconos ({missingIconsCount})</strong> para emparejarlos con el asistente.
-        </p>
-      )}
-
-      {missingNotice && (
-        <p className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300">
-          {missingNotice}
-        </p>
-      )}
 
       {loading && !data ? (
         <div className="panel p-5 flex items-center gap-3 text-sm text-cyan-300">
@@ -1080,7 +1177,7 @@ export default function TrophiesSection({
             </div>
 
             {totalTrophies > 0 && (
-              <div className="text-xs font-mono2 text-emerald-400">
+              <div className="text-xs font-mono2 text-cyan-300">
                 Conseguidos: {doneCount}/{totalTrophies} ({Math.round((doneCount / totalTrophies) * 100)}%)
               </div>
             )}
@@ -1116,7 +1213,7 @@ export default function TrophiesSection({
                     data-testid="trophy-search-input"
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
-                    placeholder="Buscar trofeo por nombre o cómo conseguirlo…"
+                    placeholder="Buscar trofeo por nombre, DLC o cómo conseguirlo…"
                     className="w-full rounded-xl border border-cyan-500/30 bg-[#070a10] pl-10 pr-9 py-2.5 text-base sm:text-sm text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400"
                   />
                   {query && (
@@ -1137,24 +1234,36 @@ export default function TrophiesSection({
                       id: "all",
                       label: `Todos (${totalTrophies}${expectedTotal > totalTrophies ? `/${expectedTotal}` : ""})`,
                     },
+                    ...(dlcTrophiesAll.length > 0
+                      ? [{ id: "base", label: `Juego Base (${baseTrophiesAll.length})` }]
+                      : []),
                     { id: "platinum", label: "Platino", cup: "platinum" },
                     { id: "gold", label: "Oro", cup: "gold" },
                     { id: "silver", label: "Plata", cup: "silver" },
                     { id: "bronze", label: "Bronce", cup: "bronze" },
                     { id: "pending", label: "Pendientes" },
+                    ...(dlcTrophiesAll.length > 0
+                      ? [{ id: "dlc", label: `DLC (${dlcTrophiesAll.length})`, isDlcBtn: true }]
+                      : []),
                   ].map((f) => (
                     <button
                       key={f.id}
                       type="button"
+                      data-testid={`trophy-filter-${f.id}`}
                       onClick={() => setGradeFilter(f.id)}
                       className={cn(
                         "inline-flex items-center gap-1.5 rounded-full border px-2.5 sm:px-3 py-1 text-xs font-semibold transition-colors",
                         gradeFilter === f.id
-                          ? "border-cyan-400 bg-cyan-500/20 text-white"
-                          : "border-cyan-500/20 bg-[#070a10]/60 text-slate-400 hover:text-slate-200",
+                          ? f.isDlcBtn
+                            ? "border-indigo-400 bg-indigo-500/25 text-white"
+                            : "border-cyan-400 bg-cyan-500/20 text-white"
+                          : f.isDlcBtn
+                            ? "border-indigo-400/35 bg-indigo-500/10 text-indigo-200 hover:border-indigo-300"
+                            : "border-cyan-500/20 bg-[#070a10]/60 text-slate-400 hover:text-slate-200",
                       )}
                     >
                       {f.cup && <TrophyCupIcon grade={f.cup} className="h-3.5 w-3.5" />}
+                      {f.isDlcBtn && <Layers className="h-3 w-3 text-indigo-300" />}
                       {f.label}
                     </button>
                   ))}
@@ -1166,20 +1275,74 @@ export default function TrophiesSection({
                   No hay trofeos que coincidan con «{query}» en este filtro.
                 </div>
               ) : (
-                <div className="max-h-[620px] overflow-y-auto overflow-x-hidden space-y-2.5 pr-0.5">
-                  {filteredTrophies.map((t) => (
-                    <TrophyItemCard
-                      key={t.id}
-                      trophy={t}
-                      completed={completedSet.has(t.id)}
-                      sourceLabel="guía verificada"
-                      aiAvailable={aiReady && !isManualProtected}
-                      onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
-                      onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
-                      onDirectIconDrop={handleDirectCardIconDrop}
-                      onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
-                    />
-                  ))}
+                <div className="max-h-[680px] overflow-y-auto overflow-x-hidden space-y-5 pr-0.5">
+                  {/* Trofeos del Juego Base */}
+                  {filteredBaseTrophies.length > 0 && (
+                    <div className="space-y-2.5">
+                      {filteredBaseTrophies.map((t) => (
+                        <TrophyItemCard
+                          key={t.id}
+                          trophy={t}
+                          completed={completedSet.has(t.id)}
+                          sourceLabel="guía verificada"
+                          aiAvailable={aiReady && !isManualProtected}
+                          onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
+                          onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
+                          onDirectIconDrop={handleDirectCardIconDrop}
+                          onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Trofeos de Expansiones / DLCs ligeramente separados y agrupados por el nombre de cada DLC */}
+                  {filteredDlcGroups.length > 0 && (
+                    <div
+                      data-testid="dlc-trophies-groups"
+                      className={cn(
+                        "space-y-5",
+                        filteredBaseTrophies.length > 0 && "border-t border-indigo-400/25 pt-5 mt-5",
+                      )}
+                    >
+                      {filteredDlcGroups.map((grp) => (
+                        <div
+                          key={grp.dlcName}
+                          className="rounded-2xl border border-indigo-400/25 bg-indigo-950/15 p-3 sm:p-4 space-y-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-400/20 pb-2.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="inline-flex items-center gap-1 rounded-md border border-indigo-400/45 bg-indigo-500/20 px-2 py-0.5 text-[10px] font-mono2 font-bold uppercase tracking-wider text-indigo-200">
+                                <Layers className="h-3 w-3 text-indigo-300" />
+                                DLC
+                              </span>
+                              <h3 className="font-heading text-base sm:text-lg font-black uppercase tracking-tight text-white">
+                                {grp.dlcName}
+                              </h3>
+                            </div>
+                            <span className="text-[11px] font-mono2 text-indigo-300">
+                              {grp.doneInDlc}/{grp.items.length} trofeos
+                            </span>
+                          </div>
+
+                          <div className="space-y-2.5">
+                            {grp.items.map((t) => (
+                              <TrophyItemCard
+                                key={t.id}
+                                trophy={t}
+                                completed={completedSet.has(t.id)}
+                                sourceLabel="guía verificada"
+                                aiAvailable={aiReady && !isManualProtected}
+                                onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
+                                onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
+                                onDirectIconDrop={handleDirectCardIconDrop}
+                                onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1187,7 +1350,7 @@ export default function TrophiesSection({
         </>
       )}
 
-      {/* VENTANA EMERGENTE INTERACTIVA PARA CONFIRMAR, ARRASTRAR, PEGAR O IMPORTAR ICONOS DESDE PSN.GG */}
+      {/* VENTANA EMERGENTE INTERACTIVA PARA CONFIRMAR, APRENDER, ARRASTRAR O IMPORTAR ICONOS (EXCLUYENDO YA USADOS) */}
       <Dialog open={iconReviewOpen && Boolean(currentReviewItem)} onOpenChange={setIconReviewOpen}>
         <DialogContent
           className="max-w-2xl max-h-[90vh] overflow-y-auto border-cyan-400/35 bg-[#070b14] p-4 sm:p-6"
@@ -1207,7 +1370,6 @@ export default function TrophiesSection({
 
           {currentReviewItem && (
             <div className="mt-3 space-y-4">
-              {/* Barra para cargar todos los iconos directamente pegando la URL del juego en psn.gg / PSNProfiles / Exophase */}
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1219,7 +1381,7 @@ export default function TrophiesSection({
               >
                 <label className="flex items-center gap-1.5 text-[11px] font-semibold text-cyan-300">
                   <Globe className="h-3.5 w-3.5 text-cyan-400" />
-                  ¿Tienes abierta la página del juego en psn.gg, PSNProfiles o Exophase? Pega su enlace para extraer todos sus iconos:
+                  ¿Tienes el enlace del juego en Exophase ES, LaPS4, PSNProfiles o psn.gg? Pégalo para cargar todos sus iconos:
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -1227,7 +1389,7 @@ export default function TrophiesSection({
                     data-source-url-input="1"
                     value={customSourcePageUrl}
                     onChange={(e) => setCustomSourcePageUrl(e.target.value)}
-                    placeholder="Ej: https://psn.gg/games/grand-theft-auto-vi"
+                    placeholder="Ej: https://www.exophase.com/game/.../trophies/es/ o https://www.laps4.com/trofeos/..."
                     className="min-w-0 flex-1 rounded-lg border border-cyan-500/30 bg-[#05080f] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
                   />
                   <button
@@ -1241,7 +1403,6 @@ export default function TrophiesSection({
                 </div>
               </form>
 
-              {/* Tarjeta del trofeo actual + Zona Drag & Drop directa */}
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -1274,6 +1435,11 @@ export default function TrophiesSection({
                       <span className="text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
                         Trofeo #{currentReviewItem.trophyIndex}
                       </span>
+                      {currentReviewItem.dlcGroup && (
+                        <span className="rounded border border-indigo-400/40 bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-mono2 text-indigo-200">
+                          DLC: {currentReviewItem.dlcGroup}
+                        </span>
+                      )}
                       <h4 className="font-heading text-base font-black text-white">
                         {currentReviewItem.trophyName}
                       </h4>
@@ -1296,31 +1462,30 @@ export default function TrophiesSection({
                 </div>
               </div>
 
-              {/* Sugerencias bilingües ES <-> EN o Catálogo completo */}
-              {allPoolIcons.length > 0 ? (
+              {(currentVisibleSuggestions.length > 0 || availablePoolIcons.length > 0) ? (
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-semibold text-cyan-300">
                       {showFullIconPool
-                        ? `Catálogo completo de iconos detectados (${allPoolIcons.length}):`
-                        : "Iconos candidatos más parecidos (comparando título, requisito ES ↔ EN, cifras y orden):"}
+                        ? `Iconos disponibles sin asignar (${availablePoolIcons.length}):`
+                        : "Iconos candidatos disponibles (los ya usados se ocultan automáticamente):"}
                     </p>
-                    {allPoolIcons.length > (currentReviewItem.suggestions?.length || 0) && (
+                    {availablePoolIcons.length > currentVisibleSuggestions.length && (
                       <button
                         type="button"
                         onClick={() => setShowFullIconPool((v) => !v)}
                         className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline underline-offset-2"
                       >
                         {showFullIconPool
-                          ? "Ver solo los 6 más parecidos"
-                          : `Ver todos los iconos del juego (${allPoolIcons.length})`}
+                          ? "Ver sugerencias más parecidas"
+                          : `Ver todos los disponibles (${availablePoolIcons.length})`}
                       </button>
                     )}
                   </div>
 
-                  {!showFullIconPool ? (
+                  {!showFullIconPool && currentVisibleSuggestions.length > 0 ? (
                     <div className="grid gap-2 sm:grid-cols-2">
-                      {(currentReviewItem.suggestions || []).map((sug) => {
+                      {currentVisibleSuggestions.slice(0, 6).map((sug) => {
                         const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === sug.iconUrl;
                         return (
                           <button
@@ -1356,7 +1521,6 @@ export default function TrophiesSection({
                               <p className="truncate text-[10px] text-cyan-300">{sug.reason}</p>
                               <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-400">
                                 <span>Afinidad: {Math.round((sug.score || 0) * 100)}%</span>
-                                {sug.alreadyUsed && <span className="text-amber-300">· Ya usado</span>}
                               </div>
                             </div>
                             {isPicked && <Check className="h-4 w-4 shrink-0 text-cyan-300" />}
@@ -1366,7 +1530,7 @@ export default function TrophiesSection({
                     </div>
                   ) : (
                     <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-60 overflow-y-auto pr-1">
-                      {allPoolIcons.map((item) => {
+                      {availablePoolIcons.map((item) => {
                         const isPicked = !manualIconUrlInput.trim() && selectedCandidateUrl === item.iconUrl;
                         return (
                           <button
@@ -1401,8 +1565,8 @@ export default function TrophiesSection({
                   )}
                 </div>
               ) : (
-                <p className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-200">
-                  Pega arriba la URL de la página del juego en <strong>psn.gg</strong> para cargar todos sus iconos de golpe, o simplemente arrastra el icono desde <strong>psn.gg</strong> a este recuadro (o directamente encima de cada trofeo en la lista).
+                <p className="rounded-xl border border-cyan-500/25 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-200">
+                  Pega arriba la URL de <strong>Exophase ES</strong>, <strong>LaPS4</strong> o <strong>psn.gg</strong> para extraer los iconos pendientes, o suelta un icono directamente en el recuadro superior.
                 </p>
               )}
 
@@ -1455,7 +1619,7 @@ export default function TrophiesSection({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
                   >
                     {savingIconChoice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                    Aceptar icono
+                    Aceptar y bloquear icono
                   </button>
                 </div>
               </div>

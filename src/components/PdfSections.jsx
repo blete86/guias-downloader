@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Checkbox } from "./ui/checkbox";
 import { apiErrorMessage, fetchPdfBlob, triggerDownload } from "../lib/api";
+import { notifyAppEvent } from "../lib/appLogger";
 import { cn } from "../lib/utils";
 
 function SectionRow({
@@ -39,9 +40,12 @@ function SectionRow({
       const blob = await fetchPdfBlob(item.url, item.filename, false, gameTitle, gameUrl);
       const url = URL.createObjectURL(blob);
       triggerDownload(url, `${item.filename}.pdf`);
+      notifyAppEvent(`PDF descargado: ${item.filename}`, "ok");
       setTimeout(() => URL.revokeObjectURL(url), 30000);
     } catch (err) {
-      setError(apiErrorMessage(err));
+      const errMsg = apiErrorMessage(err);
+      setError(errMsg);
+      notifyAppEvent(`Error al generar PDF (${item.filename}): ${errMsg}`, "err");
     } finally {
       setLoading(false);
     }
@@ -53,7 +57,7 @@ function SectionRow({
       className={cn(
         "flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3 rounded-xl border px-3 sm:px-4 py-2.5 sm:py-3 transition-colors min-w-0 overflow-hidden",
         completed
-          ? "border-emerald-500/40 bg-emerald-500/5"
+          ? "border-sky-400/35 bg-sky-500/[0.07]"
           : checked && !isVideo
             ? "border-cyan-400/50 bg-cyan-500/5"
             : isVideo
@@ -84,10 +88,10 @@ function SectionRow({
             data-testid="section-complete-toggle"
             onClick={() => onToggleCompleted(item.index)}
             title={completed ? "Capítulo completado (clic para desmarcar)" : "Marcar capítulo como leído / completado"}
-            className="shrink-0 text-slate-500 hover:text-emerald-400 transition-colors"
+            className="shrink-0 text-slate-500 hover:text-cyan-400 transition-colors"
           >
             {completed ? (
-              <CheckCircle2 className="h-5 w-5 text-emerald-400" />
+              <CheckCircle2 className="h-5 w-5 text-cyan-400" />
             ) : (
               <Circle className="h-5 w-5" />
             )}
@@ -120,7 +124,7 @@ function SectionRow({
           {(completed || isVideo || isExternalWeb) && (
             <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
               {completed && (
-                <span className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-emerald-300">
+                <span className="shrink-0 rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-cyan-300">
                   Completado
                 </span>
               )}
@@ -254,11 +258,11 @@ export default function PdfSections({
         <div className="panel p-4" data-testid="reading-progress-panel">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className="text-[10px] font-mono2 uppercase tracking-widest text-emerald-400">
+              <p className="text-[10px] font-mono2 uppercase tracking-widest text-cyan-400">
                 Progreso de lectura · Checklist de capítulos
               </p>
               <p className="mt-0.5 text-sm text-slate-200">
-                Has completado <strong className="text-emerald-400">{completedCount}</strong> de{" "}
+                Has completado <strong className="text-cyan-400">{completedCount}</strong> de{" "}
                 <strong>{all.length}</strong> capítulos ({progressPct}%)
               </p>
             </div>
@@ -266,7 +270,7 @@ export default function PdfSections({
               <button
                 type="button"
                 onClick={() => setHideCompleted((h) => !h)}
-                className="rounded-full border border-emerald-500/40 px-3 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/15 transition-colors"
+                className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
               >
                 {hideCompleted ? "Mostrar completados" : "Ocultar completados"}
               </button>
@@ -274,7 +278,7 @@ export default function PdfSections({
           </div>
           <div className="mt-2.5 h-2 rounded-full bg-slate-800 overflow-hidden">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-300"
+              className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-sky-400 to-indigo-400 shadow-[0_0_12px_rgba(34,211,238,0.45)] transition-all duration-300"
               style={{ width: `${progressPct}%` }}
             />
           </div>

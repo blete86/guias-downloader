@@ -19,6 +19,7 @@ import {
   Lock,
   RefreshCw,
   Save,
+  ScrollText,
   Sparkles,
   Stethoscope,
   Trash2,
@@ -74,6 +75,7 @@ import {
   onCloudSyncStateChange,
   runEncryptedCloudSync,
   saveCloudCredentials,
+  scheduleAutoCloudSync,
 } from "../lib/cloudSync";
 import {
   applyManualGamesJsonPayload,
@@ -81,6 +83,12 @@ import {
   buildSingleGameRequestTemplate,
   getPlayingAndFavoritesDropdownList,
 } from "../lib/manualGameImporter";
+import {
+  clearEventLogsHistory,
+  loadLastTwoEventLogs,
+  notifyAppEvent,
+  onAppLogHistoryChange,
+} from "../lib/appLogger";
 import { queryClient } from "../lib/queryClient";
 import { cn } from "../lib/utils";
 
@@ -694,6 +702,25 @@ export default function StorageModal({
   const [showMistralKey, setShowMistralKey] = useState(false);
   const [mistralFeedback, setMistralFeedback] = useState(null);
 
+  const [recentLogs, setRecentLogs] = useState(() => loadLastTwoEventLogs());
+
+  useEffect(() => {
+    const unsub = onAppLogHistoryChange((logs) => setRecentLogs(logs));
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    setSgdbKey(getSteamGridDbApiKey());
+    setGeminiKey(getGeminiApiKey());
+    setGroqKey(getGroqApiKey());
+    setMistralKey(getMistralApiKey());
+    setNvidiaKey(getNvidiaApiKey());
+    setPreferredAi(getPreferredAiProvider());
+    setManualAiOnly(getManualAiOnlyMode());
+    setRecentLogs(loadLastTwoEventLogs());
+  }, [open]);
+
   const [nvidiaKey, setNvidiaKey] = useState(() => getNvidiaApiKey());
   const [showNvidiaKey, setShowNvidiaKey] = useState(false);
   const [nvidiaFeedback, setNvidiaFeedback] = useState(null);
@@ -725,7 +752,19 @@ export default function StorageModal({
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
-  const [msg, setMsg] = useState(null);
+  const [msg, setMsgRaw] = useState(null);
+  const setMsg = (val) => {
+    setMsgRaw(val);
+    if (val && typeof val === "string") {
+      const low = val.toLowerCase();
+      const tone = low.includes("error") || low.includes("falló")
+        ? "err"
+        : low.includes("borrad") || low.includes("eliminad") || low.includes("limpi")
+          ? "warn"
+          : "ok";
+      notifyAppEvent(val, tone);
+    }
+  };
 
   // Estado de Limpieza Selectiva por Categorías
   const [cleanOpts, setCleanOpts] = useState({
@@ -941,8 +980,12 @@ export default function StorageModal({
     const clean = (geminiKey || "").trim();
     setGeminiApiKey(clean);
     setGeminiKey(clean);
+    scheduleAutoCloudSync(900);
     if (!clean) {
-      setGeminiFeedback({ tone: "warn", text: "API Key de Google AI Studio eliminada del almacenamiento local." });
+      onMemoryChanged?.();
+      const warnTxt = "API Key de Google AI Studio eliminada y sincronizada.";
+      setGeminiFeedback({ tone: "warn", text: warnTxt });
+      notifyAppEvent(warnTxt, "warn");
       return;
     }
     setBusy(true);
@@ -968,36 +1011,43 @@ export default function StorageModal({
     setGeminiApiKey("");
     setGeminiKey("");
     onMemoryChanged?.();
-    setGeminiFeedback({ tone: "warn", text: "API Key de Google AI Studio borrada de este navegador." });
+    scheduleAutoCloudSync(900);
+    const warnTxt = "API Key de Google AI Studio borrada y sincronizada.";
+    setGeminiFeedback({ tone: "warn", text: warnTxt });
+    notifyAppEvent(warnTxt, "warn");
   };
 
   const handlePreferredAiChange = (val) => {
     setPreferredAi(val);
     setPreferredAiProvider(val);
+    scheduleAutoCloudSync(1200);
+    notifyAppEvent(`Motor IA preferido cambiado a: ${val}`, "info");
   };
 
   const handleSaveExtraProvider = async (providerId, rawKey, setterFn, storageFn, setFbFn, label) => {
     const clean = (rawKey || "").trim();
     storageFn(clean);
     setterFn(clean);
+    scheduleAutoCloudSync(900);
     if (!clean) {
-      setFbFn({ tone: "warn", text: `API Key de ${label} eliminada del almacenamiento local.` });
+      onMemoryChanged?.();
+      const delMsg = `API Key de ${label} eliminada y sincronizada.`;
+      setFbFn({ tone: "warn", text: delMsg });
+      notifyAppEvent(delMsg, "warn");
       return;
     }
     setBusy(true);
-    setFbFn({ tone: "info", text: `Guardando en local y verificando conexión con ${label}…` });
+    setFbFn({ tone: "info", text: `Guardando y verificando conexión con ${label}…` });
     try {
       const modelUsed = await verifyProviderApiKey(providerId, clean);
       onMemoryChanged?.();
-      setFbFn({
-        tone: "ok",
-        text: `✅ Clave guardada solo en local y verificada con ${label} (${modelUsed}).`,
-      });
+      const okMsg = `Clave de ${label} guardada y verificada (${modelUsed}).`;
+      setFbFn({ tone: "ok", text: `✅ ${okMsg}` });
+      notifyAppEvent(okMsg, "ok");
     } catch (err) {
-      setFbFn({
-        tone: "err",
-        text: `Clave guardada en local, pero falló la prueba: ${err?.message || "Revisa la clave o tu Worker."}`,
-      });
+      const errMsg = `Clave de ${label} guardada, pero falló la prueba: ${err?.message || "Revisa la clave o tu Worker."}`;
+      setFbFn({ tone: "err", text: errMsg });
+      notifyAppEvent(errMsg, "err");
     } finally {
       setBusy(false);
     }
@@ -1006,8 +1056,11 @@ export default function StorageModal({
   const handleSaveSgdbKey = async () => {
     const clean = (sgdbKey || "").trim();
     setSteamGridDbApiKey(clean);
+    scheduleAutoCloudSync(900);
     if (!clean) {
-      setMsg("API Key de SteamGridDB eliminada del almacenamiento local.");
+      const delMsg = "API Key de SteamGridDB eliminada y sincronizada.";
+      setMsg(delMsg);
+      notifyAppEvent(delMsg, "warn");
       return;
     }
     setBusy(true);
@@ -2157,7 +2210,10 @@ export default function StorageModal({
                   onClick={() => {
                     setGroqApiKey("");
                     setGroqKey("");
-                    setGroqFeedback({ tone: "warn", text: "API Key de Groq borrada de este navegador." });
+                    onMemoryChanged?.();
+                    scheduleAutoCloudSync(900);
+                    setGroqFeedback({ tone: "warn", text: "API Key de Groq eliminada y sincronizada." });
+                    notifyAppEvent("API Key de Groq eliminada y sincronizada.", "warn");
                   }}
                   title="Borrar API Key local"
                   className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
@@ -2241,7 +2297,10 @@ export default function StorageModal({
                   onClick={() => {
                     setMistralApiKey("");
                     setMistralKey("");
-                    setMistralFeedback({ tone: "warn", text: "API Key de Mistral borrada de este navegador." });
+                    onMemoryChanged?.();
+                    scheduleAutoCloudSync(900);
+                    setMistralFeedback({ tone: "warn", text: "API Key de Mistral eliminada y sincronizada." });
+                    notifyAppEvent("API Key de Mistral eliminada y sincronizada.", "warn");
                   }}
                   title="Borrar API Key local"
                   className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
@@ -2325,7 +2384,10 @@ export default function StorageModal({
                   onClick={() => {
                     setNvidiaApiKey("");
                     setNvidiaKey("");
-                    setNvidiaFeedback({ tone: "warn", text: "API Key de NVIDIA borrada de este navegador." });
+                    onMemoryChanged?.();
+                    scheduleAutoCloudSync(900);
+                    setNvidiaFeedback({ tone: "warn", text: "API Key de NVIDIA eliminada y sincronizada." });
+                    notifyAppEvent("API Key de NVIDIA eliminada y sincronizada.", "warn");
                   }}
                   title="Borrar API Key local"
                   className="rounded-xl border border-rose-500/40 px-2.5 py-2 text-xs text-rose-300 hover:bg-rose-500/15"
@@ -2590,6 +2652,60 @@ export default function StorageModal({
             >
               {syncFeedback.text}
             </p>
+          )}
+        </div>
+
+        {/* REGISTRO DE LOG (ÚLTIMOS 2 EVENTOS DE LA APP) */}
+        <div
+          data-testid="settings-event-log-section"
+          className="mt-4 rounded-2xl border border-cyan-500/25 bg-[#080d17]/95 p-4 space-y-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ScrollText className="h-4 w-4 text-cyan-400" />
+              <h4 className="font-heading text-xs sm:text-sm font-black uppercase tracking-wider text-white">
+                Registro de Log (Últimos 2 registros)
+              </h4>
+            </div>
+            {recentLogs.length > 0 && (
+              <button
+                type="button"
+                onClick={clearEventLogsHistory}
+                className="text-[11px] font-semibold text-slate-400 hover:text-rose-300 transition-colors"
+              >
+                Limpiar log
+              </button>
+            )}
+          </div>
+
+          {recentLogs.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              Aún no hay eventos registrados.
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              {recentLogs.slice(0, 2).map((entry) => (
+                <div
+                  key={entry.id}
+                  data-testid="settings-event-log-item"
+                  className={cn(
+                    "flex items-start gap-2.5 rounded-xl border px-3 py-2 text-xs",
+                    entry.tone === "err"
+                      ? "border-rose-500/35 bg-rose-500/[0.07] text-rose-200"
+                      : entry.tone === "warn"
+                        ? "border-amber-400/35 bg-amber-500/[0.07] text-amber-200"
+                        : entry.tone === "info"
+                          ? "border-indigo-400/35 bg-indigo-500/[0.07] text-indigo-200"
+                          : "border-cyan-500/25 bg-cyan-500/[0.06] text-cyan-100",
+                  )}
+                >
+                  <span className="shrink-0 font-mono2 text-[10px] uppercase tracking-wider text-slate-400 mt-0.5">
+                    {entry.date ? `${entry.date} · ` : ""}{entry.time}
+                  </span>
+                  <span className="min-w-0 flex-1 leading-relaxed break-words">{entry.text}</span>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </DialogContent>

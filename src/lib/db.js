@@ -701,17 +701,69 @@ export async function getCachedTrophies(gameUrl) {
   return reqPromise(tx.objectStore("trophies").get(gameUrl));
 }
 
-export async function saveCachedTrophies(gameUrl, data) {
+function normTrKeyDb(s = "") {
+  return String(s || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId = null } = {}) {
   const db = await openDb();
   const tx = db.transaction("trophies", "readwrite");
+  const store = tx.objectStore("trophies");
+
   if (!data) {
-    tx.objectStore("trophies").delete(gameUrl);
+    store.delete(gameUrl);
   } else {
-    tx.objectStore("trophies").put({
+    const prevRec = await reqPromise(store.get(gameUrl));
+    let safeData = data;
+
+    if (Array.isArray(prevRec?.data?.trophies) && Array.isArray(data?.trophies)) {
+      const lockedByIdOrName = new Map();
+      for (const pt of prevRec.data.trophies) {
+        if (pt?.iconLocked && pt?.iconUrl) {
+          if (pt.id) lockedByIdOrName.set(`id:${pt.id}`, pt);
+          const nk = normTrKeyDb(pt.name);
+          if (nk) lockedByIdOrName.set(`nm:${nk}`, pt);
+        }
+      }
+
+      if (lockedByIdOrName.size > 0) {
+        const mergedTrophies = data.trophies.map((nt) => {
+          if (explicitManualTrophyId && nt?.id === explicitManualTrophyId) {
+            return nt;
+          }
+          const prevLocked =
+            (nt?.id && lockedByIdOrName.get(`id:${nt.id}`)) ||
+            lockedByIdOrName.get(`nm:${normTrKeyDb(nt?.name)}`);
+          if (prevLocked) {
+            return {
+              ...nt,
+              iconUrl: prevLocked.iconUrl,
+              iconSourceUrl: prevLocked.iconSourceUrl || null,
+              iconLocked: true,
+              iconUpdatedTs: prevLocked.iconUpdatedTs || prevRec.cached_ts || Date.now(),
+            };
+          }
+          return nt;
+        });
+
+        safeData = {
+          ...data,
+          trophies: mergedTrophies,
+          iconsResolved: mergedTrophies.length > 0 && mergedTrophies.every((t) => Boolean(t.iconUrl)),
+        };
+      }
+    }
+
+    const nowTs = Date.now();
+    store.put({
       url: gameUrl,
-      data,
-      cached_at: new Date().toISOString(),
-      cached_ts: Date.now(),
+      data: safeData,
+      cached_at: new Date(nowTs).toISOString(),
+      cached_ts: nowTs,
     });
   }
   await txDone(tx);

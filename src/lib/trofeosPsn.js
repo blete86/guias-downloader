@@ -8,6 +8,7 @@
  *    actualiza los trofeos en vivo y los guarda en IndexedDB para que en próximas visitas aparezcan al instante.
  */
 import { fetchExternalResource, fetchText, repairMojibake } from "./http";
+import { computeLearnedIconAffinityBonus, loadLearnedIconBrain } from "./appLogger";
 import {
   buildFlexibleTitleAliases,
   fetchSingleTrophyHowToViaAi,
@@ -191,7 +192,12 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
     seen.add(key);
 
     const eliteEntry = eliteHowToMap.get(key);
-    const matchedIcon = raw.iconUrl || eliteEntry?.iconUrl || null;
+    const isLockedManual = Boolean(raw.iconLocked || eliteEntry?.iconLocked);
+    const matchedIcon = raw.iconLocked
+      ? raw.iconUrl
+      : eliteEntry?.iconLocked
+        ? eliteEntry.iconUrl
+        : raw.iconUrl || eliteEntry?.iconUrl || null;
 
     const req = cleanText(raw.requirement || eliteEntry?.requirement || "");
     let howTo = cleanText(raw.howTo || "");
@@ -230,12 +236,17 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
       name: cleanName,
       enName: cleanText(raw?.enName || ""),
       grade: normalizeGrade(raw.grade || eliteEntry?.grade, out.length === 0 ? "platinum" : "bronze"),
-      iconUrl: matchedIcon && !isGenericGradeCupFilename(matchedIcon) ? matchedIcon : null,
+      iconUrl:
+        matchedIcon && (isLockedManual || !isGenericGradeCupFilename(matchedIcon)) ? matchedIcon : null,
+      iconSourceUrl: raw.iconSourceUrl || eliteEntry?.iconSourceUrl || null,
+      iconLocked: isLockedManual && Boolean(matchedIcon),
+      iconUpdatedTs: raw.iconUpdatedTs || eliteEntry?.iconUpdatedTs || null,
       requirement: req,
       howTo,
       howToSource: howTo ? howToSource : (eliteEntry?.detailUrl || raw.detailUrl ? "guide" : null),
       detailUrl: eliteEntry?.detailUrl || raw.detailUrl || null,
       tags,
+      dlcGroup: raw.dlcGroup || eliteEntry?.dlcGroup || null,
     });
   }
 
@@ -562,10 +573,19 @@ function parseOfficialSpanishWebTrophyDocument(rawPayload, pageUrl, targetVarian
     // Estrategia A2 (Exophase HTML directo: `li.award` — nunca usar `li` o `strong` genéricos de artículos!)
     if (trophies.length < 8) {
       for (const node of doc.querySelectorAll("li.award, tr[class*='trophy'], div[class*='trophy-item'], div[class*='trofeo-item']")) {
-        // Cortar si llegamos a un bloque DLC (Exophase agrupa DLCs separados; queremos solo el juego base con el Platino)
+        let dlcGroup = null;
         const prevHeader = node.closest("ul, table")?.previousElementSibling;
-        if (prevHeader && /\bDLC\b|\[/i.test(prevHeader.textContent || "") && trophies.length >= 10) {
-          continue;
+        const hdrTxt = cleanText(prevHeader?.textContent || "");
+        if (hdrTxt && trophies.length >= 10) {
+          const bracketM = hdrTxt.match(/\[([^\]]+)\]/);
+          if (bracketM) {
+            dlcGroup = cleanText(bracketM[1]).replace(/^DLC\s*[:\-–]?\s*/i, "");
+          } else if (/\bDLC\b|Expansi[óo]n|Update|Pack/i.test(hdrTxt)) {
+            dlcGroup = hdrTxt
+              .replace(/^(?:DLC\s*Pack\s*\d*\s*[:\-–]?|Trofeos\s+(?:de\s+)?|Trophies\s*[:\-–]?)\s*/i, "")
+              .replace(/\s*(?:Trophies|Trofeos)$/i, "")
+              .trim() || "Contenido descargable";
+          }
         }
 
         const titleEl = node.querySelector(".award-title a, .award-title, a.title, h3, h4");
@@ -615,6 +635,7 @@ function parseOfficialSpanishWebTrophyDocument(rawPayload, pageUrl, targetVarian
           howTo: "",
           detailUrl: null,
           tags: [],
+          dlcGroup,
         });
       }
     }
@@ -627,11 +648,20 @@ function parseOfficialSpanishWebTrophyDocument(rawPayload, pageUrl, targetVarian
       return Object.keys(rawSpecs).length > 0 ? { trophies: [], specs: rawSpecs, sourceUrl: pageUrl } : null;
     }
 
+    let currentMdDlcGroup = null;
     const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     for (let i = 0; i < rawLines.length; i += 1) {
-      // Detener antes de expansiones / DLCs en Exophase (ej. "ASTRO BOT [STELLAR SPEEDWAY] Trophies")
-      if (trophies.length >= 12 && /\[.+\]\s*(?:Trophies|Trofeos)|DLC\s+Pack/i.test(rawLines[i])) {
-        break;
+      if (trophies.length >= 10) {
+        const bracketDlc = rawLines[i].match(/\[([^\]]{2,70})\]\s*(?:Trophies|Trofeos)/i);
+        const packDlc = rawLines[i].match(/^(?:#+\s*)?(?:DLC(?:\s+Pack\s*\d*)?|Expansi[óo]n)\s*[:\-–]\s*(.{2,70})$/i);
+        if (bracketDlc) {
+          currentMdDlcGroup = cleanText(bracketDlc[1]);
+          continue;
+        }
+        if (packDlc) {
+          currentMdDlcGroup = cleanText(packDlc[1]).replace(/\s*(?:Trophies|Trofeos)$/i, "");
+          continue;
+        }
       }
 
       const imgMatch = rawLines[i].match(
@@ -669,12 +699,13 @@ function parseOfficialSpanishWebTrophyDocument(rawPayload, pageUrl, targetVarian
 
       pushValidTrophy({
         name: tName,
-        grade: grade || (trophies.length === 0 ? "platinum" : "bronze"),
+        grade: grade || (trophies.length === 0 && !currentMdDlcGroup ? "platinum" : "bronze"),
         iconUrl,
         requirement: req,
         howTo: "",
         detailUrl: null,
         tags: [],
+        dlcGroup: currentMdDlcGroup,
       });
     }
   }
@@ -1227,10 +1258,7 @@ function extractNameAndPsIconPairsFromHtml(rawPayload, pageUrl) {
   if (pairs.length < 5) {
     const lines = cleanPayload.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     for (let i = 0; i < lines.length; i += 1) {
-      // Cortar antes de DLCs si ya tenemos la lista principal del juego base
-      if (pairs.length >= 12 && /\[.+\]\s*(?:Trophies|Trofeos)|\bDLC\s+Pack\b/i.test(lines[i])) {
-        break;
-      }
+      // Conservar también iconos de DLCs
 
       const imgMatches = [...lines[i].matchAll(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/gi)];
       if (!imgMatches.length) continue;
@@ -1483,54 +1511,58 @@ function diceBigramSimilarity(a = "", b = "") {
   return (2 * inter) / (a.length - 1 + (b.length - 1));
 }
 
-function scoreTrophyCandidateSimilarity(trophy, idx, totalLocal, cand, candIdx, totalCand, sameCountCanonical) {
+function scoreTrophyCandidateSimilarity(
+  trophy,
+  idx,
+  totalLocal,
+  cand,
+  candIdx,
+  totalCand,
+  sameCountCanonical,
+  learnedBrain = null,
+) {
   const esK = trophyKey(trophy.name || "");
   const enK = trophy.enName ? trophyKey(trophy.enName) : "";
   const cK = cand.key || trophyKey(cand.name || "");
 
   if (!cK && !cand.iconUrl) return { score: 0, reason: "" };
 
-  // 1) Coincidencia exacta de título en español o inglés
-  if (esK && cK === esK) return { score: 1.0, reason: "Nombre exacto en español" };
+  if (esK && cK === esK) return { score: 1.0, reason: "Nombre exacto en español (Exophase / LaPS4)" };
   if (enK && cK === enK) return { score: 0.99, reason: "Nombre exacto en inglés" };
 
   let bestScore = 0.08;
   let reason = "Icono del catálogo PSN de este juego";
 
-  // 2) Platino (#1)
-  if (trophy.grade === "platinum" && (cand.grade === "platinum" || candIdx === 0)) {
+  if (trophy.grade === "platinum" && !trophy.dlcGroup && (cand.grade === "platinum" || candIdx === 0)) {
     bestScore = 0.96;
     reason = "Trofeo de Platino (#1 de la lista PSN)";
   }
 
-  // 3) Inclusión directa de título (ej. signos distintos)
   if (esK.length >= 4 && cK.length >= 4 && (cK.includes(esK) || esK.includes(cK))) {
     const ratio = Math.min(esK.length, cK.length) / Math.max(esK.length, cK.length);
-    const s = 0.78 + ratio * 0.18;
+    const s = 0.80 + ratio * 0.18;
     if (s > bestScore) {
       bestScore = s;
-      reason = "Nombre muy similar";
+      reason = "Nombre en español muy similar";
     }
   }
   if (enK.length >= 4 && cK.length >= 4 && (cK.includes(enK) || enK.includes(cK))) {
     const ratio = Math.min(enK.length, cK.length) / Math.max(enK.length, cK.length);
-    const s = 0.78 + ratio * 0.18;
+    const s = 0.79 + ratio * 0.18;
     if (s > bestScore) {
       bestScore = s;
       reason = "Nombre en inglés muy similar";
     }
   }
 
-  // 4) Similitud ortográfica (cognados español/inglés: "Legend" <-> "Leyenda", "Astronomic" <-> "Astro-nómico")
   const diceEs = esK ? diceBigramSimilarity(esK, cK) : 0;
   const diceEn = enK ? diceBigramSimilarity(enK, cK) : 0;
   const maxDice = Math.max(diceEs, diceEn);
-  if (maxDice >= 0.45 && maxDice * 0.92 > bestScore) {
-    bestScore = maxDice * 0.92;
-    reason = diceEn > diceEs ? "Semejanza con título en inglés" : "Semejanza ortográfica";
+  if (maxDice >= 0.45 && maxDice * 0.93 > bestScore) {
+    bestScore = maxDice * 0.93;
+    reason = diceEn > diceEs ? "Semejanza con título en inglés" : "Semejanza ortográfica en español";
   }
 
-  // 5) Traducción semántica bilingüe de TÍTULOS (ES <-> EN)
   const localTitleToks = expandBilingualTokens(`${trophy.name || ""} ${trophy.enName || ""}`);
   const candTitleToks = expandBilingualTokens(cand.name || "");
   if (localTitleToks.length > 0 && candTitleToks.length > 0) {
@@ -1546,18 +1578,15 @@ function scoreTrophyCandidateSimilarity(trophy, idx, totalLocal, cand, candIdx, 
     }
   }
 
-  // 6) CLAVE PARA WEB EN INGLÉS (psn.gg): Traducción semántica + Números en la DESCRIPCIÓN DEL REQUISITO!
-  // Aunque el título en español sea un modismo distinto al inglés, el requisito ("Consigue 70 medallas de oro" <-> "Earn 70 Gold Medals")
-  // comparte exactamente las cifras numéricas ("70") y los conceptos traducidos ("earn/consigue", "gold/oro", "medals/medallas")!
   if (trophy.requirement && cand.requirement) {
     const localReqNums = extractExactNumbersList(trophy.requirement);
     const candReqNums = extractExactNumbersList(cand.requirement);
     let numBonus = 0;
     if (localReqNums.length > 0 && candReqNums.length > 0) {
       if (localReqNums.every((n) => candReqNums.includes(n))) {
-        numBonus = 0.28; // Misma cifra exacta en el requisito (ej. 50 coleccionables, 70 medallas, 100%)
+        numBonus = 0.28;
       } else {
-        numBonus = -0.18; // Cifra distinta (ej. "Supera 5 niveles" vs "Supera 20 niveles") -> penalizar para no confundirlos!
+        numBonus = -0.18;
       }
     }
 
@@ -1574,14 +1603,13 @@ function scoreTrophyCandidateSimilarity(trophy, idx, totalLocal, cand, candIdx, 
           bestScore = reqBilingualScore;
           reason =
             numBonus > 0
-              ? `Requisito y cifra coincidentes ES ↔ EN (${localReqNums.join(", ")})`
-              : "Requisito equivalente ES ↔ EN";
+              ? `Requisito y cifra coincidentes (${localReqNums.join(", ")})`
+              : "Requisito equivalente";
         }
       }
     }
   }
 
-  // 7) Coincidencia de grado (Platino / Oro / Plata / Bronce) + Posición canónica PSN
   const sameGrade = Boolean(trophy.grade && cand.grade && trophy.grade === cand.grade);
   if (sameGrade) {
     bestScore = Math.min(0.95, bestScore + 0.06);
@@ -1590,8 +1618,8 @@ function scoreTrophyCandidateSimilarity(trophy, idx, totalLocal, cand, candIdx, 
   }
 
   if (sameCountCanonical && idx === candIdx) {
-    if (bestScore < 0.74) {
-      bestScore = 0.74;
+    if (bestScore < 0.75) {
+      bestScore = 0.75;
       reason = `Misma posición oficial PSN (#${idx + 1})`;
     } else {
       bestScore = Math.min(0.95, bestScore + 0.08);
@@ -1604,14 +1632,19 @@ function scoreTrophyCandidateSimilarity(trophy, idx, totalLocal, cand, candIdx, 
     }
   }
 
+  if (learnedBrain) {
+    const { bonus, learnedReason } = computeLearnedIconAffinityBonus(trophy, cand, learnedBrain);
+    if (bonus > 0) {
+      bestScore = Math.min(0.98, bestScore + bonus);
+      if (learnedReason && (bonus >= 0.25 || bestScore < 0.85)) {
+        reason = learnedReason;
+      }
+    }
+  }
+
   return { score: Number(bestScore.toFixed(3)), reason };
 }
 
-/**
- * Descarga todos los pares { name, requirement, grade, key, iconUrl } oficiales de PlayStation disponibles para el juego
- * incluyendo AHORA psn.gg (`https://psn.gg/games/<slug>`), Exophase ES/EN, PSNProfiles ES/EN, TrofeosPSN, LaPS4,
- * o una URL directa pegada por el usuario (`customSourceUrl`, ej. `https://psn.gg/games/...`).
- */
 export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { customSourceUrl = "" } = {}) {
   const cleanCustomUrl = String(customSourceUrl || "").trim();
   const titleVariants = Array.from(
@@ -1626,7 +1659,6 @@ export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { custom
   );
   if (!titleVariants.length && !cleanCustomUrl) return [];
 
-  // Si el usuario indicó directamente la URL de la página de trofeos (ej. https://psn.gg/games/grand-theft-auto-vi), leerla sin filtro rígido de heading!
   if (cleanCustomUrl && /^https?:\/\//i.test(cleanCustomUrl)) {
     try {
       const needsJina = /psn\.gg|psnprofiles\.com|exophase\.com|truetrophies\.com/i.test(cleanCustomUrl);
@@ -1642,59 +1674,86 @@ export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { custom
       const directPairs = extractNameAndPsIconPairsFromHtml(payload, cleanCustomUrl);
       if (directPairs.length > 0) return directPairs;
     } catch {
-      // continuar con búsqueda automática
+      // continuar
     }
   }
 
   const slugs = buildFlexibleSlugs(titleVariants);
-  const candidatePages = [];
+  const spanishPriorityPages = [];
+  const englishFallbackPages = [];
 
-  // 1) Incluir psn.gg/games/<slug> en cabeza junto con Exophase ES/EN y TrofeosPSN!
   for (const s of slugs.slice(0, 4)) {
-    candidatePages.push(
-      `https://psn.gg/games/${s}`,
+    spanishPriorityPages.push(
       `https://www.exophase.com/game/${s}-psn/trophies/es/`,
       `https://www.exophase.com/game/${s}-ps5/trophies/es/`,
       `https://www.exophase.com/game/${s}-ps4/trophies/es/`,
+      `https://www.laps4.com/trofeos/${s}-ps5/`,
+      `https://www.laps4.com/trofeos/${s}-ps4/`,
+      `https://www.laps4.com/trofeos/${s}/`,
       `https://trofeospsn.com/guia-platino/${s}/`,
+    );
+    englishFallbackPages.push(
+      `https://psn.gg/games/${s}`,
       `https://www.exophase.com/game/${s}-psn/trophies/`,
       `https://www.exophase.com/game/${s}-ps5/trophies/`,
-      `https://www.laps4.com/trofeos/${s}-ps5/`,
     );
   }
 
-  // 2) Descubrimiento por buscador web tanto en psn.gg como en psnprofiles.com (encuentra el juego aunque su slug sea distinto o NPWR...)
   const primarySearchName = buildFlexibleTitleAliases(titleVariants[0])[0] || titleVariants[0];
   try {
-    const [yPsnGg, yPsnp] = await Promise.allSettled([
+    const [yExoLaps4, yPsnp, yPsnGg] = await Promise.allSettled([
       fetchExternalResource(
-        `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${primarySearchName}" site:psn.gg/games`)}`,
+        `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${primarySearchName}" (site:exophase.com/game OR site:laps4.com/trofeos)`)}`,
         { timeoutMs: 5000, allowShort: false },
       ),
       fetchExternalResource(
         `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${primarySearchName}" site:psnprofiles.com/trophies`)}`,
         { timeoutMs: 5000, allowShort: false },
       ),
+      fetchExternalResource(
+        `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${primarySearchName}" site:psn.gg/games`)}`,
+        { timeoutMs: 5000, allowShort: false },
+      ),
     ]);
 
-    if (yPsnGg.status === "fulfilled" && yPsnGg.value) {
-      for (const m of yPsnGg.value.matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+    if (yExoLaps4.status === "fulfilled" && yExoLaps4.value) {
+      for (const m of yExoLaps4.value.matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
         try {
-          const u = decodeURIComponent(m[1]).split("?")[0].replace(/\/+$/, "");
-          if (/psn\.gg\/games\/[a-z0-9_-]+$/i.test(u)) {
-            candidatePages.unshift(u);
+          const u = decodeURIComponent(m[1]).split("?")[0];
+          if (/exophase\.com\/game\/[^/]+\/(?:trophies|achievements)/i.test(u)) {
+            const baseExo = u.replace(/\/(?:trophies|achievements).*$/i, "/trophies/es/");
+            if (/-psn|-ps5|-ps4|-ps3/i.test(baseExo)) {
+              spanishPriorityPages.unshift(baseExo);
+            }
+          } else if (/laps4\.com\/trofeos\//i.test(u)) {
+            spanishPriorityPages.unshift(u);
           }
         } catch {
           // ignore
         }
       }
     }
+
     if (yPsnp.status === "fulfilled" && yPsnp.value) {
       for (const m of yPsnp.value.matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
         try {
           const u = decodeURIComponent(m[1]).split("?")[0];
           if (/psnprofiles\.com\/trophies\//i.test(u)) {
-            candidatePages.unshift(`${u}?lang=es`, u);
+            spanishPriorityPages.unshift(`${u}?lang=es`);
+            englishFallbackPages.unshift(u);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (yPsnGg.status === "fulfilled" && yPsnGg.value) {
+      for (const m of yPsnGg.value.matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+        try {
+          const u = decodeURIComponent(m[1]).split("?")[0].replace(/\/+$/, "");
+          if (/psn\.gg\/games\/[a-z0-9_-]+$/i.test(u)) {
+            englishFallbackPages.unshift(u);
           }
         } catch {
           // ignore
@@ -1705,16 +1764,18 @@ export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { custom
     // continuar
   }
 
-  let richestSourcePairs = [];
+  const candidatePages = [...spanishPriorityPages, ...englishFallbackPages];
+  let richestSpanishPairs = [];
+  let richestAnyPairs = [];
   const extraMergedByUrl = new Map();
 
-  // Sondear candidatos en lotes paralelos de 3 para no agotar tiempo en URLs 404 y llegar siempre a las fuentes activas!
-  const uniquePages = Array.from(new Set(candidatePages)).slice(0, 12);
+  const uniquePages = Array.from(new Set(candidatePages)).slice(0, 15);
   for (let i = 0; i < uniquePages.length; i += 3) {
     const batch = uniquePages.slice(i, i + 3);
     const settled = await Promise.allSettled(
       batch.map(async (pageUrl) => {
         const needsJina = /psn\.gg|psnprofiles\.com|exophase\.com/i.test(pageUrl);
+        const isSpanishPage = /\/es\/?$|\?lang=es|laps4\.com|trofeospsn\.com/i.test(pageUrl);
         let payload = "";
         if (needsJina) {
           payload = await fetchExternalResource(`https://r.jina.ai/${pageUrl}`, {
@@ -1731,10 +1792,9 @@ export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { custom
         }
 
         if (!payload || /error 404|page not found|no encontrada|404 not found/i.test(payload.slice(0, 2200))) {
-          return [];
+          return { pairs: [], isSpanishPage };
         }
 
-        // Extraer título tanto si vino en Markdown de Jina ("Title: ...") como si vino en HTML ("<h1>" / "<title>")
         const mdTitle = (payload.match(/^Title:\s*(.+)$/im)?.[1] || "").trim();
         let heading = mdTitle;
         if (!heading && /<(?:h1|title)\b/i.test(payload)) {
@@ -1743,18 +1803,21 @@ export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { custom
         }
         const checkStr = heading || pageUrl.replace(/-/g, " ");
         if (!titleMatchesGameLoosely(titleVariants, checkStr) && !titleMatchesGameLoosely(titleVariants, pageUrl.replace(/-/g, " "))) {
-          return [];
+          return { pairs: [], isSpanishPage };
         }
 
-        return extractNameAndPsIconPairsFromHtml(payload, pageUrl);
+        return { pairs: extractNameAndPsIconPairsFromHtml(payload, pageUrl), isSpanishPage };
       }),
     );
 
     for (const s of settled) {
-      if (s.status !== "fulfilled" || !s.value?.length) continue;
-      const pairs = s.value;
-      if (pairs.length > richestSourcePairs.length) {
-        richestSourcePairs = pairs;
+      if (s.status !== "fulfilled" || !s.value?.pairs?.length) continue;
+      const { pairs, isSpanishPage } = s.value;
+      if (isSpanishPage && pairs.length > richestSpanishPairs.length) {
+        richestSpanishPairs = pairs;
+      }
+      if (pairs.length > richestAnyPairs.length) {
+        richestAnyPairs = pairs;
       }
       for (const p of pairs) {
         if (p.iconUrl && !extraMergedByUrl.has(p.iconUrl)) {
@@ -1763,15 +1826,16 @@ export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { custom
       }
     }
 
-    if (richestSourcePairs.length >= Math.max(8, (trophiesData?.trophies?.length || 12) * 0.8)) {
+    if (richestSpanishPairs.length >= Math.max(8, (trophiesData?.trophies?.length || 12) * 0.8)) {
       break;
     }
   }
 
-  if (richestSourcePairs.length === 0) return Array.from(extraMergedByUrl.values());
+  const primaryList = richestSpanishPairs.length >= 6 ? richestSpanishPairs : richestAnyPairs;
+  if (primaryList.length === 0) return Array.from(extraMergedByUrl.values());
 
-  const seenUrls = new Set(richestSourcePairs.map((p) => p.iconUrl));
-  const combined = [...richestSourcePairs];
+  const seenUrls = new Set(primaryList.map((p) => p.iconUrl));
+  const combined = [...primaryList];
   for (const [u, p] of extraMergedByUrl.entries()) {
     if (!seenUrls.has(u)) {
       seenUrls.add(u);
@@ -1794,21 +1858,24 @@ export async function resolvePlayStationTrophyIconsWithReview(
     return { updatedData: trophiesData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
   }
 
+  const learnedBrain = loadLearnedIconBrain();
   const pool = await fetchAllCandidatePsnIconsPool(game, trophiesData, { customSourceUrl });
 
   const sameCountCanonical = pool.length > 0 && Math.abs(pool.length - currentList.length) <= 1;
-  const usedIconUrls = new Set(currentList.map((t) => t.iconUrl).filter(Boolean));
+  const usedIconUrls = new Set(currentList.flatMap((t) => [t.iconUrl, t.iconSourceUrl]).filter(Boolean));
   let autoMatchedCount = 0;
 
-  const autoThreshold = interactiveReview ? 0.93 : 0.88;
+  const autoThreshold = interactiveReview ? 0.91 : 0.88;
 
   const updatedTrophies = currentList.map((t, idx) => {
-    if (t.iconUrl || !pool.length) return t;
+    if (t.iconLocked || t.iconUrl || !pool.length) return t;
 
     let bestCand = null;
     let bestScore = 0;
     for (let cIdx = 0; cIdx < pool.length; cIdx += 1) {
       const cand = pool[cIdx];
+      if (usedIconUrls.has(cand.iconUrl)) continue;
+
       const { score } = scoreTrophyCandidateSimilarity(
         t,
         idx,
@@ -1817,6 +1884,7 @@ export async function resolvePlayStationTrophyIconsWithReview(
         cIdx,
         pool.length,
         sameCountCanonical,
+        learnedBrain,
       );
       if (score > bestScore) {
         bestScore = score;
@@ -1836,26 +1904,29 @@ export async function resolvePlayStationTrophyIconsWithReview(
   const ambiguousQueue = [];
   if (interactiveReview) {
     updatedTrophies.forEach((t, idx) => {
-      if (t.iconUrl) return;
+      if (t.iconLocked || t.iconUrl) return;
 
-      const scoredCandidates = pool.map((cand, cIdx) => {
+      const availablePool = pool.filter((cand) => cand.iconUrl && !usedIconUrls.has(cand.iconUrl));
+      const sourceForScoring = availablePool.length > 0 ? availablePool : pool;
+
+      const scoredCandidates = sourceForScoring.map((cand) => {
+        const origIdx = pool.indexOf(cand);
         const { score, reason } = scoreTrophyCandidateSimilarity(
           t,
           idx,
           updatedTrophies.length,
           cand,
-          cIdx,
+          origIdx >= 0 ? origIdx : 0,
           pool.length,
           sameCountCanonical,
+          learnedBrain,
         );
-        const unusedBonus = usedIconUrls.has(cand.iconUrl) ? 0 : 0.04;
         return {
-          name: cand.name || `Icono #${cIdx + 1}`,
+          name: cand.name || "Icono PSN",
           requirement: cand.requirement || "",
           iconUrl: cand.iconUrl,
-          score: Number(Math.min(0.99, score + unusedBonus).toFixed(3)),
+          score: Number(Math.min(0.99, score).toFixed(3)),
           reason,
-          alreadyUsed: usedIconUrls.has(cand.iconUrl),
         };
       });
 
@@ -1869,9 +1940,6 @@ export async function resolvePlayStationTrophyIconsWithReview(
         uniqueCands.push(sc);
       }
 
-      // IMPORTANTE: En modo interactivo (cuando el usuario pulsó expresamente el botón de Iconos),
-      // SIEMPRE incluir los trofeos sin icono en la cola de la ventana emergente (incluso si uniqueCands fuera 0),
-      // para que la ventana emergente SIEMPRE se abra y permita importar desde una URL de psn.gg, arrastrar o pegar!
       ambiguousQueue.push({
         trophyId: t.id,
         trophyIndex: idx + 1,
@@ -1879,7 +1947,8 @@ export async function resolvePlayStationTrophyIconsWithReview(
         trophyEnName: t.enName || "",
         trophyGrade: t.grade,
         trophyRequirement: t.requirement || "",
-        suggestions: uniqueCands.slice(0, 6),
+        dlcGroup: t.dlcGroup || null,
+        suggestions: uniqueCands.slice(0, 8),
       });
     });
   }

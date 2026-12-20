@@ -199,8 +199,17 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
         ? eliteEntry.iconUrl
         : raw.iconUrl || eliteEntry?.iconUrl || null;
 
-    const req = cleanText(raw.requirement || eliteEntry?.requirement || "");
+    let req = cleanText(raw.requirement || eliteEntry?.requirement || "");
     let howTo = cleanText(raw.howTo || "");
+    let inlineDlcGroup = null;
+    const inlineDlcMatch =
+      req.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i) ||
+      howTo.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i);
+    if (inlineDlcMatch) {
+      inlineDlcGroup = cleanText(inlineDlcMatch[1] || "Contenido descargable");
+      req = req.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+      howTo = howTo.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+    }
     let howToSource = raw.howToSource || (howTo ? "guide" : null);
     if (eliteEntry?.howTo && eliteEntry.howTo.length > howTo.length) {
       howTo = eliteEntry.howTo;
@@ -246,7 +255,7 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
       howToSource: howTo ? howToSource : (eliteEntry?.detailUrl || raw.detailUrl ? "guide" : null),
       detailUrl: eliteEntry?.detailUrl || raw.detailUrl || null,
       tags,
-      dlcGroup: raw.dlcGroup || eliteEntry?.dlcGroup || null,
+      dlcGroup: raw.dlcGroup || eliteEntry?.dlcGroup || inlineDlcGroup || null,
     });
   }
 
@@ -417,7 +426,21 @@ function isRoadmapOrNavSentence(title = "", req = "") {
 }
 
 function parseOfficialSpanishWebTrophyDocument(rawPayload, pageUrl, targetVariants) {
-  const text = repairMojibake(rawPayload || "");
+  const laps4Direct = parseLaps4PsnPluginHtml(rawPayload, pageUrl);
+  if (laps4Direct?.trophies?.length >= 5) {
+    if (
+      !targetVariants?.length ||
+      titleMatchesGameLoosely(targetVariants, laps4Direct.gameTitle) ||
+      titleMatchesGameLoosely(targetVariants, pageUrl.replace(/-/g, " "))
+    ) {
+      return {
+        trophies: laps4Direct.trophies,
+        specs: extractSpecsFromText(repairMojibake(rawPayload || "")),
+        sourceUrl: pageUrl,
+      };
+    }
+  }
+  const text = repairMojibake(unwrapViewSourceHtmlIfNeeded(rawPayload || ""));
   if (!text || text.length < 600) return null;
   if (/error 404|page not found|p[áa]gina no encontrada|404 not found/i.test(text.slice(0, 2200))) {
     return null;
@@ -1173,10 +1196,158 @@ function detectGradeInSnippet(snippet = "", fallback = null) {
   return fallback;
 }
 
+function unwrapViewSourceHtmlIfNeeded(rawPayload = "") {
+  const str = String(rawPayload || "");
+  if (str.includes('class="line-content"') && str.includes('class="html-tag"')) {
+    try {
+      const vsDoc = parseHtml(str);
+      const cells = Array.from(vsDoc.querySelectorAll("td.line-content"));
+      if (cells.length > 10) {
+        return cells.map((c) => c.textContent || "").join("\n");
+      }
+    } catch {
+      // fallback
+    }
+  }
+  return str;
+}
+
+function cleanLaps4DlcHeaderName(rawHeader = "", gameTitleHint = "") {
+  let txt = cleanText(rawHeader || "")
+    .replace(/\(\s*\d+\s*(?:trofeos?)?\s*\)\s*$/i, "")
+    .trim();
+  if (!txt) return null;
+  const colonIdx = txt.lastIndexOf(":");
+  if (colonIdx !== -1 && /trofeos\s+dlc|expansi[óo]n|dlc\s+de/i.test(txt.slice(0, colonIdx + 1))) {
+    const afterColon = cleanText(txt.slice(colonIdx + 1));
+    if (afterColon.length >= 2) return afterColon;
+  }
+  txt = txt
+    .replace(/^Trofeos\s+DLC\s+(?:de\s+)?/i, "")
+    .replace(/^DLC\s*\d*\s*[:\-–]\s*/i, "")
+    .trim();
+  if (gameTitleHint && txt.toLowerCase().startsWith(gameTitleHint.toLowerCase())) {
+    const rest = txt.slice(gameTitleHint.length).replace(/^\s*[:\-–]\s*/, "").trim();
+    if (rest) return rest;
+  }
+  return txt || "DLC";
+}
+
+export function parseLaps4PsnPluginHtml(rawPayload, pageUrl = "", preferredConsole = "PS5") {
+  const unwrapped = repairMojibake(unwrapViewSourceHtmlIfNeeded(rawPayload || ""));
+  if (!unwrapped.includes("laps4-psn-trophy")) return null;
+
+  const doc = parseHtml(unwrapped);
+  const h1Txt = cleanText(doc.querySelector("h1.laps4-psn-h1, h1")?.textContent || "")
+    .replace(/^Trofeos\s+de\s+/i, "")
+    .replace(/\s+PS4\s*&\s*PS5$/i, "")
+    .trim();
+
+  let hashId = "";
+  try {
+    if (pageUrl && pageUrl.includes("#")) {
+      hashId = pageUrl.split("#")[1].split(/[?&]/)[0].trim().toLowerCase();
+    }
+  } catch {
+    hashId = "";
+  }
+
+  const allSets = Array.from(doc.querySelectorAll("section.laps4-psn-set"));
+  let targetSet = null;
+  if (hashId) {
+    targetSet = allSets.find((s) => (s.id || "").toLowerCase() === hashId) || null;
+  }
+  if (!targetSet && allSets.length > 0) {
+    const wantPs4 = /ps4/i.test(preferredConsole) && !/ps5/i.test(preferredConsole);
+    targetSet =
+      allSets.find((s) => (wantPs4 ? /ps4/i.test(s.id || "") : /ps5/i.test(s.id || ""))) ||
+      allSets[0];
+  }
+
+  const rootScope = targetSet || doc;
+  const detectedConsole = /ps4/i.test(targetSet?.id || "") ? "PS4" : "PS5";
+  const items = Array.from(rootScope.querySelectorAll("li.laps4-psn-trophy"));
+  if (!items.length) return null;
+
+  const trophies = [];
+  for (const li of items) {
+    const nameEl = li.querySelector(".laps4-psn-tname");
+    const descEl = li.querySelector(".laps4-psn-tdesc");
+    const imgEl = li.querySelector(".laps4-psn-icon img, img");
+
+    const tName = cleanText(nameEl?.textContent || "");
+    if (!tName) continue;
+
+    const srcsetBest = (imgEl?.getAttribute("srcset") || "")
+      .split(",")
+      .map((s) => s.trim().split(/\s+/)[0])
+      .filter(Boolean)
+      .pop();
+    const rawIcon =
+      imgEl?.getAttribute("data-src") ||
+      srcsetBest ||
+      imgEl?.getAttribute("src") ||
+      "";
+    const fullIcon = rawIcon ? unwrapNextImageSrc(rawIcon, pageUrl || "https://www.laps4.com/") : null;
+
+    const gradeAttr = (li.getAttribute("data-type") || "").toLowerCase();
+    const grade = ["platinum", "gold", "silver", "bronze"].includes(gradeAttr)
+      ? gradeAttr
+      : normalizeGrade(li.querySelector(".laps4-psn-type")?.textContent || "", "bronze");
+
+    const req = cleanText(descEl?.textContent || "");
+
+    let dlcGroup = null;
+    const grp = li.closest(".laps4-psn-group");
+    const grpId = (grp?.getAttribute("id") || "").toLowerCase();
+    const isDlcAttr = (li.getAttribute("data-dlc") || "0") !== "0" || (grpId && !grpId.endsWith("-base"));
+    if (isDlcAttr) {
+      const grpHeading =
+        grp?.querySelector("h2, h3, h4, .laps4-psn-gh, .laps4-psn-ghead, .laps4-psn-group-title") ||
+        (grp?.previousElementSibling && /h[2-4]|div|p/i.test(grp.previousElementSibling.tagName)
+          ? grp.previousElementSibling
+          : null);
+      dlcGroup = cleanLaps4DlcHeaderName(grpHeading?.textContent || "", h1Txt) || "DLC";
+    }
+
+    trophies.push({
+      name: tName,
+      enName: "",
+      grade,
+      iconUrl: fullIcon || null,
+      requirement: req,
+      tags: [],
+      dlcGroup,
+    });
+  }
+
+  if (!trophies.length) return null;
+  return {
+    gameTitle: h1Txt || "",
+    console: detectedConsole,
+    sourceUrl: pageUrl || "https://www.laps4.com/",
+    trophies,
+  };
+}
+
 function extractNameAndPsIconPairsFromHtml(rawPayload, pageUrl) {
+  const laps4Parsed = parseLaps4PsnPluginHtml(rawPayload, pageUrl);
+  if (laps4Parsed?.trophies?.length) {
+    return laps4Parsed.trophies
+      .filter((t) => t.name && t.iconUrl)
+      .map((t) => ({
+        name: t.name,
+        requirement: t.requirement || "",
+        grade: t.grade || null,
+        dlcGroup: t.dlcGroup || null,
+        key: trophyKey(t.name),
+        iconUrl: t.iconUrl,
+      }));
+  }
+
   const pairs = [];
   const seenIconName = new Set();
-  const cleanPayload = repairMojibake(rawPayload || "");
+  const cleanPayload = repairMojibake(unwrapViewSourceHtmlIfNeeded(rawPayload || ""));
 
   const pushPair = (name, iconUrl, requirement = "", grade = null) => {
     const cleanName = cleanText(name || "");
@@ -2000,4 +2171,115 @@ export async function fetchSingleTrophyHowTo(detailUrl, trophyName = "") {
     if (!lines.includes(t)) lines.push(t);
   }
   return lines.slice(0, 14).join("\n\n") || null;
+}
+
+
+export async function extractStructuredTrophiesFromUrlOrHtml(
+  inputUrlOrHtml,
+  { gameTitle = "", preferredConsole = "PS5" } = {},
+) {
+  const trimmed = String(inputUrlOrHtml || "").trim();
+  if (!trimmed) {
+    throw new Error("Introduce una URL válida (ej. https://www.laps4.com/trofeos/...) o pega el código HTML.");
+  }
+
+  let payload = "";
+  let sourceUrl = "";
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    sourceUrl = trimmed;
+    const networkUrl = trimmed.split("#")[0];
+    const needsJina = /psn\.gg|psnprofiles\.com|exophase\.com|truetrophies\.com/i.test(networkUrl);
+
+    if (/laps4\.com/i.test(networkUrl)) {
+      try {
+        payload = await fetchExternalResource(networkUrl, {
+          timeoutMs: 12000,
+          allowShort: false,
+          preferJinaReader: false,
+        });
+      } catch {
+        payload = await fetchExternalResource(`https://r.jina.ai/${networkUrl}`, {
+          timeoutMs: 12000,
+          allowShort: false,
+          preferJinaReader: true,
+        });
+      }
+    } else if (needsJina) {
+      try {
+        payload = await fetchExternalResource(`https://r.jina.ai/${networkUrl}`, {
+          timeoutMs: 12000,
+          allowShort: false,
+          preferJinaReader: true,
+        });
+      } catch {
+        payload = await fetchExternalResource(networkUrl, { timeoutMs: 10000, allowShort: false });
+      }
+    } else {
+      payload = await fetchExternalResource(networkUrl, { timeoutMs: 11000, allowShort: false });
+    }
+  } else if (trimmed.includes("<") && (trimmed.includes("laps4") || trimmed.includes("<img") || trimmed.includes("html-tag"))) {
+    payload = trimmed;
+    sourceUrl = "html-manual";
+  } else {
+    throw new Error("El texto introducido no es una URL https://... ni código fuente HTML.");
+  }
+
+  const laps4Res = parseLaps4PsnPluginHtml(payload, sourceUrl, preferredConsole);
+  if (laps4Res?.trophies?.length) {
+    return {
+      schema: "guias-downloader-trophy-icons-v1",
+      gameTitle: laps4Res.gameTitle || gameTitle || "Juego",
+      console: laps4Res.console || preferredConsole || "PS5",
+      sourceUrl,
+      totalTrophies: laps4Res.trophies.length,
+      trophies: laps4Res.trophies,
+    };
+  }
+
+  const docRes = parseOfficialSpanishWebTrophyDocument(payload, sourceUrl, []);
+  if (docRes?.trophies?.length) {
+    const formatted = docRes.trophies.map((t) => ({
+      name: t.name,
+      enName: t.enName || "",
+      grade: t.grade || "bronze",
+      iconUrl: t.iconUrl || null,
+      requirement: t.requirement || "",
+      tags: Array.isArray(t.tags) ? t.tags : [],
+      dlcGroup: t.dlcGroup || null,
+    }));
+    return {
+      schema: "guias-downloader-trophy-icons-v1",
+      gameTitle: gameTitle || "Juego",
+      console: preferredConsole || "PS5",
+      sourceUrl,
+      totalTrophies: formatted.length,
+      trophies: formatted,
+    };
+  }
+
+  const pairList = extractNameAndPsIconPairsFromHtml(payload, sourceUrl || "https://www.laps4.com/");
+  if (pairList.length > 0) {
+    const formatted = pairList.map((p, idx) => ({
+      name: p.name || `Trofeo ${idx + 1}`,
+      enName: "",
+      grade: p.grade || (idx === 0 ? "platinum" : "bronze"),
+      iconUrl: p.iconUrl,
+      requirement: p.requirement || "",
+      tags: [],
+      dlcGroup: p.dlcGroup || null,
+    }));
+    return {
+      schema: "guias-downloader-trophy-icons-v1",
+      gameTitle: gameTitle || "Juego",
+      console: preferredConsole || "PS5",
+      sourceUrl,
+      totalTrophies: formatted.length,
+      trophies: formatted,
+    };
+  }
+
+  throw new Error(
+    "No se encontraron trofeos con icono en esa dirección. Si la web bloquea proxies externos, abre la URL, pulsa Ctrl+U, copia el código HTML y pégalo aquí mismo o usa la Opción 1 (JSON).",
+  );
 }

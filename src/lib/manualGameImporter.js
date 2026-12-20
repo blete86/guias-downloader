@@ -40,6 +40,20 @@ export function buildSingleGameRequestTemplate(prefillName = "") {
   };
 }
 
+export function buildIconExtractionAiTemplate(prefillName = "", consolePref = "PS5", prefillUrl = "") {
+  return {
+    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo (o te pega junto a él una URL o el código fuente HTML de una página de trofeos como laps4.com, exophase.com, psnprofiles.com o psn.gg) para generar un archivo JSON oficial de iconos y trofeos compatible con su app PWA 'Guías Downloader'. NO pidas aclaraciones ni des explicaciones largas: procesa directamente la URL o el HTML proporcionado. REGLAS ESTRICTAS DE EXTRACCIÓN:\n1) Si la página es de LaPS4 (laps4.com/trofeos/...), prioriza la sección solicitada (por defecto '#trofeos-ps5', o '#trofeos-ps4' si solo existe PS4):\n   - Cada trofeo está en `<li class=\"laps4-psn-trophy\" data-type=\"platinum|gold|silver|bronze\" data-dlc=\"0|1\">`.\n   - El icono oficial PSN de alta resolución está en `<span class=\"laps4-psn-icon\"><img src=\"https://...\"></span>` (URL de `psnobj.prod.dl.playstation.net` o `image.api.playstation.com`).\n   - El nombre exacto del trofeo está en `.laps4-psn-tname` (IMPORTANTE: en los trofeos ocultos, el nombre real NO es 'Trofeo oculto X', sino que está dentro de `<details class=\"laps4-psn-hidden\">...<p class=\"laps4-psn-tname\"><strong>NOMBRE REAL</strong></p>`!).\n   - La descripción oficial está en `.laps4-psn-tdesc`.\n   - Si hay bloques de expansiones o DLCs (ej. cabecera 'Trofeos DLC de ...: Nombre del DLC' o `data-dlc != \"0\"` o `[DLC: Nombre]`), pon en `\"dlcGroup\"` únicamente el nombre limpio del DLC (ej. `\"La Orden de los Gigantes\"`); para los trofeos del juego base pon `\"dlcGroup\": null`.\n2) NUNCA inventes URLs de iconos ni nombres de trofeos. Si un trofeo es perdible (missable), añade `\"tags\": [\"Perdible\"]`.\n3) Devuelve SIEMPRE un archivo .JSON descargable (o bloque JSON limpio) con esta estructura exacta que la app importa directamente:\n{\n  \"schema\": \"guias-downloader-trophy-icons-v1\",\n  \"gameTitle\": \"Nombre del juego\",\n  \"console\": \"PS5\",\n  \"sourceUrl\": \"https://...\",\n  \"totalTrophies\": 33,\n  \"trophies\": [\n    {\n      \"name\": \"Nombre exacto del trofeo en español\",\n      \"enName\": \"\",\n      \"grade\": \"platinum|gold|silver|bronze\",\n      \"iconUrl\": \"https://psnobj.prod.dl.playstation.net/...png\",\n      \"requirement\": \"Descripción oficial del trofeo\",\n      \"tags\": [],\n      \"dlcGroup\": null\n    }\n  ]\n}",
+    schema: "guias-downloader-solicitud-iconos-ia-v1",
+    modo: "extractor_iconos_trofeos",
+    solicitud: {
+      nombre_juego: prefillName || "ESCRIBE_AQUI_EL_NOMBRE_DEL_JUEGO",
+      consola_preferida: consolePref || "PS5",
+      url_laps4_o_exophase: prefillUrl || "PEGA_AQUI_LA_URL_DE_LAPS4_O_ADJUNTA_EL_HTML_CTRL_U",
+      incluir_dlcs_separados: true,
+    },
+  };
+}
+
 export function buildBatchGamesRequestTemplate() {
   return {
     _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). MUY IMPORTANTE SOBRE TROFEOS PERDIBLES Y DLCs:\n1) TROFEOS PERDIBLES: Detecta todos los trofeos perdibles (missable) de cada juego y añádeles obligatoriamente \"Perdible\" en su array \"tags\" (\"tags\": [\"Perdible\"]), indicando también el total en \"specs.missableTrophies\".\n2) TROFEOS DE DLC: Pon \"dlcGroup\": null en todos los trofeos del juego base; si el juego tiene DLCs/expansiones con trofeos, inclúyelos al final indicando en \"dlcGroup\" el nombre oficial exacto de cada DLC para que la app los separe y agrupe por DLC.\nDevuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual, incluyendo tags:['Perdible'] y dlcGroup */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze').",
@@ -363,7 +377,17 @@ export async function applyManualGamesJsonPayload(
           if (rawTags.some((tg) => /online|multijugador|multiplayer/i.test(tg))) normTags.push("Online");
           if (!isMissable && rawTags.some((tg) => /historia|story/i.test(tg))) normTags.push("Historia");
 
-          const rawDlc = tr?.dlcGroup ?? tr?.dlc ?? tr?.expansion ?? null;
+          let cleanReq = reqStr;
+          let cleanHowTo = howToStr;
+          let inlineDlc = null;
+          const inlineM = cleanReq.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i) ||
+            cleanHowTo.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i);
+          if (inlineM) {
+            inlineDlc = (inlineM[1] || "Contenido descargable").trim();
+            cleanReq = cleanReq.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+            cleanHowTo = cleanHowTo.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+          }
+          const rawDlc = tr?.dlcGroup ?? tr?.dlc ?? tr?.expansion ?? inlineDlc ?? null;
           const cleanDlc =
             rawDlc &&
             typeof rawDlc === "string" &&
@@ -379,8 +403,8 @@ export async function applyManualGamesJsonPayload(
             grade: normalizeManualGrade(tr?.grade, tIdx),
             iconUrl: icon,
             iconLocked: Boolean(icon),
-            requirement: reqStr,
-            howTo: howToStr,
+            requirement: cleanReq,
+            howTo: cleanHowTo,
             howToSource: tr?.howToSource || (howToStr ? "guide" : null),
             detailUrl: tr?.detailUrl || null,
             tags: normTags,

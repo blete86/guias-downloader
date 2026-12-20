@@ -85,6 +85,7 @@ import {
   resolvePlayStationTrophyIconsWithReview,
   resolveSingleTrophyHowToOnDemand,
   shouldCheckTrophiesForGame,
+  extractStructuredTrophiesFromUrlOrHtml,
 } from "./trofeosPsn";
 export { detectPlayStationPlatform, fetchSingleTrophyHowTo, shouldCheckTrophiesForGame };
 import {
@@ -1788,4 +1789,321 @@ export async function applyCustomGameTitle(game, manualTitle = "", { useMetacrit
   };
 
   return persistUpdatedGameEverywhere(updated);
+}
+
+function normKeyForIconMatch(str = "") {
+  return String(str || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function tallyGradeCountsSimple(list = []) {
+  const counts = { platinum: 0, gold: 0, silver: 0, bronze: 0 };
+  for (const t of list) {
+    if (t?.grade in counts) counts[t.grade] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Aplica un JSON de trofeos/iconos (Opción 1 subida por archivo o Opción 2 extraída desde URL de LaPS4 / Exophase)
+ * sobre el juego actual:
+ *  - Si el juego ya tenía trofeos (con guías "Cómo lograrlo" o etiquetas Perdible), relaciona cada trofeo por nombre exacto/similar
+ *    conservando sus IDs, explicaciones y progreso, actualizando y bloqueando sus iconos reales (y añadiendo trofeos/DLCs que faltaran).
+ *  - Si el juego aún no tenía trofeos, carga directamente la lista completa con todos sus iconos bloqueados.
+ */
+export async function applyImportedTrophyIconsPayload(game, currentTrophiesData, rawJson) {
+  if (!game?.url) throw new Error("Juego no válido.");
+
+  let incomingList = [];
+  let sourceUrl = "";
+  let consoleBadge = "";
+
+  if (Array.isArray(rawJson)) {
+    incomingList = rawJson;
+  } else if (rawJson && typeof rawJson === "object") {
+    if (Array.isArray(rawJson.trophies)) {
+      incomingList = rawJson.trophies;
+      sourceUrl = rawJson.sourceUrl || "";
+      consoleBadge = rawJson.console || rawJson.consoleBadge || "";
+    } else if (Array.isArray(rawJson.game?.trophiesData?.trophies)) {
+      incomingList = rawJson.game.trophiesData.trophies;
+      consoleBadge = rawJson.game.trophiesData.consoleBadge || "";
+    } else if (Array.isArray(rawJson.trophiesData?.trophies)) {
+      incomingList = rawJson.trophiesData.trophies;
+      consoleBadge = rawJson.trophiesData.consoleBadge || "";
+    } else {
+      // Soportar también diccionario simple { "Nombre del trofeo": "https://...png" }
+      const entries = Object.entries(rawJson).filter(
+        ([k, v]) => !k.startsWith("_") && typeof v === "string" && /^https?:\/\//i.test(v.trim()),
+      );
+      if (entries.length > 0) {
+        incomingList = entries.map(([name, iconUrl]) => ({ name, iconUrl }));
+      }
+    }
+  }
+
+  const validIncoming = incomingList
+    .map((item, idx) => {
+      const name = String(item?.name || item?.title || item?.nombre || "").trim();
+      const icon = String(item?.iconUrl || item?.icon || item?.icono || "").trim();
+      let req = String(item?.requirement || item?.description || item?.descripcion || "").trim();
+      let inlineDlc = null;
+      const dlcM = req.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i);
+      if (dlcM) {
+        inlineDlc = (dlcM[1] || "DLC").trim();
+        req = req.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+      }
+      const rawDlc = item?.dlcGroup ?? item?.dlc ?? inlineDlc ?? null;
+      const dlcGroup =
+        rawDlc && typeof rawDlc === "string" && rawDlc.trim() && !/^(?:null|none|base|juego base)$/i.test(rawDlc.trim())
+          ? rawDlc.trim()
+          : null;
+      const gradeRaw = String(item?.grade || item?.type || "").toLowerCase();
+      const grade =
+        /plat/i.test(gradeRaw)
+          ? "platinum"
+          : /gold|oro/i.test(gradeRaw)
+            ? "gold"
+            : /silv|plat[ae]/i.test(gradeRaw)
+              ? "silver"
+              : /bron/i.test(gradeRaw)
+                ? "bronze"
+                : idx === 0 && !dlcGroup
+                  ? "platinum"
+                  : "bronze";
+      const rawTags = Array.isArray(item?.tags) ? item.tags.filter(Boolean) : [];
+      return {
+        name,
+        enName: String(item?.enName || "").trim(),
+        grade,
+        iconUrl: /^https?:\/\/|^data:image\//i.test(icon) ? icon : null,
+        requirement: req,
+        howTo: String(item?.howTo || "").trim(),
+        tags: rawTags,
+        dlcGroup,
+      };
+    })
+    .filter((x) => x.name.length >= 1);
+
+  if (!validIncoming.length) {
+    throw new Error("El archivo JSON no contiene trofeos válidos con nombre.");
+  }
+
+  const freshRec = await getCachedTrophies(game.url).catch(() => null);
+  const existingData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  const existingTrophies = Array.isArray(existingData?.trophies) ? existingData.trophies : [];
+
+  // Pre-hornear iconos externos a WebP permanente en lotes de 8 para que carguen en 0ms y nunca caduquen
+  const bakedUrlMap = new Map();
+  const urlsToBake = Array.from(new Set(validIncoming.map((x) => x.iconUrl).filter(Boolean)));
+  for (let i = 0; i < urlsToBake.length; i += 8) {
+    await Promise.all(
+      urlsToBake.slice(i, i + 8).map(async (u) => {
+        const baked = await bakeManualIconToPermanentDataUrl(u, 112);
+        bakedUrlMap.set(u, baked || u);
+      }),
+    );
+  }
+
+  const nowTs = Date.now();
+  let matchedCount = 0;
+  let addedCount = 0;
+  let finalTrophies = [];
+
+  if (existingTrophies.length > 0) {
+    const incomingByKey = new Map();
+    const usedIncomingIndices = new Set();
+    validIncoming.forEach((inc, idx) => {
+      const k = normKeyForIconMatch(inc.name);
+      if (k && !incomingByKey.has(k)) incomingByKey.set(k, { inc, idx });
+      const ek = normKeyForIconMatch(inc.enName);
+      if (ek && !incomingByKey.has(ek)) incomingByKey.set(ek, { inc, idx });
+    });
+
+    const sameLength = existingTrophies.length === validIncoming.length;
+
+    finalTrophies = existingTrophies.map((et, eIdx) => {
+      const ek = normKeyForIconMatch(et.name);
+      const eenk = normKeyForIconMatch(et.enName);
+      let hit = (ek && incomingByKey.get(ek)) || (eenk && incomingByKey.get(eenk)) || null;
+
+      // Búsqueda flexible por inclusión si algún signo difiere
+      if (!hit && ek.length >= 5) {
+        for (let j = 0; j < validIncoming.length; j += 1) {
+          if (usedIncomingIndices.has(j)) continue;
+          const candK = normKeyForIconMatch(validIncoming[j].name);
+          if (candK.length >= 5 && (candK.includes(ek) || ek.includes(candK))) {
+            hit = { inc: validIncoming[j], idx: j };
+            break;
+          }
+        }
+      }
+
+      if (!hit && sameLength && !usedIncomingIndices.has(eIdx)) {
+        hit = { inc: validIncoming[eIdx], idx: eIdx };
+      }
+
+      if (!hit) return et;
+      usedIncomingIndices.add(hit.idx);
+      const inc = hit.inc;
+      const finalIcon = inc.iconUrl ? bakedUrlMap.get(inc.iconUrl) || inc.iconUrl : et.iconUrl;
+      if (inc.iconUrl) matchedCount += 1;
+
+      const mergedTags = Array.from(new Set([...(et.tags || []), ...(inc.tags || [])]));
+      return {
+        ...et,
+        grade: inc.grade || et.grade,
+        iconUrl: finalIcon || et.iconUrl || null,
+        iconSourceUrl: inc.iconUrl || et.iconSourceUrl || null,
+        iconLocked: Boolean(finalIcon || et.iconLocked),
+        iconUpdatedTs: nowTs,
+        requirement: et.requirement || inc.requirement || "",
+        howTo: et.howTo || inc.howTo || "",
+        howToSource: et.howToSource || (inc.howTo ? "guide" : null),
+        tags: mergedTags,
+        dlcGroup: inc.dlcGroup || et.dlcGroup || null,
+      };
+    });
+
+    // Si el JSON/LaPS4 trae trofeos adicionales (por ejemplo DLCs nuevos o trofeos que faltaban), añadirlos al final
+    validIncoming.forEach((inc, idx) => {
+      if (usedIncomingIndices.has(idx)) return;
+      const existsAlready = finalTrophies.some((ft) => normKeyForIconMatch(ft.name) === normKeyForIconMatch(inc.name));
+      if (existsAlready) return;
+      const finalIcon = inc.iconUrl ? bakedUrlMap.get(inc.iconUrl) || inc.iconUrl : null;
+      addedCount += 1;
+      if (finalIcon) matchedCount += 1;
+      finalTrophies.push({
+        id: `${normKeyForIconMatch(inc.name).slice(0, 42)}-${finalTrophies.length + 1}`,
+        name: inc.name,
+        enName: inc.enName || "",
+        grade: inc.grade,
+        iconUrl: finalIcon,
+        iconSourceUrl: inc.iconUrl || null,
+        iconLocked: Boolean(finalIcon),
+        iconUpdatedTs: nowTs,
+        requirement: inc.requirement || "",
+        howTo: inc.howTo || "",
+        howToSource: inc.howTo ? "guide" : null,
+        detailUrl: null,
+        tags: inc.tags || [],
+        dlcGroup: inc.dlcGroup || null,
+      });
+    });
+  } else {
+    // El juego no tenía trofeos todavía: crear la ficha completa de trofeos desde este JSON / LaPS4!
+    finalTrophies = validIncoming.map((inc, idx) => {
+      const finalIcon = inc.iconUrl ? bakedUrlMap.get(inc.iconUrl) || inc.iconUrl : null;
+      if (finalIcon) matchedCount += 1;
+      addedCount += 1;
+      return {
+        id: `${normKeyForIconMatch(inc.name).slice(0, 42)}-${idx + 1}`,
+        name: inc.name,
+        enName: inc.enName || "",
+        grade: inc.grade,
+        iconUrl: finalIcon,
+        iconSourceUrl: inc.iconUrl || null,
+        iconLocked: Boolean(finalIcon),
+        iconUpdatedTs: nowTs,
+        requirement: inc.requirement || "",
+        howTo: inc.howTo || "",
+        howToSource: inc.howTo ? "guide" : null,
+        detailUrl: null,
+        tags: inc.tags || [],
+        dlcGroup: inc.dlcGroup || null,
+      };
+    });
+  }
+
+  const baseForCounts = finalTrophies.filter((t) => !t.dlcGroup);
+  const nextData = {
+    ...(existingData || {}),
+    consoleBadge: consoleBadge || existingData?.consoleBadge || "PS5",
+    sourceUrl: sourceUrl || existingData?.sourceUrl || null,
+    counts: tallyGradeCountsSimple(baseForCounts.length ? baseForCounts : finalTrophies),
+    specs: existingData?.specs || {
+      hours: "--",
+      difficulty: "--",
+      minPlaythroughs: "--",
+      onlineTrophies: "--",
+      missableTrophies: String(baseForCounts.filter((t) => t.tags?.includes("Perdible")).length || "--"),
+      difficultyAffects: "--",
+      cheatsAffect: "--",
+      requiresPsPlus: "--",
+    },
+    trophies: finalTrophies,
+    iconsResolved: finalTrophies.length > 0 && finalTrophies.every((t) => Boolean(t.iconUrl)),
+  };
+
+  await saveCachedTrophies(game.url, nextData);
+  const savedRec = await getCachedTrophies(game.url).catch(() => null);
+  scheduleAutoCloudSync();
+  return {
+    updatedData: savedRec?.data || nextData,
+    matchedCount,
+    addedCount,
+    totalCount: finalTrophies.length,
+  };
+}
+
+/**
+ * OPCIÓN 2 completa: Extrae desde una URL de LaPS4 / Exophase (o HTML pegado), genera el JSON descargable
+ * y, si `applyToGame` es true, relaciona y bloquea todos los trofeos/iconos en la ficha actual.
+ */
+export async function extractAndApplyTrophiesFromSourceUrl(
+  game,
+  currentTrophiesData,
+  urlOrHtml,
+  { applyToGame = true, preferredConsole = "PS5" } = {},
+) {
+  const jsonPayload = await extractStructuredTrophiesFromUrlOrHtml(urlOrHtml, {
+    gameTitle: game?.title || "",
+    preferredConsole,
+  });
+
+  if (!applyToGame) {
+    return { jsonPayload, updatedData: currentTrophiesData, matchedCount: 0, addedCount: 0 };
+  }
+
+  const applied = await applyImportedTrophyIconsPayload(game, currentTrophiesData, jsonPayload);
+  return {
+    jsonPayload,
+    updatedData: applied.updatedData,
+    matchedCount: applied.matchedCount,
+    addedCount: applied.addedCount,
+    totalCount: applied.totalCount,
+  };
+}
+
+/**
+ * Bloquea (o desbloquea) los trofeos e iconos detectados automáticamente en un juego para que la app
+ * NUNCA los actualice ni modifique por su cuenta (a partir de ese momento solo se pueden cambiar manualmente).
+ */
+export async function toggleLockDetectedGameTrophies(gameUrl, currentTrophiesData, lockState = true) {
+  if (!gameUrl) return currentTrophiesData;
+  const freshRec = await getCachedTrophies(gameUrl).catch(() => null);
+  const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  if (!baseData?.trophies?.length) return currentTrophiesData;
+
+  const nowTs = Date.now();
+  const nextTrophies = baseData.trophies.map((t) => ({
+    ...t,
+    iconLocked: lockState ? Boolean(t.iconUrl || t.iconLocked) : Boolean(t.iconLocked),
+    iconUpdatedTs: lockState && t.iconUrl ? (t.iconUpdatedTs || nowTs) : t.iconUpdatedTs,
+  }));
+
+  const nextData = {
+    ...baseData,
+    auto_locked: Boolean(lockState),
+    trophies: nextTrophies,
+    iconsResolved: lockState ? true : nextTrophies.every((t) => Boolean(t.iconUrl)),
+  };
+
+  await saveCachedTrophies(gameUrl, nextData);
+  const savedRec = await getCachedTrophies(gameUrl).catch(() => null);
+  scheduleAutoCloudSync();
+  return savedRec?.data || nextData;
 }

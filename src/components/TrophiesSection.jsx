@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   BookOpen,
+  Download,
+  FileJson,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -20,13 +23,18 @@ import {
   X,
 } from "lucide-react";
 import {
+  applyImportedTrophyIconsPayload,
   enrichCachedTrophiesIconsInBackground,
+  extractAndApplyTrophiesFromSourceUrl,
   fetchAndSaveSingleTrophyHowTo,
   fetchSingleTrophyHowTo,
   getOrFetchGameTrophies,
   reviewMissingTrophyIconsInteractive,
   saveSingleTrophyIconChoice,
+  toggleLockDetectedGameTrophies,
+  triggerDownload,
 } from "../lib/api";
+import { buildIconExtractionAiTemplate } from "../lib/manualGameImporter";
 import { getManualAiOnlyMode, hasGeminiApiKey } from "../lib/geminiAi";
 import { notifyAppEvent } from "../lib/appLogger";
 import SafeCoverImage from "./SafeCoverImage";
@@ -402,7 +410,7 @@ function TrophyItemCard({
             onDragOver={handleIconDragOver}
             onDragLeave={handleIconDragLeave}
             onDrop={handleIconDrop}
-            title={trophy.iconLocked ? "Icono bloqueado manualmente (solo editable a mano)" : "Arrastra aquí un icono o haz clic para asignarlo manualmente"}
+            title="Arrastra aquí un icono o haz clic para asignarlo manualmente"
             className={cn(
               "group/icon relative h-11 w-11 sm:h-12 sm:w-12 shrink-0 overflow-hidden rounded-xl border bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center transition-all cursor-pointer focus:outline-none",
               isDragOverIcon
@@ -438,19 +446,9 @@ function TrophyItemCard({
                 <Check className="h-4 w-4" />
               </span>
             ) : (
-              <>
-                {trophy.iconLocked && trophy.iconUrl && (
-                  <span
-                    data-testid="locked-trophy-icon-badge"
-                    className="pointer-events-none absolute bottom-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-slate-950/85 border border-cyan-400/50 text-cyan-300"
-                  >
-                    <Lock className="h-2 w-2" />
-                  </span>
-                )}
-                <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover/icon:opacity-100">
-                  <ImageIcon className="h-3.5 w-3.5 text-cyan-300" />
-                </span>
-              </>
+              <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover/icon:opacity-100">
+                <ImageIcon className="h-3.5 w-3.5 text-cyan-300" />
+              </span>
             )}
           </button>
 
@@ -567,6 +565,24 @@ function TrophyItemCard({
   );
 }
 
+function parseEffectiveDlcAndCleanTrophy(t) {
+  if (!t) return t;
+  if (t.dlcGroup) return t;
+  const req = String(t.requirement || "");
+  const how = String(t.howTo || "");
+  const m =
+    req.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i) ||
+    how.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i);
+  if (!m) return t;
+  const extractedDlc = (m[1] || "Contenido descargable").trim();
+  return {
+    ...t,
+    dlcGroup: extractedDlc,
+    requirement: req.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim(),
+    howTo: how.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim(),
+  };
+}
+
 export default function TrophiesSection({
   game,
   explicitPsConsole,
@@ -585,7 +601,24 @@ export default function TrophiesSection({
   const [query, setQuery] = useState("");
   const [gradeFilter, setGradeFilter] = useState("all");
 
-  // Ventana Emergente Interactiva de Selección / Aprendizaje de Iconos Reales de PlayStation
+  // Estado de expansión/contracción de cada bloque DLC (por defecto expandidos)
+  const [collapsedDlcs, setCollapsedDlcs] = useState({});
+
+  // Menú desplegable del botón "Iconos" + Modales de Opción 1 (JSON/IA) y Opción 2 (Extractor URL LaPS4)
+  const [iconsMenuOpen, setIconsMenuOpen] = useState(false);
+  const iconsMenuRef = useRef(null);
+  const jsonUploadInputRef = useRef(null);
+
+  const [option1Open, setOption1Open] = useState(false);
+  const [importingJsonBusy, setImportingJsonBusy] = useState(false);
+
+  const [option2Open, setOption2Open] = useState(false);
+  const [extractorInput, setExtractorInput] = useState("");
+  const [extractorConsole, setExtractorConsole] = useState("PS5");
+  const [extractorBusy, setExtractorBusy] = useState(false);
+  const [lastExtractedPayload, setLastExtractedPayload] = useState(null);
+
+  // Ventana Emergente Interactiva "Asignar Icono Real de Trofeo"
   const [iconReviewOpen, setIconReviewOpen] = useState(false);
   const [iconReviewQueue, setIconReviewQueue] = useState([]);
   const [iconReviewStep, setIconReviewStep] = useState(0);
@@ -600,6 +633,18 @@ export default function TrophiesSection({
 
   const aiReady = hasGeminiApiKey();
 
+  // Cerrar desplegable de Iconos al hacer clic fuera
+  useEffect(() => {
+    if (!iconsMenuOpen) return undefined;
+    const onDocClick = (e) => {
+      if (iconsMenuRef.current && !iconsMenuRef.current.contains(e.target)) {
+        setIconsMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [iconsMenuOpen]);
+
   useEffect(() => {
     let cancelled = false;
     const isFullReset = fullRefreshRev > 0;
@@ -608,7 +653,10 @@ export default function TrophiesSection({
     setLoadError(null);
     setQuery("");
     setGradeFilter("all");
+    setCollapsedDlcs({});
     setIconReviewOpen(false);
+    setIconsMenuOpen(false);
+    setLastExtractedPayload(null);
 
     getOrFetchGameTrophies(game, isFullReset ? "full_reset" : "cached", {
       manualAi: isFullReset,
@@ -622,8 +670,13 @@ export default function TrophiesSection({
       .then((res) => {
         if (cancelled) return;
         setData(res);
-        // Solo enriquecer en 2.º plano los trofeos que NO tengan icono ni estén bloqueados manualmente
-        if (res && !res.iconsResolved && res.trophies?.some((t) => !t.iconUrl && !t.iconLocked)) {
+        // No lanzar enriquecimiento automático si el juego está bloqueado o si todos los huecos están bloqueados
+        if (
+          res &&
+          !res.auto_locked &&
+          !res.iconsResolved &&
+          res.trophies?.some((t) => !t.iconUrl && !t.iconLocked)
+        ) {
           enrichCachedTrophiesIconsInBackground(game, res).then((withIcons) => {
             if (!cancelled && withIcons) setData(withIcons);
           });
@@ -643,15 +696,20 @@ export default function TrophiesSection({
     };
   }, [game?.url, fullRefreshRev]);
 
-  // Conjunto en vivo de TODOS los iconos ya asignados a algún trofeo para no volver a ofrecerlos repetidos
+  // Normalizar en memoria cualquier trofeo previo que llevara `[DLC: Nombre]` dentro del texto
+  const allTrophiesList = useMemo(
+    () => (data?.trophies || []).map(parseEffectiveDlcAndCleanTrophy),
+    [data],
+  );
+
   const usedIconsSet = useMemo(() => {
     const s = new Set();
-    for (const t of data?.trophies || []) {
+    for (const t of allTrophiesList) {
       if (t?.iconUrl) s.add(t.iconUrl);
       if (t?.iconSourceUrl) s.add(t.iconSourceUrl);
     }
     return s;
-  }, [data]);
+  }, [allTrophiesList]);
 
   const availablePoolIcons = useMemo(
     () => allPoolIcons.filter((item) => item?.iconUrl && !usedIconsSet.has(item.iconUrl)),
@@ -669,10 +727,9 @@ export default function TrophiesSection({
     setIconReviewOpen(true);
   };
 
-  // Arrastrar y soltar directo sobre cualquier tarjeta de trofeo -> bloquea el icono permanentemente!
   const handleDirectCardIconDrop = async (trophyId, extractedIconUrl) => {
     if (!data || !trophyId || !extractedIconUrl) return;
-    const targetName = data.trophies.find((t) => t.id === trophyId)?.name || "trofeo";
+    const targetName = allTrophiesList.find((t) => t.id === trophyId)?.name || "trofeo";
     const updated = await saveSingleTrophyIconChoice(game.url, data, trophyId, extractedIconUrl);
     setData(updated);
     setIconReviewQueue((prev) =>
@@ -683,13 +740,13 @@ export default function TrophiesSection({
           suggestions: (item.suggestions || []).filter((s) => s.iconUrl !== extractedIconUrl),
         })),
     );
-    notifyAppEvent(`Icono fijado y bloqueado manualmente en «${targetName}».`, "ok");
+    notifyAppEvent(`Icono guardado y bloqueado internamente en «${targetName}».`, "ok");
   };
 
-  // Clic sobre el icono de un trofeo concreto para cambiarlo manualmente
+  // Al pinchar en el icono de un trofeo concreto se abre "Asignar Icono Real de Trofeo", único lugar donde se informa si está bloqueado
   const handleOpenQuickSingleIconEditor = (trophy) => {
-    if (!data?.trophies?.length || !trophy) return;
-    const idx = data.trophies.findIndex((t) => t.id === trophy.id);
+    if (!allTrophiesList.length || !trophy) return;
+    const idx = allTrophiesList.findIndex((t) => t.id === trophy.id);
     const unusedPool = allPoolIcons.filter(
       (p) => p?.iconUrl && (!usedIconsSet.has(p.iconUrl) || p.iconUrl === trophy.iconSourceUrl || p.iconUrl === trophy.iconUrl),
     );
@@ -701,6 +758,8 @@ export default function TrophiesSection({
       trophyGrade: trophy.grade,
       trophyRequirement: trophy.requirement || "",
       dlcGroup: trophy.dlcGroup || null,
+      isLocked: Boolean(trophy.iconLocked || data?.auto_locked),
+      currentIconUrl: trophy.iconUrl || "",
       suggestions: unusedPool.slice(0, 8).map((p) => ({
         name: p.name || "Icono PSN",
         requirement: p.requirement || "",
@@ -713,22 +772,23 @@ export default function TrophiesSection({
     setIconReviewStep(0);
     setShowFullIconPool(unusedPool.length > 0);
     setManualIconUrlInput("");
-    setSelectedCandidateUrl(unusedPool[0]?.iconUrl || "");
+    setSelectedCandidateUrl(unusedPool[0]?.iconUrl || trophy.iconUrl || "");
     setIconReviewOpen(true);
   };
 
-  // Acción 1 (GRATIS, 0 tokens IA): Buscar iconos en Exophase ES / LaPS4 / PSN + abrir asistente respetando iconos bloqueados
   const handleManualIconsOnly = async (explicitSourceUrl = "") => {
-    if (searchingIcons || updatingMissing || loading || !data?.trophies?.length) return;
+    setIconsMenuOpen(false);
+    if (searchingIcons || updatingMissing || loading || !allTrophiesList.length) return;
     const cleanExplicit = typeof explicitSourceUrl === "string" ? explicitSourceUrl.trim() : "";
     setSearchingIcons(true);
     if (cleanExplicit) setLoadingCustomSource(true);
     setLoadError(null);
 
     try {
-      const missingBefore = data.trophies.filter((t) => !t.iconUrl && !t.iconLocked).length;
+      const missingBefore = allTrophiesList.filter((t) => !t.iconUrl && !t.iconLocked).length;
       if (missingBefore === 0 && !cleanExplicit) {
-        notifyAppEvent("Todos los trofeos tienen ya su icono asignado (los manuales están bloqueados).", "info");
+        // Si ya están todos pero el usuario abrió el asistente desde el menú, abrir el primer trofeo para edición manual
+        handleOpenQuickSingleIconEditor(allTrophiesList[0]);
         return;
       }
 
@@ -749,14 +809,14 @@ export default function TrophiesSection({
             ? reviewRes.autoMatchedCount > 0
               ? `Asignados ${reviewRes.autoMatchedCount} iconos exactos (Exophase/LaPS4). Confirma los ${reviewRes.ambiguousQueue.length} restantes.`
               : `Catálogo de ${reviewRes.allPoolIcons.length} iconos cargado. Elige cada icono en la ventana.`
-            : "Pega en la ventana el enlace del juego en Exophase, LaPS4 o psn.gg para extraer todos sus iconos.",
+            : "Usa la Opción 2 (URL LaPS4) o pega arriba el enlace del juego para cargar sus iconos.",
           foundAnyCandidates ? "ok" : "info",
         );
       } else if (reviewRes.autoMatchedCount > 0) {
         notifyAppEvent(`Completados automáticamente ${reviewRes.autoMatchedCount} iconos oficiales en español.`, "ok");
         setIconReviewOpen(false);
       } else {
-        notifyAppEvent("No quedaron iconos pendientes por asignar.", "info");
+        notifyAppEvent("No quedaron iconos pendientes sin bloquear.", "info");
       }
     } catch (err) {
       const msg = err?.message || "No se pudieron consultar los iconos en PSN.";
@@ -768,17 +828,119 @@ export default function TrophiesSection({
     }
   };
 
-  // Acción 2 (MANUAL CON IA): Buscar o completar trofeos bajo clic expreso
+  // OPCIÓN 1.A: Descargar plantilla JSON con todas las instrucciones para cualquier IA
+  const handleDownloadOption1AiTemplate = () => {
+    const badge = explicitPsConsole || data?.consoleBadge || "PS5";
+    const tpl = buildIconExtractionAiTemplate(game?.title || "", badge, "");
+    const blob = new Blob([JSON.stringify(tpl, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const slug = (game?.title || "juego")
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    triggerDownload(url, `plantilla-iconos-ia-${slug || "juego"}.json`);
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    notifyAppEvent("Plantilla de instrucciones IA para iconos/trofeos descargada.", "ok");
+  };
+
+  // OPCIÓN 1.B: Subir el archivo .JSON generado por la IA (o por el extractor) y cargar/relacionar los trofeos e iconos en el juego
+  const handleUploadIconsJsonFile = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+
+    setImportingJsonBusy(true);
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText);
+      const res = await applyImportedTrophyIconsPayload(game, data, parsed);
+      setData(res.updatedData);
+      setOption1Open(false);
+      setIconsMenuOpen(false);
+      notifyAppEvent(
+        `JSON aplicado con éxito: ${res.matchedCount} iconos vinculados y bloqueados (${res.totalCount} trofeos en la ficha).`,
+        "ok",
+      );
+    } catch (err) {
+      notifyAppEvent(`Error al importar JSON de trofeos/iconos: ${err?.message || "Formato inválido"}`, "err");
+    } finally {
+      setImportingJsonBusy(false);
+    }
+  };
+
+  // OPCIÓN 2: Pasar URL de LaPS4 / Exophase (o código HTML Ctrl+U) para extraer, relacionar en la app y/o descargar su .JSON
+  const handleRunOption2Extractor = async (applyToCurrentGame = true) => {
+    if (!extractorInput.trim() || extractorBusy) return;
+    setExtractorBusy(true);
+    try {
+      const res = await extractAndApplyTrophiesFromSourceUrl(game, data, extractorInput.trim(), {
+        applyToGame: applyToCurrentGame,
+        preferredConsole: extractorConsole,
+      });
+      setLastExtractedPayload(res.jsonPayload);
+
+      if (applyToCurrentGame && res.updatedData) {
+        setData(res.updatedData);
+        notifyAppEvent(
+          `Extraídos y relacionados ${res.matchedCount} iconos oficiales (${res.totalCount} trofeos). También puedes descargar el JSON abajo.`,
+          "ok",
+        );
+      } else {
+        notifyAppEvent(
+          `Extraídos ${res.jsonPayload.totalTrophies} trofeos con icono desde la URL. Pulsa «Descargar JSON» o «Aplicar al juego».`,
+          "ok",
+        );
+      }
+    } catch (err) {
+      notifyAppEvent(err?.message || "No se pudo extraer la lista desde esa URL.", "err");
+    } finally {
+      setExtractorBusy(false);
+    }
+  };
+
+  const handleDownloadExtractedJson = (payloadObj = lastExtractedPayload) => {
+    if (!payloadObj) return;
+    const blob = new Blob([JSON.stringify(payloadObj, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const slug = (payloadObj.gameTitle || game?.title || "trofeos")
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    triggerDownload(url, `${slug}-iconos-${(payloadObj.console || "ps5").toLowerCase()}.json`);
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    notifyAppEvent("Archivo JSON de trofeos e iconos descargado.", "ok");
+  };
+
+  // BLOQUEAR / DESBLOQUEAR TROFEOS DETECTADOS AUTOMÁTICAMENTE
+  const handleToggleLockAllDetected = async () => {
+    setIconsMenuOpen(false);
+    if (!data?.trophies?.length) return;
+    const nextLock = !data.auto_locked;
+    const updated = await toggleLockDetectedGameTrophies(game.url, data, nextLock);
+    setData(updated);
+    notifyAppEvent(
+      nextLock
+        ? `Trofeos e iconos de «${game.title}» bloqueados: solo podrán modificarse manualmente.`
+        : `Desbloqueada la actualización automática de trofeos generales en «${game.title}» (los iconos editados a mano siguen protegidos).`,
+      nextLock ? "ok" : "info",
+    );
+  };
+
   const handleManualSearchTrophiesAi = async () => {
     if (updatingMissing || searchingIcons || loading) return;
-    const isManualFicha = Boolean(data?.manual_override || game?.manual_json_override);
-    if (isManualFicha && data?.trophies?.length > 0) {
-      return handleManualIconsOnly("");
+    const isProtected = Boolean(data?.manual_override || data?.auto_locked || game?.manual_json_override);
+    if (isProtected && allTrophiesList.length > 0) {
+      notifyAppEvent("Los trofeos de este juego están bloqueados frente a cambios automáticos.", "info");
+      return;
     }
 
     setUpdatingMissing(true);
     setLoadError(null);
-    const haveCount = data?.trophies?.length || 0;
+    const haveCount = allTrophiesList.length;
 
     try {
       const res = await getOrFetchGameTrophies(game, "missing_only", {
@@ -856,10 +1018,11 @@ export default function TrophiesSection({
 
   const currentReviewItem = iconReviewQueue[iconReviewStep] || null;
 
-  // Filtrar en vivo las sugerencias del paso actual para que NINGÚN icono ya seleccionado aparezca de nuevo!
   const currentVisibleSuggestions = useMemo(() => {
     if (!currentReviewItem?.suggestions?.length) return [];
-    return currentReviewItem.suggestions.filter((s) => s?.iconUrl && !usedIconsSet.has(s.iconUrl));
+    return currentReviewItem.suggestions.filter(
+      (s) => s?.iconUrl && (!usedIconsSet.has(s.iconUrl) || s.iconUrl === currentReviewItem.currentIconUrl),
+    );
   }, [currentReviewItem, usedIconsSet]);
 
   const moveReviewStep = (nextIdx) => {
@@ -882,7 +1045,6 @@ export default function TrophiesSection({
     const chosenUrl = (explicitUrl || manualIconUrlInput.trim() || selectedCandidateUrl || "").trim();
     if (!chosenUrl || (!/^https?:\/\//i.test(chosenUrl) && !chosenUrl.startsWith("data:image/"))) return;
 
-    // Buscar metadatos del candidato elegido para que el cerebro adaptativo aprenda el emparejamiento!
     const matchedCand =
       (currentReviewItem.suggestions || []).find((s) => s.iconUrl === chosenUrl) ||
       allPoolIcons.find((p) => p.iconUrl === chosenUrl) ||
@@ -895,7 +1057,6 @@ export default function TrophiesSection({
       });
       setData(updated);
 
-      // Eliminar este trofeo de la cola Y quitar `chosenUrl` de todos los siguientes pasos para que jamás vuelva a salir repetido!
       const nextUsed = new Set(usedIconsSet);
       nextUsed.add(chosenUrl);
 
@@ -909,7 +1070,7 @@ export default function TrophiesSection({
       if (remainingQueue.length === 0) {
         setIconReviewQueue([]);
         setIconReviewOpen(false);
-        notifyAppEvent("Iconos guardados, bloqueados y aprendidos en memoria local.", "ok");
+        notifyAppEvent("Icono guardado y bloqueado internamente en tu memoria local.", "ok");
       } else {
         const nextIdx = Math.min(iconReviewStep, remainingQueue.length - 1);
         setIconReviewQueue(remainingQueue);
@@ -938,9 +1099,12 @@ export default function TrophiesSection({
 
   const completedSet = useMemo(() => new Set(completedTrophies), [completedTrophies]);
 
-  const allTrophiesList = data?.trophies || [];
   const baseTrophiesAll = useMemo(() => allTrophiesList.filter((t) => !t.dlcGroup), [allTrophiesList]);
   const dlcTrophiesAll = useMemo(() => allTrophiesList.filter((t) => Boolean(t.dlcGroup)), [allTrophiesList]);
+  const missableTrophiesAll = useMemo(
+    () => allTrophiesList.filter((t) => t.tags?.some((tg) => /perdible|missable/i.test(tg))),
+    [allTrophiesList],
+  );
 
   const filteredTrophies = useMemo(() => {
     const term = normalize(query);
@@ -949,12 +1113,10 @@ export default function TrophiesSection({
     return allTrophiesList.filter((t) => {
       if (gradeFilter === "dlc" && !t.dlcGroup) return false;
       if (gradeFilter === "base" && t.dlcGroup) return false;
+      if (gradeFilter === "missable" && !t.tags?.some((tg) => /perdible|missable/i.test(tg))) return false;
       if (gradeFilter === "pending" && completedSet.has(t.id)) return false;
       if (
-        gradeFilter !== "all" &&
-        gradeFilter !== "pending" &&
-        gradeFilter !== "dlc" &&
-        gradeFilter !== "base" &&
+        !["all", "pending", "dlc", "base", "missable"].includes(gradeFilter) &&
         t.grade !== gradeFilter
       ) {
         return false;
@@ -967,7 +1129,6 @@ export default function TrophiesSection({
     });
   }, [allTrophiesList, query, gradeFilter, completedSet]);
 
-  // Separar los trofeos filtrados en Juego Base vs Grupos por nombre de cada DLC
   const { filteredBaseTrophies, filteredDlcGroups } = useMemo(() => {
     const base = [];
     const dlcMap = new Map();
@@ -988,12 +1149,17 @@ export default function TrophiesSection({
     return { filteredBaseTrophies: base, filteredDlcGroups: groups };
   }, [filteredTrophies, completedSet]);
 
+  const toggleDlcCollapse = (dlcName) => {
+    setCollapsedDlcs((prev) => ({ ...prev, [dlcName]: !prev[dlcName] }));
+  };
+
   if (!loading && !data && !explicitPsConsole && !game?.is_catalog_only) {
     return null;
   }
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
-  const isManualProtected = Boolean(data?.manual_override || game?.manual_json_override);
+  const isManualProtected = Boolean(data?.manual_override || data?.auto_locked || game?.manual_json_override);
+  const isAutoLocked = Boolean(data?.auto_locked);
   const missingIconsCount = allTrophiesList.filter((t) => !t.iconUrl && !t.iconLocked).length;
 
   const platinumRows = data
@@ -1016,6 +1182,15 @@ export default function TrophiesSection({
 
   return (
     <section className="space-y-5 min-w-0" data-testid="ps-trophies-section">
+      {/* Input oculto para subir JSON directo de la Opción 1 */}
+      <input
+        ref={jsonUploadInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={handleUploadIconsJsonFile}
+        className="hidden"
+      />
+
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
           <h2 className="font-heading text-2xl sm:text-3xl font-black uppercase tracking-tight text-white">
@@ -1024,9 +1199,9 @@ export default function TrophiesSection({
           <span className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-mono2 font-bold uppercase tracking-wider text-sky-300">
             {badgeConsole}
           </span>
-          {isManualProtected && (
+          {data?.manual_override && (
             <span
-              title="Trofeos blindados por JSON manual: protegidos frente a cambios de texto y gasto de IA"
+              title="Trofeos importados por JSON manual"
               className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-mono2 font-bold uppercase tracking-wider text-amber-300"
             >
               JSON Manual
@@ -1055,22 +1230,110 @@ export default function TrophiesSection({
             </button>
           )}
 
-          {!loading && data && (
-            <button
-              type="button"
-              data-testid="trophies-icons-only-button"
-              disabled={searchingIcons || updatingMissing}
-              onClick={() => handleManualIconsOnly("")}
-              title="Buscar iconos reales pendientes en Exophase ES / LaPS4 (respeta intactos los iconos puestos a mano)"
-              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20 transition-colors disabled:opacity-55"
-            >
-              {searchingIcons ? (
-                <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
-              ) : (
-                <ImageIcon className="h-3 w-3 text-cyan-300" />
+          {/* BOTÓN DESPLEGABLE UNIFICADO DE ICONOS (OPCIÓN 1 JSON/IA + OPCIÓN 2 URL LAPS4 + ASISTENTE + BLOQUEAR TROFEOS) */}
+          {!loading && (
+            <div ref={iconsMenuRef} className="relative">
+              <button
+                type="button"
+                data-testid="trophies-icons-dropdown-button"
+                disabled={searchingIcons || updatingMissing || importingJsonBusy}
+                onClick={() => setIconsMenuOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-cyan-500/45 bg-cyan-500/12 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/22 transition-colors disabled:opacity-55"
+              >
+                {searchingIcons || importingJsonBusy ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
+                ) : (
+                  <ImageIcon className="h-3 w-3 text-cyan-300" />
+                )}
+                <span>{data && missingIconsCount > 0 ? `Iconos (${missingIconsCount})` : "Iconos"}</span>
+                <ChevronDown className={cn("h-3.5 w-3.5 text-cyan-300 transition-transform", iconsMenuOpen && "rotate-180")} />
+              </button>
+
+              {iconsMenuOpen && (
+                <div
+                  data-testid="trophies-icons-dropdown-menu"
+                  className="absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl border border-cyan-400/35 bg-[#080e1a]/98 p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.85)] backdrop-blur-xl z-50 space-y-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIconsMenuOpen(false);
+                      setOption1Open(true);
+                    }}
+                    className="w-full flex items-start gap-2.5 rounded-xl px-3 py-2 text-left hover:bg-cyan-500/15 transition-colors"
+                  >
+                    <FileJson className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white">Opción 1 · Plantilla IA y Subir JSON</p>
+                      <p className="text-[11px] text-slate-400 leading-snug">
+                        Descarga instrucciones para cualquier IA o sube el JSON resultante para cargar trofeos e iconos.
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIconsMenuOpen(false);
+                      setExtractorConsole(badgeConsole === "PS4" ? "PS4" : "PS5");
+                      setOption2Open(true);
+                    }}
+                    className="w-full flex items-start gap-2.5 rounded-xl px-3 py-2 text-left hover:bg-cyan-500/15 transition-colors"
+                  >
+                    <Globe className="mt-0.5 h-4 w-4 shrink-0 text-cyan-300" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white">Opción 2 · Extraer desde URL (LaPS4)</p>
+                      <p className="text-[11px] text-slate-400 leading-snug">
+                        Pega la URL de LaPS4 / Exophase para extraer, relacionar trofeos e iconos y crear el JSON.
+                      </p>
+                    </div>
+                  </button>
+
+                  {allTrophiesList.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleManualIconsOnly("")}
+                        className="w-full flex items-start gap-2.5 rounded-xl px-3 py-2 text-left hover:bg-cyan-500/15 transition-colors"
+                      >
+                        <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-white">
+                            Buscar y emparejar iconos ({missingIconsCount} pendientes)
+                          </p>
+                          <p className="text-[11px] text-slate-400 leading-snug">
+                            Busca automáticamente en Exophase ES / LaPS4 y abre el selector paso a paso.
+                          </p>
+                        </div>
+                      </button>
+
+                      <div className="border-t border-cyan-500/15 pt-1">
+                        <button
+                          type="button"
+                          data-testid="toggle-lock-detected-trophies-button"
+                          onClick={handleToggleLockAllDetected}
+                          className="w-full flex items-start gap-2.5 rounded-xl px-3 py-2 text-left hover:bg-indigo-500/15 transition-colors"
+                        >
+                          <Lock className={cn("mt-0.5 h-4 w-4 shrink-0", isAutoLocked ? "text-cyan-300" : "text-slate-400")} />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white">
+                              {isAutoLocked
+                                ? "Trofeos bloqueados (clic para desbloquear)"
+                                : "Bloquear trofeos e iconos detectados"}
+                            </p>
+                            <p className="text-[11px] text-slate-400 leading-snug">
+                              {isAutoLocked
+                                ? "Protegidos: la app no los cambiará sola (solo editables manualmente)."
+                                : "Fija la lista e iconos actuales para que nunca cambien automáticamente."}
+                            </p>
+                          </div>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
               )}
-              <span>{missingIconsCount > 0 ? `Iconos (${missingIconsCount})` : "Iconos"}</span>
-            </button>
+            </div>
           )}
 
           {!loading && !isManualProtected && (
@@ -1091,7 +1354,7 @@ export default function TrophiesSection({
             </button>
           )}
 
-          {data?.sourceUrl && (
+          {data?.sourceUrl && /^https?:\/\//i.test(data.sourceUrl) && (
             <a
               href={data.sourceUrl}
               target="_blank"
@@ -1111,45 +1374,41 @@ export default function TrophiesSection({
         </div>
       ) : !data ? (
         <div className="panel p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-slate-300">
-          {!aiReady ? (
-            <>
-              <span>
-                No hay lista web directa disponible. Configura una API Key gratuita en Configuración para poder buscar
-                trofeos manualmente con IA cuando lo necesites.
-              </span>
-              {onOpenSettings && (
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 transition-colors"
-                >
-                  Configurar APIs
-                </button>
-              )}
-            </>
-          ) : (
-            <>
-              <span className="text-slate-400">
-                {loadError ||
-                  (getManualAiOnlyMode()
-                    ? `Modo «IA solo manual» activo: pulsa el botón de la derecha si quieres consultar los trofeos de «${game.title}» con IA.`
-                    : `Búsqueda automática bloqueada tras el primer intento sin trofeos publicados para «${game.title}» (0 gasto de tokens al abrir la ficha).`)}
-              </span>
+          <span className="text-slate-400">
+            {loadError ||
+              `No hay lista automática cargada todavía para «${game.title}». Puedes usar el menú «Iconos» (Opción 1 JSON o Opción 2 URL de LaPS4) o buscar con IA.`}
+          </span>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setOption2Open(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/45 bg-cyan-500/15 px-3.5 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>Cargar desde URL LaPS4</span>
+            </button>
+            {aiReady ? (
               <button
                 type="button"
                 onClick={handleManualSearchTrophiesAi}
                 disabled={updatingMissing}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-fuchsia-400/45 bg-fuchsia-500/15 px-3.5 py-1.5 text-xs font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25 transition-colors"
+                className="inline-flex items-center gap-1.5 rounded-full border border-fuchsia-400/45 bg-fuchsia-500/15 px-3.5 py-1.5 text-xs font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25 transition-colors"
               >
-                {updatingMissing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <GeminiStarGlyph className="h-3.5 w-3.5" />
-                )}
-                <span>Buscar trofeos con IA</span>
+                {updatingMissing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <GeminiStarGlyph className="h-3.5 w-3.5" />}
+                <span>Buscar con IA</span>
               </button>
-            </>
-          )}
+            ) : (
+              onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-cyan-500 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 transition-colors"
+                >
+                  Configurar APIs
+                </button>
+              )
+            )}
+          </div>
         </div>
       ) : (
         <>
@@ -1228,6 +1487,7 @@ export default function TrophiesSection({
                   )}
                 </div>
 
+                {/* BARRA DE FILTROS COMPLETA: Todos, Platino, Oro, Plata, Bronce, Perdibles, Pendientes, DLC */}
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[
                     {
@@ -1235,12 +1495,17 @@ export default function TrophiesSection({
                       label: `Todos (${totalTrophies}${expectedTotal > totalTrophies ? `/${expectedTotal}` : ""})`,
                     },
                     ...(dlcTrophiesAll.length > 0
-                      ? [{ id: "base", label: `Juego Base (${baseTrophiesAll.length})` }]
+                      ? [{ id: "base", label: `Base (${baseTrophiesAll.length})` }]
                       : []),
                     { id: "platinum", label: "Platino", cup: "platinum" },
                     { id: "gold", label: "Oro", cup: "gold" },
                     { id: "silver", label: "Plata", cup: "silver" },
                     { id: "bronze", label: "Bronce", cup: "bronze" },
+                    {
+                      id: "missable",
+                      label: missableTrophiesAll.length > 0 ? `Perdibles (${missableTrophiesAll.length})` : "Perdibles",
+                      isMissableBtn: true,
+                    },
                     { id: "pending", label: "Pendientes" },
                     ...(dlcTrophiesAll.length > 0
                       ? [{ id: "dlc", label: `DLC (${dlcTrophiesAll.length})`, isDlcBtn: true }]
@@ -1256,13 +1521,18 @@ export default function TrophiesSection({
                         gradeFilter === f.id
                           ? f.isDlcBtn
                             ? "border-indigo-400 bg-indigo-500/25 text-white"
-                            : "border-cyan-400 bg-cyan-500/20 text-white"
+                            : f.isMissableBtn
+                              ? "border-rose-400 bg-rose-500/25 text-white"
+                              : "border-cyan-400 bg-cyan-500/20 text-white"
                           : f.isDlcBtn
                             ? "border-indigo-400/35 bg-indigo-500/10 text-indigo-200 hover:border-indigo-300"
-                            : "border-cyan-500/20 bg-[#070a10]/60 text-slate-400 hover:text-slate-200",
+                            : f.isMissableBtn
+                              ? "border-rose-500/30 bg-rose-500/[0.08] text-rose-200 hover:border-rose-400/60"
+                              : "border-cyan-500/20 bg-[#070a10]/60 text-slate-400 hover:text-slate-200",
                       )}
                     >
                       {f.cup && <TrophyCupIcon grade={f.cup} className="h-3.5 w-3.5" />}
+                      {f.isMissableBtn && <AlertTriangle className="h-3 w-3 text-rose-300" />}
                       {f.isDlcBtn && <Layers className="h-3 w-3 text-indigo-300" />}
                       {f.label}
                     </button>
@@ -1272,11 +1542,13 @@ export default function TrophiesSection({
 
               {filteredTrophies.length === 0 ? (
                 <div className="panel p-6 text-center text-sm text-slate-400">
-                  No hay trofeos que coincidan con «{query}» en este filtro.
+                  {gradeFilter === "missable" && !query
+                    ? "Este juego no tiene trofeos marcados como Perdibles."
+                    : `No hay trofeos que coincidan${query ? ` con «${query}»` : ""} en este filtro.`}
                 </div>
               ) : (
-                <div className="max-h-[680px] overflow-y-auto overflow-x-hidden space-y-5 pr-0.5">
-                  {/* Trofeos del Juego Base */}
+                <div className="max-h-[720px] overflow-y-auto overflow-x-hidden space-y-6 pr-0.5">
+                  {/* TROFEOS DEL JUEGO BASE */}
                   {filteredBaseTrophies.length > 0 && (
                     <div className="space-y-2.5">
                       {filteredBaseTrophies.map((t) => (
@@ -1295,52 +1567,71 @@ export default function TrophiesSection({
                     </div>
                   )}
 
-                  {/* Trofeos de Expansiones / DLCs ligeramente separados y agrupados por el nombre de cada DLC */}
+                  {/* SECCIÓN SEPARADA Y PLEGABLE / EXPANDIBLE PARA CADA DLC (ESTILO LAPS4 EN TONOS NEÓN OSCUROS) */}
                   {filteredDlcGroups.length > 0 && (
                     <div
                       data-testid="dlc-trophies-groups"
-                      className={cn(
-                        "space-y-5",
-                        filteredBaseTrophies.length > 0 && "border-t border-indigo-400/25 pt-5 mt-5",
-                      )}
+                      className={cn("space-y-4", filteredBaseTrophies.length > 0 && "pt-2")}
                     >
-                      {filteredDlcGroups.map((grp) => (
-                        <div
-                          key={grp.dlcName}
-                          className="rounded-2xl border border-indigo-400/25 bg-indigo-950/15 p-3 sm:p-4 space-y-3"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-400/20 pb-2.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="inline-flex items-center gap-1 rounded-md border border-indigo-400/45 bg-indigo-500/20 px-2 py-0.5 text-[10px] font-mono2 font-bold uppercase tracking-wider text-indigo-200">
-                                <Layers className="h-3 w-3 text-indigo-300" />
-                                DLC
-                              </span>
-                              <h3 className="font-heading text-base sm:text-lg font-black uppercase tracking-tight text-white">
-                                {grp.dlcName}
-                              </h3>
-                            </div>
-                            <span className="text-[11px] font-mono2 text-indigo-300">
-                              {grp.doneInDlc}/{grp.items.length} trofeos
-                            </span>
-                          </div>
+                      {filteredDlcGroups.map((grp) => {
+                        const isCollapsed = Boolean(collapsedDlcs[grp.dlcName]);
+                        return (
+                          <div
+                            key={grp.dlcName}
+                            data-testid="dlc-group-card"
+                            className="overflow-hidden rounded-2xl border border-indigo-400/35 border-l-4 border-l-indigo-400 bg-[#0b1020]/90 shadow-[0_6px_22px_rgba(30,41,59,0.45)]"
+                          >
+                            <button
+                              type="button"
+                              data-testid="dlc-group-toggle"
+                              onClick={() => toggleDlcCollapse(grp.dlcName)}
+                              className="w-full flex items-center justify-between gap-3 bg-indigo-500/[0.11] hover:bg-indigo-500/[0.17] px-4 py-3 text-left transition-colors"
+                            >
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <span className="inline-flex items-center gap-1 rounded-md border border-indigo-300/45 bg-indigo-500/25 px-2 py-0.5 text-[10px] font-mono2 font-bold uppercase tracking-wider text-indigo-100">
+                                  <Layers className="h-3 w-3 text-indigo-200" />
+                                  Trofeos DLC
+                                </span>
+                                <h3 className="font-heading text-sm sm:text-base font-black tracking-tight text-white break-words">
+                                  {grp.dlcName}{" "}
+                                  <span className="font-mono2 text-xs font-normal text-indigo-200/80">
+                                    ({grp.items.length})
+                                  </span>
+                                </h3>
+                              </div>
 
-                          <div className="space-y-2.5">
-                            {grp.items.map((t) => (
-                              <TrophyItemCard
-                                key={t.id}
-                                trophy={t}
-                                completed={completedSet.has(t.id)}
-                                sourceLabel="guía verificada"
-                                aiAvailable={aiReady && !isManualProtected}
-                                onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
-                                onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
-                                onDirectIconDrop={handleDirectCardIconDrop}
-                                onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
-                              />
-                            ))}
+                              <div className="flex shrink-0 items-center gap-2.5">
+                                <span className="text-[11px] font-mono2 text-indigo-200">
+                                  {grp.doneInDlc}/{grp.items.length}
+                                </span>
+                                {isCollapsed ? (
+                                  <ChevronDown className="h-4 w-4 text-indigo-200" />
+                                ) : (
+                                  <ChevronUp className="h-4 w-4 text-indigo-200" />
+                                )}
+                              </div>
+                            </button>
+
+                            {!isCollapsed && (
+                              <div className="p-3 sm:p-3.5 space-y-2.5 border-t border-indigo-400/20">
+                                {grp.items.map((t) => (
+                                  <TrophyItemCard
+                                    key={t.id}
+                                    trophy={t}
+                                    completed={completedSet.has(t.id)}
+                                    sourceLabel="guía verificada"
+                                    aiAvailable={aiReady && !isManualProtected}
+                                    onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
+                                    onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
+                                    onDirectIconDrop={handleDirectCardIconDrop}
+                                    onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
+                                  />
+                                ))}
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1350,7 +1641,153 @@ export default function TrophiesSection({
         </>
       )}
 
-      {/* VENTANA EMERGENTE INTERACTIVA PARA CONFIRMAR, APRENDER, ARRASTRAR O IMPORTAR ICONOS (EXCLUYENDO YA USADOS) */}
+      {/* MODAL OPCIÓN 1: PLANTILLA DE INSTRUCCIONES PARA CUALQUIER IA + SUBIR JSON RESULTANTE */}
+      <Dialog open={option1Open} onOpenChange={setOption1Open}>
+        <DialogContent
+          data-testid="option1-ai-json-icons-modal"
+          className="max-w-lg border-cyan-400/35 bg-[#070b14] p-5 sm:p-6 space-y-4"
+        >
+          <DialogTitle className="flex items-center gap-2 font-heading text-lg font-black uppercase tracking-tight text-white">
+            <FileJson className="h-5 w-5 text-amber-300" />
+            Opción 1 · Plantilla IA y Cargar JSON de Trofeos
+          </DialogTitle>
+
+          <div className="space-y-3 text-xs text-slate-300 leading-relaxed">
+            <div className="rounded-xl border border-amber-400/25 bg-amber-500/[0.06] p-3.5 space-y-2.5">
+              <p className="font-bold text-amber-200">Paso 1: Descargar plantilla lista para cualquier IA</p>
+              <p className="text-slate-300">
+                Incluye todas las instrucciones técnicas (estructura HTML de LaPS4, trofeos ocultos, separación PS5/PS4,
+                etiquetas Perdible y agrupación por DLC) pre-rellenada con <strong>{game.title}</strong>. Adjúntasela a
+                cualquier IA junto con la URL o el código fuente HTML de los trofeos.
+              </p>
+              <button
+                type="button"
+                data-testid="download-option1-template-btn"
+                onClick={handleDownloadOption1AiTemplate}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-500/20 px-3.5 py-2 text-xs font-bold text-amber-100 hover:bg-amber-500/30 transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Descargar plantilla para IA (.json)
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-cyan-400/25 bg-cyan-500/[0.06] p-3.5 space-y-2.5">
+              <p className="font-bold text-cyan-200">Paso 2: Subir el JSON resultante a la ficha</p>
+              <p className="text-slate-300">
+                Sube el archivo <code>.json</code> que te haya devuelto la IA (o el descargado con la Opción 2). La app
+                cargará los trofeos, vinculará cada icono oficial por su nombre exacto y los dejará bloqueados.
+              </p>
+              <button
+                type="button"
+                data-testid="upload-option1-json-btn"
+                disabled={importingJsonBusy}
+                onClick={() => jsonUploadInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50 transition-colors"
+              >
+                {importingJsonBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                {importingJsonBusy ? "Procesando e incrustando iconos…" : "Subir archivo .JSON de trofeos"}
+              </button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* MODAL OPCIÓN 2: EXTRAER Y RELACIONAR DIRECTAMENTE DESDE URL DE LAPS4 / EXOPHASE (O HTML) */}
+      <Dialog open={option2Open} onOpenChange={setOption2Open}>
+        <DialogContent
+          data-testid="option2-url-extractor-modal"
+          className="max-w-xl border-cyan-400/35 bg-[#070b14] p-5 sm:p-6 space-y-4"
+        >
+          <DialogTitle className="flex items-center gap-2 font-heading text-lg font-black uppercase tracking-tight text-white">
+            <Globe className="h-5 w-5 text-cyan-400" />
+            Opción 2 · Extraer y Relacionar desde URL (LaPS4 / Exophase)
+          </DialogTitle>
+
+          <div className="space-y-3 text-xs text-slate-300">
+            <p className="leading-relaxed text-slate-300">
+              Pega la URL de <strong>laps4.com/trofeos/...</strong> (ej.{" "}
+              <code className="text-cyan-300">https://www.laps4.com/trofeos/octopath-traveler-ii/#trofeos-ps5</code>) o de
+              Exophase. Si alguna red bloquea el acceso directo, también puedes pegar aquí el código fuente HTML (
+              <code>Ctrl + U</code>).
+            </p>
+
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold text-slate-400">Lista preferida si hay varias consolas:</span>
+              {["PS5", "PS4"].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setExtractorConsole(c)}
+                  className={cn(
+                    "rounded-lg border px-2.5 py-1 text-xs font-mono2 font-bold transition-colors",
+                    extractorConsole === c
+                      ? "border-cyan-400 bg-cyan-500/20 text-white"
+                      : "border-slate-700 bg-[#0b111c] text-slate-400 hover:text-white",
+                  )}
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+
+            <textarea
+              rows={3}
+              data-testid="option2-url-or-html-input"
+              value={extractorInput}
+              onChange={(e) => setExtractorInput(e.target.value)}
+              placeholder="https://www.laps4.com/trofeos/...#trofeos-ps5  (o pega el código HTML de Ctrl+U)"
+              className="w-full rounded-xl border border-cyan-500/30 bg-[#05080f] p-3 text-xs text-slate-100 outline-none focus:border-cyan-400"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                disabled={!extractorInput.trim() || extractorBusy}
+                onClick={() => handleRunOption2Extractor(false)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+              >
+                {extractorBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileJson className="h-3.5 w-3.5" />}
+                Solo extraer para JSON
+              </button>
+
+              <button
+                type="button"
+                data-testid="option2-extract-and-apply-btn"
+                disabled={!extractorInput.trim() || extractorBusy}
+                onClick={() => handleRunOption2Extractor(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
+              >
+                {extractorBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                Extraer y relacionar en el juego
+              </button>
+            </div>
+
+            {lastExtractedPayload && (
+              <div className="rounded-xl border border-cyan-400/30 bg-cyan-500/[0.08] p-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="font-bold text-cyan-200">
+                    {lastExtractedPayload.totalTrophies} trofeos extraídos ({lastExtractedPayload.console})
+                  </p>
+                  <p className="text-[11px] text-slate-300">
+                    Con nombres exactos en español, ocultos destapados e iconos oficiales PSN.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="option2-download-json-btn"
+                  onClick={() => handleDownloadExtractedJson(lastExtractedPayload)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-300/50 bg-cyan-400/20 px-3 py-1.5 text-xs font-bold text-cyan-100 hover:bg-cyan-400/30"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Descargar .JSON
+                </button>
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* VENTANA EMERGENTE "ASIGNAR ICONO REAL DE TROFEO" (ÚNICO LUGAR DONDE SE MUESTRA SI ESTÁ BLOQUEADO INTERNAMENTE) */}
       <Dialog open={iconReviewOpen && Boolean(currentReviewItem)} onOpenChange={setIconReviewOpen}>
         <DialogContent
           className="max-w-2xl max-h-[90vh] overflow-y-auto border-cyan-400/35 bg-[#070b14] p-4 sm:p-6"
@@ -1370,6 +1807,18 @@ export default function TrophiesSection({
 
           {currentReviewItem && (
             <div className="mt-3 space-y-4">
+              {/* Indicador interno exclusivo de esta ventana emergente si el icono ya estaba bloqueado manualmente */}
+              {currentReviewItem.isLocked && (
+                <div
+                  data-testid="modal-internal-lock-status"
+                  className="rounded-xl border border-cyan-400/35 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200 flex items-center justify-between gap-2"
+                >
+                  <span>
+                    Estado interno: <strong>Icono bloqueado frente a cambios automáticos</strong> (solo cambiará si aceptas o sueltas otro aquí).
+                  </span>
+                </div>
+              )}
+
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1381,7 +1830,7 @@ export default function TrophiesSection({
               >
                 <label className="flex items-center gap-1.5 text-[11px] font-semibold text-cyan-300">
                   <Globe className="h-3.5 w-3.5 text-cyan-400" />
-                  ¿Tienes el enlace del juego en Exophase ES, LaPS4, PSNProfiles o psn.gg? Pégalo para cargar todos sus iconos:
+                  ¿Tienes el enlace del juego en Exophase ES, LaPS4, PSNProfiles o psn.gg? Pégalo para cargar sus iconos disponibles:
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -1389,7 +1838,7 @@ export default function TrophiesSection({
                     data-source-url-input="1"
                     value={customSourcePageUrl}
                     onChange={(e) => setCustomSourcePageUrl(e.target.value)}
-                    placeholder="Ej: https://www.exophase.com/game/.../trophies/es/ o https://www.laps4.com/trofeos/..."
+                    placeholder="Ej: https://www.laps4.com/trofeos/...#trofeos-ps5 o https://www.exophase.com/..."
                     className="min-w-0 flex-1 rounded-lg border border-cyan-500/30 bg-[#05080f] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
                   />
                   <button
@@ -1467,8 +1916,8 @@ export default function TrophiesSection({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-semibold text-cyan-300">
                       {showFullIconPool
-                        ? `Iconos disponibles sin asignar (${availablePoolIcons.length}):`
-                        : "Iconos candidatos disponibles (los ya usados se ocultan automáticamente):"}
+                        ? `Iconos disponibles sin usar (${availablePoolIcons.length}):`
+                        : "Iconos candidatos disponibles (los ya asignados se ocultan automáticamente):"}
                     </p>
                     {availablePoolIcons.length > currentVisibleSuggestions.length && (
                       <button
@@ -1566,7 +2015,7 @@ export default function TrophiesSection({
                 </div>
               ) : (
                 <p className="rounded-xl border border-cyan-500/25 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-200">
-                  Pega arriba la URL de <strong>Exophase ES</strong>, <strong>LaPS4</strong> o <strong>psn.gg</strong> para extraer los iconos pendientes, o suelta un icono directamente en el recuadro superior.
+                  Pega arriba la URL de <strong>LaPS4</strong>, <strong>Exophase ES</strong> o <strong>psn.gg</strong> para extraer los iconos disponibles, o suelta un icono directamente en el recuadro superior.
                 </p>
               )}
 
@@ -1619,7 +2068,7 @@ export default function TrophiesSection({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
                   >
                     {savingIconChoice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                    Aceptar y bloquear icono
+                    Aceptar icono
                   </button>
                 </div>
               </div>

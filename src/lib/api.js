@@ -1372,8 +1372,18 @@ export async function getOrFetchGameTrophies(
   }
 
   if (data && data.trophies?.length) {
+    const preserveJsonFlag = Boolean(
+      cachedData?.manual_override ||
+        effectiveGame?.manual_json_override ||
+        (effectiveGame?.json_protected_fields && Object.keys(effectiveGame.json_protected_fields).length > 0),
+    );
     const finalClean = {
       ...data,
+      ...(preserveJsonFlag ? { manual_override: true } : {}),
+      ...(cachedData?.auto_locked ? { auto_locked: true } : {}),
+      ...(cachedData?.json_protected_specs
+        ? { json_protected_specs: { ...cachedData.json_protected_specs, ...(data.json_protected_specs || {}) } }
+        : {}),
       partialLoading: false,
       completedAllBatches: (Number(data.expectedTotalTrophies) || 0) <= data.trophies.length,
     };
@@ -1509,7 +1519,14 @@ export async function completeAndExpandTrophiesWithAi(
         },
       });
       if (fetched?.trophies?.length) {
-        baseData = fetched;
+        baseData = {
+          ...fetched,
+          ...(rawIsJsonTrophyList ? { manual_override: true } : {}),
+          ...(isAutoLockedList ? { auto_locked: true } : {}),
+          ...(baseData?.json_protected_specs
+            ? { json_protected_specs: { ...baseData.json_protected_specs, ...(fetched.json_protected_specs || {}) } }
+            : {}),
+        };
       }
     }
   }

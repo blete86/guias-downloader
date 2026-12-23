@@ -18,7 +18,10 @@ export default function AiCompletionModal({
 }) {
   const protection = useMemo(() => {
     const jp = game?.json_protected_fields || {};
-    const isLegacyFullGameJson = Boolean(game?.manual_json_override && Object.keys(jp).length === 0);
+    const hasAnyGameJsonField = Object.keys(jp).length > 0;
+    const isLegacyFullGameJson = Boolean(game?.manual_json_override && !hasAnyGameJsonField);
+    const hasGameJsonOrigin = Boolean(game?.manual_json_override || hasAnyGameJsonField);
+
     const hasMetaVal = Boolean(game?.platform && game?.developer && game?.publisher && game?.release);
     const metadataLockedByJson =
       Boolean(jp.platform || jp.developer || jp.publisher || jp.release) ||
@@ -33,12 +36,17 @@ export default function AiCompletionModal({
       (isLegacyFullGameJson && (Boolean(game?.youtube_embed) || Boolean(game?.screenshots?.length)));
 
     const trophiesList = trophiesData?.trophies || [];
-    const isJsonTrophyList = Boolean(trophiesData?.manual_override || isLegacyFullGameJson);
+    const anyTrophyFieldFromJson = trophiesList.some(
+      (t) => t?.jsonProtectedFields && Object.keys(t.jsonProtectedFields).length > 0,
+    );
+    const isJsonTrophyList = Boolean(
+      trophiesData?.manual_override || isLegacyFullGameJson || anyTrophyFieldFromJson || (hasGameJsonOrigin && trophiesList.length > 0),
+    );
 
     const jsonSpecsProt = trophiesData?.json_protected_specs || {};
     const specsLockedByJson =
       Object.keys(jsonSpecsProt).length > 0 ||
-      (isJsonTrophyList && !hasIncompletePlatinumSpecs(trophiesData?.specs));
+      Boolean(isJsonTrophyList && trophiesData?.specs && !hasIncompletePlatinumSpecs(trophiesData?.specs));
 
     const trophyListLockedByJson = Boolean(isJsonTrophyList && trophiesList.length > 0);
     const trophyListAutoLocked = Boolean(trophiesData?.auto_locked && trophiesList.length > 0);
@@ -50,18 +58,12 @@ export default function AiCompletionModal({
       trophiesList.length > 0 &&
       (isJsonTrophyList || trophiesList.some((t) => Boolean(t.jsonProtectedFields?.iconUrl)));
     const allIconsLockedOrPresent = trophiesList.length > 0 && unlockedMissingIconsCount === 0;
-    const allIconsFromJson = Boolean(allIconsLockedOrPresent && anyIconFromJson);
+    const allIconsFromJson = Boolean((allIconsLockedOrPresent && anyIconFromJson) || (isJsonTrophyList && allIconsLockedOrPresent));
 
     const anyHowToFromJson =
       trophiesList.length > 0 &&
       (isJsonTrophyList || trophiesList.some((t) => Boolean(t.jsonProtectedFields?.howTo)));
-    const expandableHowToCount = trophiesList.filter((t, idx) => {
-      if (t.grade === "platinum" && idx === 0) return false;
-      if (t.jsonProtectedFields?.howTo) return false;
-      if (isJsonTrophyList && (t.guideHowTo || t.howTo)) return false;
-      return true;
-    }).length;
-    const howToLockedByJson = Boolean(trophiesList.length > 0 && expandableHowToCount === 0 && anyHowToFromJson);
+    const howToLockedByJson = Boolean(anyHowToFromJson);
 
     const anyNameFromJson =
       trophiesList.length > 0 &&
@@ -69,7 +71,7 @@ export default function AiCompletionModal({
     const verifiableNamesCount = trophiesList.filter(
       (t) => !t.nameLocked && !t.jsonProtectedFields?.name && !isJsonTrophyList,
     ).length;
-    const namesLockedByJson = Boolean(trophiesList.length > 0 && verifiableNamesCount === 0 && anyNameFromJson);
+    const namesLockedByJson = Boolean(anyNameFromJson);
     const namesHumanLockedOnly = Boolean(trophiesList.length > 0 && verifiableNamesCount === 0 && !anyNameFromJson);
 
     return {
@@ -179,8 +181,7 @@ export default function AiCompletionModal({
           key: "expandHowTo",
           title: "Ampliar «Cómo lograrlo»",
           desc: "Añade consejos prácticos con IA conservando intacta la explicación de guía.",
-          jsonLocked: protection.howToLockedByJson || protection.anyHowToFromJson,
-          partiallyAvailableWithoutBypass: !protection.howToLockedByJson && protection.anyHowToFromJson,
+          jsonLocked: protection.howToLockedByJson,
           hardDisabled: false,
           aiTag: true,
         },
@@ -188,8 +189,7 @@ export default function AiCompletionModal({
           key: "verifyNames",
           title: "Comprobar nombres oficiales de Trofeos",
           desc: "Revisa si algún nombre difiere del oficial en PSN España y te pregunta antes de cambiarlo.",
-          jsonLocked: protection.namesLockedByJson || protection.anyNameFromJson,
-          partiallyAvailableWithoutBypass: !protection.namesLockedByJson && protection.anyNameFromJson,
+          jsonLocked: protection.namesLockedByJson,
           hardDisabled: protection.namesHumanLockedOnly,
           statusHint: protection.namesHumanLockedOnly ? "Nombres fijados manualmente" : "",
           aiTag: true,
@@ -460,12 +460,15 @@ export default function AiCompletionModal({
               type="button"
               data-testid="confirm-ai-completion-tasks-btn"
               disabled={busy || !anyEnabledSelected}
-              onClick={() =>
-                onConfirmRun?.(selected, {
-                  bypassMap: bypassKeys,
-                  hasAnyBypass: Object.values(bypassKeys).some(Boolean),
-                })
-              }
+              onClick={() => {
+                const snapshotBypass = { ...bypassKeys };
+                const snapshotSelected = { ...selected };
+                setBypassKeys({});
+                onConfirmRun?.(snapshotSelected, {
+                  bypassMap: snapshotBypass,
+                  hasAnyBypass: Object.values(snapshotBypass).some(Boolean),
+                });
+              }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50 transition-colors"
             >
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}

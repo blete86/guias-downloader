@@ -864,6 +864,49 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
       }
     }
 
+    // Preservar SIEMPRE las banderas de protección JSON previas aunque se haya ejecutado un salto puntual con IA!
+    if (prevRec?.data && safeData && typeof safeData === "object") {
+      const prevWasJson = Boolean(prevRec.data.manual_override);
+      const prevProtSpecs = prevRec.data.json_protected_specs;
+      const prevProtByTrId = new Map();
+      for (const pt of prevRec.data.trophies || []) {
+        if (pt?.jsonProtectedFields) {
+          if (pt.id) prevProtByTrId.set(`id:${pt.id}`, pt.jsonProtectedFields);
+          const nk = normTrKeyDb(pt.name);
+          if (nk) prevProtByTrId.set(`nm:${nk}`, pt.jsonProtectedFields);
+        }
+      }
+
+      if (prevWasJson || prevProtSpecs || prevProtByTrId.size > 0) {
+        const nextTrList = Array.isArray(safeData.trophies)
+          ? safeData.trophies.map((nt) => {
+              const oldProt =
+                (nt?.id && prevProtByTrId.get(`id:${nt.id}`)) ||
+                prevProtByTrId.get(`nm:${normTrKeyDb(nt?.name)}`);
+              if (!oldProt && !nt?.jsonProtectedFields) return nt;
+              return {
+                ...nt,
+                jsonProtectedFields: { ...(oldProt || {}), ...(nt?.jsonProtectedFields || {}) },
+              };
+            })
+          : safeData.trophies;
+
+        safeData = {
+          ...safeData,
+          ...(prevWasJson ? { manual_override: true } : {}),
+          ...(prevProtSpecs || safeData.json_protected_specs
+            ? {
+                json_protected_specs: {
+                  ...(prevProtSpecs || {}),
+                  ...(safeData.json_protected_specs || {}),
+                },
+              }
+            : {}),
+          trophies: nextTrList,
+        };
+      }
+    }
+
     const nowTs = Date.now();
     store.put({
       url: gameUrl,

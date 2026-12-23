@@ -750,7 +750,7 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
     if (!allowPreviewBulkOverride && Array.isArray(prevRec?.data?.trophies) && Array.isArray(data?.trophies)) {
       const lockedByIdOrName = new Map();
       for (const pt of prevRec.data.trophies) {
-        if (pt?.iconLocked && pt?.iconUrl) {
+        if ((pt?.iconLocked && pt?.iconUrl) || (pt?.nameLocked && pt?.name)) {
           if (pt.id) lockedByIdOrName.set(`id:${pt.id}`, pt);
           const nk = normTrKeyDb(pt.name);
           if (nk) lockedByIdOrName.set(`nm:${nk}`, pt);
@@ -768,10 +768,17 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
           if (prevLocked) {
             return {
               ...nt,
-              iconUrl: prevLocked.iconUrl,
-              iconSourceUrl: prevLocked.iconSourceUrl || null,
-              iconLocked: true,
-              iconUpdatedTs: prevLocked.iconUpdatedTs || prevRec.cached_ts || Date.now(),
+              ...(prevLocked.nameLocked && prevLocked.name
+                ? { name: prevLocked.name, nameLocked: true }
+                : {}),
+              ...(prevLocked.iconLocked && prevLocked.iconUrl
+                ? {
+                    iconUrl: prevLocked.iconUrl,
+                    iconSourceUrl: prevLocked.iconSourceUrl || null,
+                    iconLocked: true,
+                    iconUpdatedTs: prevLocked.iconUpdatedTs || prevRec.cached_ts || Date.now(),
+                  }
+                : {}),
             };
           }
           return nt;

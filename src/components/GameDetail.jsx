@@ -49,6 +49,8 @@ import PdfSections from "./PdfSections";
 import GuideSearchBox from "./GuideSearchBox";
 import TrophiesSection from "./TrophiesSection";
 import CoverPickerModal from "./CoverPickerModal";
+import AiCompletionModal from "./AiCompletionModal";
+import { hasGeminiApiKey } from "../lib/geminiAi";
 import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { scheduleAutoCloudSync } from "../lib/cloudSync";
@@ -66,6 +68,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const [fullRefreshRev, setFullRefreshRev] = useState(0);
   const [manualTrophiesAiRev, setManualTrophiesAiRev] = useState(0);
   const [manualIconsOnlyRev, setManualIconsOnlyRev] = useState(0);
+  const [trophiesSnapshot, setTrophiesSnapshot] = useState(null);
+  const [aiModalState, setAiModalState] = useState({ open: false, mode: "trophies" });
+  const [aiTasksRequest, setAiTasksRequest] = useState(null);
   const refreshMenuRef = useRef(null);
   const [loadingExtras, setLoadingExtras] = useState(false);
   const [refreshError, setRefreshError] = useState(null);
@@ -104,6 +109,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setRefreshMenuOpen(false);
     setManualTrophiesAiRev(0);
     setManualIconsOnlyRev(0);
+    setTrophiesSnapshot(null);
+    setAiModalState({ open: false, mode: "trophies" });
+    setAiTasksRequest(null);
 
     getFavorite(picked.url)
       .then((fav) => setFavoriteRecord(fav || null))
@@ -367,16 +375,107 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [refreshMenuOpen]);
 
+  const openAiCompletionSelector = (mode = "trophies") => {
+    setRefreshMenuOpen(false);
+    if (!game || game.ficha_locked) return;
+    setAiModalState({ open: true, mode });
+  };
+
+  const handleConfirmAiModalTasks = async (selectedOpts) => {
+    if (!game || game.ficha_locked) return;
+    const needsAi = Boolean(
+      selectedOpts.metadata ||
+        selectedOpts.platinumSpecs ||
+        selectedOpts.missingTrophies ||
+        selectedOpts.expandHowTo ||
+        selectedOpts.verifyNames,
+    );
+    if (needsAi && !hasGeminiApiKey()) {
+      setAiModalState({ open: false, mode: "trophies" });
+      notifyAppEvent("Configura primero al menos una API Key de IA en Configuración.", "warn");
+      onOpenSettings?.();
+      return;
+    }
+
+    setAiModalState({ open: false, mode: "trophies" });
+
+    // 1) Despachar tareas seleccionadas de Trofeos (si marcó alguna)
+    const hasAnyTrophyTask = Boolean(
+      checkTrophies &&
+        (selectedOpts.platinumSpecs ||
+          selectedOpts.missingTrophies ||
+          selectedOpts.icons ||
+          selectedOpts.expandHowTo ||
+          selectedOpts.verifyNames),
+    );
+    if (hasAnyTrophyTask) {
+      setAiTasksRequest({
+        reqId: Date.now(),
+        tasks: {
+          platinumSpecs: Boolean(selectedOpts.platinumSpecs),
+          missingTrophies: Boolean(selectedOpts.missingTrophies),
+          icons: Boolean(selectedOpts.icons),
+          expandHowTo: Boolean(selectedOpts.expandHowTo),
+          verifyNames: Boolean(selectedOpts.verifyNames),
+        },
+      });
+    }
+
+    // 2) Ejecutar apartados seleccionados de la Ficha General (respetando campos protegidos por JSON)
+    const fichaSectionsToRun = [];
+    if (selectedOpts.metadata) fichaSectionsToRun.push("metadata");
+    if (selectedOpts.scores) fichaSectionsToRun.push("scores");
+    if (selectedOpts.media) fichaSectionsToRun.push("screenshots", "video");
+
+    if (fichaSectionsToRun.length > 0) {
+      setRefreshing(true);
+      setLoadingExtras(true);
+      setRefreshError(null);
+      try {
+        await enrichGameExtras(
+          game,
+          (updated) => {
+            qc.setQueryData(["game", picked.url], updated);
+          },
+          { sections: fichaSectionsToRun, manualAi: Boolean(selectedOpts.metadata) },
+        );
+        if (!hasAnyTrophyTask) {
+          notifyAppEvent("Apartados seleccionados de la ficha completados.", "ok");
+        }
+      } catch (err) {
+        setRefreshError(apiErrorMessage(err));
+      } finally {
+        setLoadingExtras(false);
+        setRefreshing(false);
+      }
+    }
+  };
+
   const handleSelectiveSectionRefresh = async (sectionKey, { manualAi = false } = {}) => {
     setRefreshMenuOpen(false);
-    if (!game || refreshing || sectionBusy) return;
+    if (!game || game.ficha_locked || refreshing || sectionBusy) return;
 
     if (sectionKey === "trophies_ai") {
-      setManualTrophiesAiRev((r) => r + 1);
+      openAiCompletionSelector("trophies");
+      return;
+    }
+    if (sectionKey === "metadata" && manualAi) {
+      openAiCompletionSelector("metadata");
       return;
     }
     if (sectionKey === "trophies_icons") {
       setManualIconsOnlyRev((r) => r + 1);
+      return;
+    }
+
+    const jp = game.json_protected_fields || {};
+    const isLegacyFull = Boolean(game.manual_json_override && Object.keys(jp).length === 0);
+    if (
+      (sectionKey === "screenshots" && (jp.screenshots || (isLegacyFull && game.screenshots?.length))) ||
+      (sectionKey === "video" && (jp.youtube_embed || (isLegacyFull && game.youtube_embed))) ||
+      (sectionKey === "scores" && ((jp.metacritic_score && jp.hltb) || (isLegacyFull && game.metacritic_score != null && game.hltb)))
+    ) {
+      notifyAppEvent("Este apartado fue actualizado con un JSON y solo puede modificarse con JSON o manualmente.", "info");
       return;
     }
 
@@ -388,7 +487,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         (updated) => {
           qc.setQueryData(["game", picked.url], updated);
         },
-        { sections: [sectionKey], manualAi },
+        { sections: [sectionKey], manualAi: false },
       );
       notifyAppEvent(`Apartado actualizado correctamente (${sectionKey}).`, "ok");
     } catch (err) {
@@ -398,33 +497,8 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     }
   };
 
-  const refresh = async () => {
-    setRefreshMenuOpen(false);
-    setRefreshing(true);
-    setLoadingExtras(true);
-    setRefreshError(null);
-    setCoverFailedUrls(new Set());
-    enrichingUrlRef.current = picked.url;
-    try {
-      const freshBase = await getGame(picked.url, true, picked.name || "");
-      qc.setQueryData(["game", picked.url], freshBase);
-      if (!freshBase.manual_json_override) {
-        setFullRefreshRev((r) => r + 1);
-      }
-      await enrichGameExtras(
-        freshBase,
-        (updated) => {
-          qc.setQueryData(["game", picked.url], updated);
-        },
-        { sections: ["all"], manualAi: true },
-      );
-    } catch (err) {
-      setRefreshError(apiErrorMessage(err));
-    } finally {
-      enrichingUrlRef.current = null;
-      setLoadingExtras(false);
-      setRefreshing(false);
-    }
+  const refresh = () => {
+    openAiCompletionSelector("full_refresh");
   };
 
   const back = (
@@ -467,6 +541,13 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const checkTrophies = shouldCheckTrophiesForGame(game) || Boolean(game.custom_trophies_query);
   const extrasBusy = loadingExtras || refreshing;
   const isFichaLocked = Boolean(game.ficha_locked);
+  const jpFields = game.json_protected_fields || {};
+  const isLegacyFullJson = Boolean(game.manual_json_override && Object.keys(jpFields).length === 0);
+  const isMetaJsonLocked =
+    (jpFields.platform && jpFields.developer && jpFields.publisher && jpFields.release) ||
+    (isLegacyFullJson && Boolean(game.platform && game.developer && game.publisher && game.release));
+  const isVideoJsonLocked = Boolean(jpFields.youtube_embed || (isLegacyFullJson && game.youtube_embed));
+  const isShotsJsonLocked = Boolean(jpFields.screenshots || (isLegacyFullJson && game.screenshots?.length));
 
   const coverCandidates = [game.custom_cover_art, game.cover_art, game.cover, game.banner].filter(
     (u) => u && !coverFailedUrls.has(u),
@@ -720,11 +801,11 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                         >
                           <span className="flex items-center gap-2">
                             <GeminiStarGlyph className="h-3.5 w-3.5" />
-                            Completar Ficha Técnica
+                            Completar Ficha con IA…
                           </span>
                         </button>
 
-                        {checkTrophies && !game.manual_json_override && (
+                        {checkTrophies && (
                           <button
                             type="button"
                             onClick={() => handleSelectiveSectionRefresh("trophies_ai", { manualAi: true })}
@@ -732,7 +813,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                           >
                             <span className="flex items-center gap-2">
                               <GeminiStarGlyph className="h-3.5 w-3.5" />
-                              Buscar / Completar Trofeos
+                              Completar Trofeos con IA…
                             </span>
                           </button>
                         )}
@@ -746,7 +827,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                         >
                           <span className="flex items-center gap-2">
                             <RefreshCw className="h-3.5 w-3.5" />
-                            Actualizar ficha completa
+                            Seleccionar qué completar / actualizar…
                           </span>
                           <GeminiStarGlyph className="h-3 w-3" />
                         </button>
@@ -856,8 +937,8 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 loading={extrasBusy}
                 refreshingMetadata={sectionBusy === "metadata"}
                 onManualCompleteAi={
-                  !isFichaLocked && !game.manual_json_override
-                    ? () => handleSelectiveSectionRefresh("metadata", { manualAi: true })
+                  !isFichaLocked && !isMetaJsonLocked
+                    ? () => openAiCompletionSelector("metadata")
                     : null
                 }
               />
@@ -888,7 +969,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             <span className="flex items-center gap-2">
               <SquarePlay className="h-3.5 w-3.5 shrink-0" /> Gameplay en español
             </span>
-            {!isFichaLocked && (
+            {!isFichaLocked && !isVideoJsonLocked && (
               <button
                 type="button"
                 disabled={extrasBusy || sectionBusy === "video"}
@@ -928,7 +1009,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           title={game.title}
           loading={extrasBusy}
           refreshingSection={sectionBusy === "screenshots"}
-          onManualRefresh={isFichaLocked ? null : () => handleSelectiveSectionRefresh("screenshots")}
+          onManualRefresh={isFichaLocked || isShotsJsonLocked ? null : () => handleSelectiveSectionRefresh("screenshots")}
         />
       </div>
 
@@ -937,6 +1018,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           game={game}
           fichaLocked={isFichaLocked}
           onGameFichaUpdated={(updatedG) => qc.setQueryData(["game", picked.url], updatedG)}
+          onTrophiesStateChange={setTrophiesSnapshot}
+          onOpenAiCompletionModal={(m) => openAiCompletionSelector(m || "trophies")}
+          aiTasksRequest={aiTasksRequest}
           explicitPsConsole={explicitPsConsole}
           fullRefreshRev={fullRefreshRev}
           manualTrophiesAiRev={manualTrophiesAiRev}
@@ -1006,6 +1090,17 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           <PdfViewer item={viewing} gameTitle={game.title} gameUrl={game.url} onClose={() => setViewing(null)} />
         </Suspense>
       )}
+
+      <AiCompletionModal
+        open={!isFichaLocked && aiModalState.open}
+        mode={aiModalState.mode}
+        showTrophiesOptions={checkTrophies}
+        game={game}
+        trophiesData={trophiesSnapshot}
+        busy={refreshing || Boolean(sectionBusy)}
+        onClose={() => setAiModalState((s) => ({ ...s, open: false }))}
+        onConfirmRun={handleConfirmAiModalTasks}
+      />
 
       <CoverPickerModal
         open={!isFichaLocked && coverPickerOpen}

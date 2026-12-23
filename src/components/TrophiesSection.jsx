@@ -11,6 +11,7 @@ import {
   ChevronRight,
   ChevronUp,
   Circle,
+  Edit3,
   ExternalLink,
   Globe,
   Image as ImageIcon,
@@ -24,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  applyConfirmedTrophyNameFixes,
   applyImportedTrophyIconsPayload,
   completeAndExpandTrophiesWithAi,
   enrichCachedTrophiesIconsInBackground,
@@ -298,6 +300,7 @@ function TrophyItemCard({
   completed,
   sourceLabel,
   aiAvailable,
+  isJsonListProtected = false,
   onToggleDone,
   onRequestSingleAiHowTo,
   onDirectIconDrop,
@@ -556,7 +559,7 @@ function TrophyItemCard({
               </>
             )}
           </button>
-        ) : aiAvailable && onRequestSingleAiHowTo ? (
+        ) : aiAvailable && onRequestSingleAiHowTo && !trophy.jsonProtectedFields?.howTo ? (
           <button
             type="button"
             onClick={() => handleAskSingleAi(false)}
@@ -583,7 +586,7 @@ function TrophyItemCard({
               Cómo conseguir este trofeo
             </p>
             <div className="flex items-center gap-2">
-              {aiAvailable && onRequestSingleAiHowTo && !askingSingleAi && trophy.grade !== "platinum" && (
+              {aiAvailable && onRequestSingleAiHowTo && !askingSingleAi && trophy.grade !== "platinum" && !trophy.jsonProtectedFields?.howTo && !(isJsonListProtected && Boolean(guideExplanation)) && (
                 <button
                   type="button"
                   data-testid="expand-single-guide-with-ai-btn"
@@ -688,6 +691,9 @@ export default function TrophiesSection({
   game,
   fichaLocked = false,
   onGameFichaUpdated = null,
+  onTrophiesStateChange = null,
+  onOpenAiCompletionModal = null,
+  aiTasksRequest = null,
   explicitPsConsole,
   fullRefreshRev = 0,
   manualTrophiesAiRev = 0,
@@ -732,12 +738,23 @@ export default function TrophiesSection({
   const [showFullIconPool, setShowFullIconPool] = useState(false);
   const [selectedCandidateUrl, setSelectedCandidateUrl] = useState("");
   const [manualIconUrlInput, setManualIconUrlInput] = useState("");
+  const [editableTrophyName, setEditableTrophyName] = useState("");
   const [customSourcePageUrl, setCustomSourcePageUrl] = useState("");
   const [loadingCustomSource, setLoadingCustomSource] = useState(false);
   const [modalDragActive, setModalDragActive] = useState(false);
   const [savingIconChoice, setSavingIconChoice] = useState(false);
 
+  // Ventana emergente de confirmación de nombres de trofeos detectados por IA como incorrectos
+  const [nameReviewOpen, setNameReviewOpen] = useState(false);
+  const [nameSuggestionsQueue, setNameSuggestionsQueue] = useState([]);
+  const [nameDecisions, setNameDecisions] = useState({});
+  const [savingNameFixes, setSavingNameFixes] = useState(false);
+
   const aiReady = hasGeminiApiKey();
+
+  useEffect(() => {
+    onTrophiesStateChange?.(data);
+  }, [data]);
 
   useEffect(() => {
     if (fichaLocked) {
@@ -746,6 +763,7 @@ export default function TrophiesSection({
       setOption1PreviewDrafts(null);
       setOption2Open(false);
       setIconReviewOpen(false);
+      setNameReviewOpen(false);
     }
   }, [fichaLocked]);
 
@@ -840,6 +858,7 @@ export default function TrophiesSection({
     setIconReviewStep(0);
     setShowFullIconPool(false);
     setManualIconUrlInput("");
+    setEditableTrophyName(queue[0]?.trophyName || "");
     setSelectedCandidateUrl(queue[0]?.suggestions?.[0]?.iconUrl || "");
     setIconReviewOpen(true);
   };
@@ -889,6 +908,7 @@ export default function TrophiesSection({
     setIconReviewStep(0);
     setShowFullIconPool(unusedPool.length > 0);
     setManualIconUrlInput("");
+    setEditableTrophyName(trophy.name || "");
     setSelectedCandidateUrl(unusedPool[0]?.iconUrl || trophy.iconUrl || "");
     setIconReviewOpen(true);
   };
@@ -1072,11 +1092,26 @@ export default function TrophiesSection({
     );
   };
 
-  const handleManualSearchTrophiesAi = async () => {
-    if (updatingMissing || searchingIcons || loading || fichaLocked) return;
-    if (!aiReady) {
-      notifyAppEvent("Configura primero una API Key de IA en Configuración para ampliar con IA.", "warn");
+  const executeSelectedTrophyAiTasks = async (tasksObj) => {
+    if (updatingMissing || searchingIcons || fichaLocked) return;
+    const needsAiKey = Boolean(
+      tasksObj?.platinumSpecs || tasksObj?.missingTrophies || tasksObj?.expandHowTo || tasksObj?.verifyNames,
+    );
+    if (needsAiKey && !aiReady) {
+      notifyAppEvent("Configura primero una API Key de IA en Configuración para completar con IA.", "warn");
       onOpenSettings?.();
+      return;
+    }
+
+    // Si el usuario SOLO marcó "Iconos oficiales de Trofeos" (0 IA), ejecutar el buscador/asistente de iconos
+    if (
+      tasksObj?.icons &&
+      !tasksObj?.platinumSpecs &&
+      !tasksObj?.missingTrophies &&
+      !tasksObj?.expandHowTo &&
+      !tasksObj?.verifyNames
+    ) {
+      await handleManualIconsOnly("");
       return;
     }
 
@@ -1085,7 +1120,15 @@ export default function TrophiesSection({
     setLoadError(null);
 
     try {
-      const { updatedData, addedCount, expandedCount, specsFilled } = await completeAndExpandTrophiesWithAi(game, data, {
+      const {
+        updatedData,
+        addedCount,
+        expandedCount,
+        specsFilled,
+        iconsAddedCount = 0,
+        nameSuggestions = [],
+      } = await completeAndExpandTrophiesWithAi(game, data, {
+        tasks: tasksObj,
         onProgress: (prog) => setAiExpandProgress(prog),
         onPartialData: (partial) => {
           if (partial?.trophies?.length) {
@@ -1096,33 +1139,93 @@ export default function TrophiesSection({
 
       if (updatedData?.trophies?.length) {
         setData(updatedData);
-        if (addedCount > 0 && expandedCount > 0) {
+        if (Array.isArray(nameSuggestions) && nameSuggestions.length > 0) {
+          const initialMap = {};
+          for (const sug of nameSuggestions) {
+            initialMap[sug.trophyId] = {
+              change: true,
+              text: sug.suggestedName,
+            };
+          }
+          setNameSuggestionsQueue(nameSuggestions);
+          setNameDecisions(initialMap);
+          setNameReviewOpen(true);
           notifyAppEvent(
-            `Completados +${addedCount} trofeos y ampliadas ${expandedCount} explicaciones «Cómo lograrlo» con IA (conservando la guía).`,
-            "ok",
+            `Detectados ${nameSuggestions.length} posibles nombres de trofeos a revisar. Elige cuáles cambiar en la ventana.`,
+            "info",
           );
-        } else if (expandedCount > 0) {
-          notifyAppEvent(
-            `Ampliadas con IA ${expandedCount} explicaciones de «Cómo lograrlo» (indicando Parte de Guía y Ampliación IA).`,
-            "ok",
-          );
-        } else if (addedCount > 0) {
-          notifyAppEvent(`Completados +${addedCount} trofeos (${updatedData.trophies.length} en total).`, "ok");
-        } else if (specsFilled) {
-          notifyAppEvent("Datos del Platino completados correctamente con IA.", "ok");
         } else {
-          notifyAppEvent("Datos del Platino y explicaciones de trofeos ya estaban completos.", "info");
+          const summary = [];
+          if (specsFilled) summary.push("Datos del Platino");
+          if (addedCount > 0) summary.push(`+${addedCount} trofeos`);
+          if (expandedCount > 0) summary.push(`${expandedCount} «Cómo lograrlo» ampliados`);
+          if (iconsAddedCount > 0) summary.push(`+${iconsAddedCount} iconos`);
+          if (summary.length > 0) {
+            notifyAppEvent(`Completado con éxito: ${summary.join(" · ")}.`, "ok");
+          } else {
+            notifyAppEvent("Los apartados seleccionados ya estaban completos o protegidos por JSON.", "info");
+          }
         }
       } else {
         notifyAppEvent("No se encontraron trofeos oficiales publicados para este título todavía.", "warn");
       }
     } catch (err) {
-      const msg = err?.message || "No se pudo completar la ampliación de trofeos con IA.";
+      const msg = err?.message || "No se pudo completar la consulta seleccionada con IA.";
       setLoadError(msg);
       notifyAppEvent(msg, "err");
     } finally {
       setUpdatingMissing(false);
       setAiExpandProgress(null);
+    }
+  };
+
+  const handleManualSearchTrophiesAi = () => {
+    if (updatingMissing || searchingIcons || loading || fichaLocked) return;
+    if (onOpenAiCompletionModal) {
+      onOpenAiCompletionModal("trophies");
+      return;
+    }
+    executeSelectedTrophyAiTasks({
+      platinumSpecs: true,
+      missingTrophies: true,
+      icons: true,
+      expandHowTo: true,
+      verifyNames: true,
+    });
+  };
+
+
+  const handleApplyNameReviewDecisions = async () => {
+    if (savingNameFixes || !data) return;
+    const acceptedMap = {};
+    for (const sug of nameSuggestionsQueue) {
+      const dec = nameDecisions[sug.trophyId];
+      if (dec?.change && dec?.text && dec.text.trim() && dec.text.trim() !== sug.currentName) {
+        acceptedMap[sug.trophyId] = dec.text.trim();
+      }
+    }
+    const countToChange = Object.keys(acceptedMap).length;
+    if (countToChange === 0) {
+      setNameReviewOpen(false);
+      setNameSuggestionsQueue([]);
+      notifyAppEvent("Se han mantenido todos los nombres actuales sin cambios.", "info");
+      return;
+    }
+
+    setSavingNameFixes(true);
+    try {
+      const updated = await applyConfirmedTrophyNameFixes(game.url, data, acceptedMap);
+      setData(updated);
+      setNameReviewOpen(false);
+      setNameSuggestionsQueue([]);
+      notifyAppEvent(
+        `Actualizados ${countToChange} ${countToChange === 1 ? "nombre de trofeo" : "nombres de trofeos"} correctamente.`,
+        "ok",
+      );
+    } catch (err) {
+      notifyAppEvent(err?.message || "No se pudieron guardar los cambios de nombre.", "err");
+    } finally {
+      setSavingNameFixes(false);
     }
   };
 
@@ -1133,6 +1236,12 @@ export default function TrophiesSection({
   }, [manualTrophiesAiRev]);
 
   useEffect(() => {
+    if (aiTasksRequest?.reqId && aiTasksRequest?.tasks) {
+      executeSelectedTrophyAiTasks(aiTasksRequest.tasks);
+    }
+  }, [aiTasksRequest?.reqId]);
+
+  useEffect(() => {
     if (manualIconsOnlyRev > 0) {
       handleManualIconsOnly("");
     }
@@ -1141,7 +1250,7 @@ export default function TrophiesSection({
   useEffect(() => {
     if (!iconReviewOpen) return undefined;
     const onWindowPaste = async (e) => {
-      if (e.target?.dataset?.sourceUrlInput === "1") return;
+      if (e.target?.dataset?.sourceUrlInput === "1" || e.target?.dataset?.trophyNameInput === "1") return;
       const extracted = await extractIconFromDataTransfer(e.clipboardData);
       if (extracted) {
         e.preventDefault();
@@ -1186,6 +1295,7 @@ export default function TrophiesSection({
     setIconReviewStep(clamped);
     setShowFullIconPool(false);
     setManualIconUrlInput("");
+    setEditableTrophyName(iconReviewQueue[clamped]?.trophyName || "");
     const nextSugs = (iconReviewQueue[clamped]?.suggestions || []).filter(
       (s) => s?.iconUrl && !usedIconsSet.has(s.iconUrl),
     );
@@ -1194,23 +1304,33 @@ export default function TrophiesSection({
 
   const saveAndAdvanceModalIcon = async (explicitUrl = "") => {
     if (!currentReviewItem || !data || savingIconChoice) return;
-    const chosenUrl = (explicitUrl || manualIconUrlInput.trim() || selectedCandidateUrl || "").trim();
-    if (!chosenUrl || (!/^https?:\/\//i.test(chosenUrl) && !chosenUrl.startsWith("data:image/"))) return;
+    const rawChosenUrl = (explicitUrl || manualIconUrlInput.trim() || selectedCandidateUrl || "").trim();
+    const validIconUrl =
+      rawChosenUrl && (/^https?:\/\//i.test(rawChosenUrl) || rawChosenUrl.startsWith("data:image/"))
+        ? rawChosenUrl
+        : "";
+    const cleanNewName = editableTrophyName.replace(/\s+/g, " ").trim();
+    const nameWasEdited = Boolean(cleanNewName && cleanNewName !== currentReviewItem.trophyName);
+
+    if (!validIconUrl && !nameWasEdited) return;
 
     const matchedCand =
-      (currentReviewItem.suggestions || []).find((s) => s.iconUrl === chosenUrl) ||
-      allPoolIcons.find((p) => p.iconUrl === chosenUrl) ||
-      null;
+      validIconUrl
+        ? (currentReviewItem.suggestions || []).find((s) => s.iconUrl === validIconUrl) ||
+          allPoolIcons.find((p) => p.iconUrl === validIconUrl) ||
+          null
+        : null;
 
     setSavingIconChoice(true);
     try {
-      const updated = await saveSingleTrophyIconChoice(game.url, data, currentReviewItem.trophyId, chosenUrl, {
+      const updated = await saveSingleTrophyIconChoice(game.url, data, currentReviewItem.trophyId, validIconUrl, {
         chosenCandidate: matchedCand,
+        customName: cleanNewName || currentReviewItem.trophyName,
       });
       setData(updated);
 
       const nextUsed = new Set(usedIconsSet);
-      nextUsed.add(chosenUrl);
+      if (validIconUrl) nextUsed.add(validIconUrl);
 
       const remainingQueue = iconReviewQueue
         .filter((_, idx) => idx !== iconReviewStep)
@@ -1222,13 +1342,21 @@ export default function TrophiesSection({
       if (remainingQueue.length === 0) {
         setIconReviewQueue([]);
         setIconReviewOpen(false);
-        notifyAppEvent("Icono guardado y bloqueado internamente en tu memoria local.", "ok");
+        notifyAppEvent(
+          nameWasEdited && validIconUrl && validIconUrl !== currentReviewItem.currentIconUrl
+            ? `Nombre («${cleanNewName}») e icono guardados correctamente.`
+            : nameWasEdited
+              ? `Nombre del trofeo actualizado a «${cleanNewName}».`
+              : "Icono guardado y bloqueado internamente en tu memoria local.",
+          "ok",
+        );
       } else {
         const nextIdx = Math.min(iconReviewStep, remainingQueue.length - 1);
         setIconReviewQueue(remainingQueue);
         setIconReviewStep(nextIdx);
         setShowFullIconPool(false);
         setManualIconUrlInput("");
+        setEditableTrophyName(remainingQueue[nextIdx]?.trophyName || "");
         const nextAvailPool = allPoolIcons.filter((p) => p?.iconUrl && !nextUsed.has(p.iconUrl));
         setSelectedCandidateUrl(
           remainingQueue[nextIdx]?.suggestions?.[0]?.iconUrl || nextAvailPool[0]?.iconUrl || "",
@@ -1753,6 +1881,7 @@ export default function TrophiesSection({
                           completed={completedSet.has(t.id)}
                           sourceLabel="guía verificada"
                           aiAvailable={aiReady && !fichaLocked}
+                          isJsonListProtected={Boolean(data?.manual_override)}
                           onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
                           onRequestSingleAiHowTo={!fichaLocked ? handleSingleTrophyAiLookup : null}
                           onDirectIconDrop={fichaLocked ? null : handleDirectCardIconDrop}
@@ -1816,6 +1945,7 @@ export default function TrophiesSection({
                                     completed={completedSet.has(t.id)}
                                     sourceLabel="guía verificada"
                                     aiAvailable={aiReady && !fichaLocked}
+                                    isJsonListProtected={Boolean(data?.manual_override)}
                                     onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
                                     onRequestSingleAiHowTo={!fichaLocked ? handleSingleTrophyAiLookup : null}
                                     onDirectIconDrop={fichaLocked ? null : handleDirectCardIconDrop}
@@ -2010,10 +2140,10 @@ export default function TrophiesSection({
           className="max-w-2xl max-h-[90vh] overflow-y-auto border-cyan-400/35 bg-[#070b14] p-4 sm:p-6"
           data-testid="trophy-icon-review-modal"
         >
-          <DialogTitle className="flex items-center justify-between gap-3 font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white">
+          <DialogTitle className="flex items-center justify-between gap-3 font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white pr-6">
             <span className="flex items-center gap-2">
               <ImageIcon className="h-5 w-5 text-cyan-400" />
-              Asignar Icono Real de Trofeo
+              Icono y Nombre del Trofeo
             </span>
             {iconReviewQueue.length > 0 && (
               <span className="rounded-full border border-cyan-400/40 bg-cyan-500/15 px-3 py-0.5 text-xs font-mono2 text-cyan-300">
@@ -2097,7 +2227,7 @@ export default function TrophiesSection({
                       <TrophyCupIcon grade={currentReviewItem.trophyGrade} className="h-7 w-7" />
                     )}
                   </div>
-                  <div className="min-w-0 flex-1 space-y-1">
+                  <div className="min-w-0 flex-1 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[10px] font-mono2 uppercase tracking-wider text-amber-300">
                         Trofeo #{currentReviewItem.trophyIndex}
@@ -2107,13 +2237,32 @@ export default function TrophiesSection({
                           DLC: {currentReviewItem.dlcGroup}
                         </span>
                       )}
-                      <h4 className="font-heading text-base font-black text-white">
-                        {currentReviewItem.trophyName}
-                      </h4>
                       {currentReviewItem.trophyEnName && (
                         <span className="text-xs text-slate-400">({currentReviewItem.trophyEnName})</span>
                       )}
                     </div>
+
+                    {/* Campo directo para editar el nombre del trofeo */}
+                    <div className="relative">
+                      <Edit3 className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-cyan-400" />
+                      <input
+                        type="text"
+                        data-trophy-name-input="1"
+                        data-testid="edit-single-trophy-name-input"
+                        value={editableTrophyName}
+                        onChange={(e) => setEditableTrophyName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            saveAndAdvanceModalIcon("");
+                          }
+                        }}
+                        placeholder="Nombre del trofeo…"
+                        aria-label="Editar nombre del trofeo"
+                        className="w-full rounded-lg border border-cyan-400/40 bg-[#05080f]/95 pl-8 pr-3 py-1.5 font-heading text-sm sm:text-base font-bold text-white outline-none focus:border-cyan-300 focus:ring-1 focus:ring-cyan-400/50"
+                      />
+                    </div>
+
                     {currentReviewItem.trophyRequirement && (
                       <p className="text-xs text-slate-300 leading-relaxed">
                         {currentReviewItem.trophyRequirement}
@@ -2281,17 +2430,218 @@ export default function TrophiesSection({
                   <button
                     type="button"
                     data-testid="accept-trophy-icon-button"
-                    disabled={savingIconChoice || !(manualIconUrlInput.trim() || selectedCandidateUrl)}
+                    disabled={
+                      savingIconChoice ||
+                      (!(manualIconUrlInput.trim() || selectedCandidateUrl) &&
+                        !(editableTrophyName.trim() && editableTrophyName.trim() !== currentReviewItem.trophyName))
+                    }
                     onClick={() => saveAndAdvanceModalIcon("")}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
                   >
                     {savingIconChoice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                    Aceptar icono
+                    {editableTrophyName.trim() && editableTrophyName.trim() !== currentReviewItem.trophyName
+                      ? "Guardar cambios"
+                      : "Aceptar"}
                   </button>
                 </div>
               </div>
             </div>
           )}
+        </DialogContent>
+      </Dialog>
+
+
+      {/* VENTANA EMERGENTE DE CONFIRMACIÓN DE NOMBRES DE TROFEOS DETECTADOS POR IA */}
+      <Dialog open={!fichaLocked && nameReviewOpen && nameSuggestionsQueue.length > 0} onOpenChange={setNameReviewOpen}>
+        <DialogContent
+          data-testid="trophy-name-corrections-modal"
+          className="max-w-2xl max-h-[90vh] overflow-y-auto border-fuchsia-400/40 bg-[#070b14] p-4 sm:p-6 space-y-4"
+        >
+          <DialogTitle className="flex items-center gap-2 font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white pr-6">
+            <GeminiStarGlyph className="h-5 w-5 shrink-0" />
+            <span>Revisión de Nombres Oficiales de Trofeos ({nameSuggestionsQueue.length})</span>
+          </DialogTitle>
+
+          <p className="text-xs text-slate-300 leading-relaxed">
+            La IA ha detectado posibles diferencias entre el nombre actual de algunos trofeos y su nombre oficial en PlayStation España. Elige en cada uno si quieres <strong>cambiarlo</strong> (incluso puedes retocar el texto sugerido) o <strong>dejarlo así</strong>:
+          </p>
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setNameDecisions((prev) => {
+                  const next = { ...prev };
+                  for (const s of nameSuggestionsQueue) {
+                    next[s.trophyId] = { text: next[s.trophyId]?.text || s.suggestedName, change: true };
+                  }
+                  return next;
+                })
+              }
+              className="rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-bold text-cyan-200 hover:bg-cyan-500/25"
+            >
+              Marcar todos para cambiar
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setNameDecisions((prev) => {
+                  const next = { ...prev };
+                  for (const s of nameSuggestionsQueue) {
+                    next[s.trophyId] = { text: next[s.trophyId]?.text || s.suggestedName, change: false };
+                  }
+                  return next;
+                })
+              }
+              className="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-semibold text-slate-300 hover:text-white"
+            >
+              Dejar todos como están
+            </button>
+          </div>
+
+          <div className="max-h-[420px] overflow-y-auto space-y-2.5 pr-1">
+            {nameSuggestionsQueue.map((item) => {
+              const decision = nameDecisions[item.trophyId] || { change: true, text: item.suggestedName };
+              return (
+                <div
+                  key={item.trophyId}
+                  data-testid="trophy-name-suggestion-card"
+                  className={cn(
+                    "rounded-xl border p-3 text-xs space-y-2.5 transition-colors",
+                    decision.change
+                      ? "border-cyan-400/45 bg-cyan-500/[0.07]"
+                      : "border-slate-800 bg-[#05080f]/85 opacity-80",
+                  )}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <div className="relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-cyan-500/25 bg-[#05080f]">
+                        {item.iconUrl ? (
+                          <SafeCoverImage
+                            src={item.iconUrl}
+                            width={80}
+                            alt={item.currentName}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <TrophyCupIcon grade={item.grade} className="h-6 w-6" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <span className="text-[10px] font-mono2 uppercase text-amber-300">
+                          Trofeo #{item.trophyIndex}
+                        </span>
+                        {item.requirement && (
+                          <p className="text-[11px] text-slate-400 leading-snug">{item.requirement}</p>
+                        )}
+                        {item.reason && (
+                          <p className="text-[10.5px] text-fuchsia-300">{item.reason}</p>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Selector Cambiar vs Dejar así */}
+                    <div className="inline-flex shrink-0 rounded-lg border border-slate-700 bg-[#05080f] p-0.5 gap-0.5">
+                      <button
+                        type="button"
+                        data-testid="choose-change-trophy-name-btn"
+                        onClick={() =>
+                          setNameDecisions((prev) => ({
+                            ...prev,
+                            [item.trophyId]: { text: decision.text, change: true },
+                          }))
+                        }
+                        className={cn(
+                          "rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors",
+                          decision.change
+                            ? "bg-cyan-400 text-slate-950"
+                            : "text-slate-400 hover:text-white",
+                        )}
+                      >
+                        Cambiar
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="choose-keep-trophy-name-btn"
+                        onClick={() =>
+                          setNameDecisions((prev) => ({
+                            ...prev,
+                            [item.trophyId]: { text: decision.text, change: false },
+                          }))
+                        }
+                        className={cn(
+                          "rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors",
+                          !decision.change
+                            ? "bg-slate-700 text-white"
+                            : "text-slate-400 hover:text-white",
+                        )}
+                      >
+                        Dejar así
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-2 sm:grid-cols-2 items-center">
+                    <div className="rounded-lg border border-slate-800 bg-[#05080f] px-2.5 py-1.5">
+                      <span className="block text-[9.5px] font-mono2 uppercase text-slate-500">
+                        Nombre actual en la App
+                      </span>
+                      <span className="block font-semibold text-slate-300 break-words">
+                        {item.currentName}
+                      </span>
+                    </div>
+
+                    <div
+                      className={cn(
+                        "rounded-lg border px-2.5 py-1.5",
+                        decision.change
+                          ? "border-cyan-400/50 bg-[#05080f]"
+                          : "border-slate-800 bg-[#05080f]/50",
+                      )}
+                    >
+                      <span className="block text-[9.5px] font-mono2 uppercase text-cyan-400">
+                        Nombre propuesto (editable)
+                      </span>
+                      <input
+                        type="text"
+                        disabled={!decision.change}
+                        value={decision.text}
+                        onChange={(e) =>
+                          setNameDecisions((prev) => ({
+                            ...prev,
+                            [item.trophyId]: { change: true, text: e.target.value },
+                          }))
+                        }
+                        className="mt-0.5 w-full bg-transparent font-bold text-cyan-100 outline-none disabled:text-slate-500"
+                      />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-cyan-500/15 pt-3">
+            <button
+              type="button"
+              disabled={savingNameFixes}
+              onClick={() => setNameReviewOpen(false)}
+              className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-semibold text-slate-300 hover:text-white"
+            >
+              Dejar todos así y cerrar
+            </button>
+
+            <button
+              type="button"
+              data-testid="confirm-trophy-name-fixes-btn"
+              disabled={savingNameFixes}
+              onClick={handleApplyNameReviewDecisions}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
+            >
+              {savingNameFixes ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+              Aplicar decisiones
+            </button>
+          </div>
         </DialogContent>
       </Dialog>
 

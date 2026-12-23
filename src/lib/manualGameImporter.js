@@ -819,9 +819,19 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
         ? mcLinkField.incomingVal
         : (latestStoredGame?.metacritic_link || null);
 
+    const prevJsonProtected = { ...(latestStoredGame?.json_protected_fields || {}) };
+    for (const mf of draft.metadataFields || []) {
+      if (mf.selected && mf.hasIncoming) {
+        prevJsonProtected[mf.key] = true;
+      }
+    }
+    const anyMetaFromJson = Object.keys(prevJsonProtected).length > 0;
+
     const nowTs = Date.now();
     const updatedGame = {
       ...(latestStoredGame || {}),
+      json_protected_fields: prevJsonProtected,
+      manual_json_override: Boolean(latestStoredGame?.manual_json_override || anyMetaFromJson),
       url: draft.resolvedUrl,
       slug,
       title: chosenTitle,
@@ -915,6 +925,7 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
             return {
               id: inc.id || `${toCleanSlug(inc.name).slice(0, 42)}-${rIdx + 1}`,
               name: inc.name,
+              nameLocked: true,
               enName: f.enName ? (inc.enName || "") : "",
               grade: f.grade ? inc.grade : "bronze",
               iconUrl: finalIcon,
@@ -929,6 +940,16 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
               detailUrl: inc.detailUrl || null,
               tags: f.tags ? (inc.tags || []) : [],
               dlcGroup: f.dlcGroup ? (inc.dlcGroup || null) : null,
+              jsonProtectedFields: {
+                name: true,
+                enName: Boolean(f.enName && inc.enName),
+                grade: Boolean(f.grade),
+                iconUrl: Boolean(finalIcon),
+                requirement: Boolean(f.requirement && inc.requirement),
+                howTo: Boolean(chosenHowTo),
+                tags: Boolean(f.tags && inc.tags?.length),
+                dlcGroup: Boolean(f.dlcGroup && inc.dlcGroup),
+              },
             };
           }
 
@@ -963,9 +984,20 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
           const chosenTags = f.tags && inc?.tags ? inc.tags : (cur.tags || []);
           const chosenDlc = f.dlcGroup ? (inc?.dlcGroup ?? null) : (cur.dlcGroup ?? null);
 
+          const prevTrJsonProt = { ...(cur.jsonProtectedFields || {}) };
+          if (f.name && inc?.name) prevTrJsonProt.name = true;
+          if (f.enName && inc?.enName) prevTrJsonProt.enName = true;
+          if (f.grade && inc?.grade) prevTrJsonProt.grade = true;
+          if (f.iconUrl && inc?.iconUrl) prevTrJsonProt.iconUrl = true;
+          if (f.requirement && inc?.requirement) prevTrJsonProt.requirement = true;
+          if (f.howTo && inc?.howTo) prevTrJsonProt.howTo = true;
+          if (f.tags && inc?.tags?.length) prevTrJsonProt.tags = true;
+          if (f.dlcGroup && inc?.dlcGroup !== undefined) prevTrJsonProt.dlcGroup = true;
+
           return {
             ...cur,
             name: chosenName,
+            nameLocked: Boolean((f.name && inc?.name) || cur.nameLocked),
             enName: chosenEnName,
             grade: chosenGrade,
             iconUrl: chosenIcon,
@@ -979,14 +1011,17 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
             howToSource: chosenHowToSource,
             tags: chosenTags,
             dlcGroup: chosenDlc,
+            jsonProtectedFields: prevTrJsonProt,
           };
         });
       }
 
+      const prevJsonSpecsProt = { ...(prevTrData?.json_protected_specs || {}) };
       const mergedRawSpecs = { ...(prevTrData?.specs || {}) };
       for (const sf of draft.specFields || []) {
         if (sf.selected && sf.hasIncoming) {
           mergedRawSpecs[sf.key] = sf.incomingVal;
+          prevJsonSpecsProt[sf.key] = true;
         }
       }
       const baseForSpecs = finalTrophies.filter((t) => !t.dlcGroup);
@@ -1005,6 +1040,8 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
         expectedTotalTrophies: finalTrophies.length,
         partialLoading: false,
         completedAllBatches: true,
+        manual_override: Boolean(hasTrophyRows || prevTrData?.manual_override),
+        json_protected_specs: prevJsonSpecsProt,
         specs: finalSpecs,
         counts: tallyManualTrophies(baseForSpecs.length ? baseForSpecs : finalTrophies),
         trophies: finalTrophies,

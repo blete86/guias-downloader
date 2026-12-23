@@ -14,6 +14,7 @@ import {
   expandTrophiesHowToBatchViaAi,
   fetchPlatinumSpecsViaAi,
   fetchSingleTrophyHowToViaAi,
+  verifyTrophyNamesBatchViaAi,
   fetchTrophiesProgressiveMultiAi,
   getManualAiOnlyMode,
   hasGeminiApiKey,
@@ -315,6 +316,7 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
     out.push({
       id: `${key.replace(/\s+/g, "-").slice(0, 46)}-${out.length + 1}`,
       name: cleanName,
+      nameLocked: Boolean(raw?.nameLocked || eliteEntry?.nameLocked),
       enName: cleanText(raw?.enName || ""),
       grade: normalizeGrade(raw.grade || eliteEntry?.grade, out.length === 0 ? "platinum" : "bronze"),
       iconUrl:
@@ -343,6 +345,7 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
       detailUrl: eliteEntry?.detailUrl || raw.detailUrl || null,
       tags,
       dlcGroup: raw.dlcGroup || eliteEntry?.dlcGroup || inlineDlcGroup || null,
+      jsonProtectedFields: raw.jsonProtectedFields || eliteEntry?.jsonProtectedFields || null,
     });
   }
 
@@ -1095,6 +1098,9 @@ export async function fetchTrofeosPsnGuide(
 
 export async function resolveSingleTrophyHowToOnDemand(game, trophy, { expandExistingGuide = false } = {}) {
   if (!game || !trophy?.name) return null;
+  if (trophy.jsonProtectedFields?.howTo) {
+    throw new Error("Este «Cómo lograrlo» fue cargado desde un JSON y está protegido frente a IA (solo editable con JSON o manualmente).");
+  }
   const titleVariants = Array.from(
     new Set([game.english_title, cleanGameNameForTrophyLookup(game.title || ""), game.title].filter(Boolean)),
   );
@@ -1280,13 +1286,97 @@ export async function resolveMissingPlatinumSpecs(game, trophiesData, { allowAi 
     }
   }
 
-  return normalizeSpecsObject(combinedRaw, baseList.length ? baseList : list, game?.hltb || null);
+  const normalized = normalizeSpecsObject(combinedRaw, baseList.length ? baseList : list, game?.hltb || null);
+  const jsonProtSpecs = trophiesData?.json_protected_specs || {};
+  for (const [sk, isProt] of Object.entries(jsonProtSpecs)) {
+    if (isProt && currentSpecs[sk] && currentSpecs[sk] !== "--") {
+      normalized[sk] = currentSpecs[sk];
+    }
+  }
+  return normalized;
+}
+
+export async function detectMismatchedTrophyNamesWithAi(game, trophiesData) {
+  if (!game || !trophiesData?.trophies?.length || !hasGeminiApiKey()) {
+    return [];
+  }
+
+  const list = trophiesData.trophies;
+  const lookupTitle = cleanGameNameForTrophyLookup(game.title || "") || game.title || "";
+  const titleVariants = Array.from(
+    new Set([game.english_title, trophiesData.psnEnglishTitle, lookupTitle, game.title].filter(Boolean)),
+  );
+  const releaseYear = extractYearFromText(game.release || game.title || "");
+
+  // Intentar obtener en paralelo rápido (máx 5.5s) la espina oficial de PSN España (LaPS4 / Exophase ES) como referencia exacta
+  let officialRef = [];
+  try {
+    const spine = await Promise.race([
+      fetchOfficialPsnSpanishWebSpine(titleVariants),
+      new Promise((resolve) => setTimeout(() => resolve(null), 5500)),
+    ]);
+    if (Array.isArray(spine?.trophies) && spine.trophies.length >= 5) {
+      officialRef = spine.trophies;
+    }
+  } catch {
+    officialRef = [];
+  }
+
+  const candidatesToVerify = list.filter((t) => !t.nameLocked && !t.jsonProtectedFields?.name);
+  if (!candidatesToVerify.length) return [];
+
+  const suggestions = [];
+  const seenIds = new Set();
+  const CHUNK_SZ = 40;
+
+  for (let i = 0; i < candidatesToVerify.length; i += CHUNK_SZ) {
+    const chunk = candidatesToVerify.slice(i, i + CHUNK_SZ);
+    const refSlice =
+      officialRef.length > 0 ? officialRef.slice(0, Math.max(officialRef.length, 60)) : [];
+
+    try {
+      const rawCorrections = await verifyTrophyNamesBatchViaAi(lookupTitle, chunk, {
+        gameKey: game.url || lookupTitle.toLowerCase(),
+        releaseYear,
+        officialReferenceList: refSlice,
+      });
+
+      for (const corr of rawCorrections) {
+        const tid = String(corr?.id || "").trim();
+        const officialName = cleanText(corr?.officialName || corr?.suggestedName || "");
+        if (!tid || !officialName || seenIds.has(tid)) continue;
+
+        const targetIdx = list.findIndex((t) => String(t.id) === tid);
+        if (targetIdx === -1) continue;
+        const target = list[targetIdx];
+        const curName = cleanText(target.name || "");
+
+        if (!curName || curName === officialName) continue;
+
+        seenIds.add(tid);
+        suggestions.push({
+          trophyId: target.id,
+          trophyIndex: targetIdx + 1,
+          grade: target.grade || "bronze",
+          iconUrl: target.iconUrl || null,
+          requirement: target.requirement || "",
+          currentName: curName,
+          suggestedName: officialName,
+          reason: cleanText(corr?.reason || "Nombre oficial detectado en PSN España"),
+        });
+      }
+    } catch {
+      // continuar si el lote de verificación de nombres no devuelve discrepancias
+    }
+  }
+
+  return suggestions;
 }
 
 export async function expandAllTrophiesHowToWithAi(
   game,
   trophiesData,
-  { onPartialData = null, onProgress = null } = {},
+  { onPartialData = null, onProgress = null, skipSpecs = false } = {},
 ) {
   if (!game || !trophiesData?.trophies?.length || !hasGeminiApiKey()) {
     return { updatedData: trophiesData, expandedCount: 0 };
@@ -1355,6 +1445,9 @@ export async function expandAllTrophiesHowToWithAi(
   //    - Si tiene `guideHowTo` pero no tiene `aiHowTo` -> ampliar con IA para tener Guía + IA!
   //    - Si aún no fue ampliado expresamente (`!t.aiExpandedExplicitly`) -> ampliar con IA!
   const candidatesToExpand = workingList.filter((t, idx) => {
+    // REGLA ESTRICTA: Si el texto howTo de este trofeo fue actualizado mediante JSON, NO modificarlo jamás con IA!
+    if (t.jsonProtectedFields?.howTo) return false;
+    if (trophiesData.manual_override && (t.guideHowTo || t.howTo)) return false;
     if (t.grade === "platinum" && idx === 0 && (t.guideHowTo || t.aiHowTo || t.requirement)) return false;
     if (t.guideHowTo && !t.aiHowTo) return true;
     if (!t.aiHowTo) return true;
@@ -1364,7 +1457,7 @@ export async function expandAllTrophiesHowToWithAi(
 
   let updatedSpecs = trophiesData.specs;
   let specsWereFilled = false;
-  if (hasIncompletePlatinumSpecs(trophiesData.specs)) {
+  if (!skipSpecs && hasIncompletePlatinumSpecs(trophiesData.specs)) {
     updatedSpecs = await resolveMissingPlatinumSpecs(
       game,
       { ...trophiesData, trophies: workingList },

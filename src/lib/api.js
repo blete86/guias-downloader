@@ -81,6 +81,7 @@ import {
   resolvePlayStationTrophyIconsWithReview,
   resolveSingleTrophyHowToOnDemand,
   shouldCheckTrophiesForGame,
+  detectMismatchedTrophyNamesWithAi,
   expandAllTrophiesHowToWithAi,
   extractStructuredTrophiesFromUrlOrHtml,
   hasIncompletePlatinumSpecs,
@@ -643,6 +644,43 @@ export async function getGame(url, refresh = false, fallbackName = "") {
   baseGame.original_title = baseGame.original_title || baseGame.title;
   if (previousCached) {
     baseGame.original_title = previousCached.original_title || baseGame.original_title;
+    if (previousCached.ficha_locked) {
+      baseGame.ficha_locked = true;
+      baseGame.ficha_locked_ts = previousCached.ficha_locked_ts;
+    }
+    if (previousCached.manual_json_override) {
+      baseGame.manual_json_override = true;
+    }
+    if (previousCached.json_protected_fields) {
+      baseGame.json_protected_fields = { ...previousCached.json_protected_fields };
+      const jp = previousCached.json_protected_fields;
+      if (jp.title && previousCached.title) baseGame.title = previousCached.title;
+      if (jp.english_title && previousCached.english_title) baseGame.english_title = previousCached.english_title;
+      if (jp.platform && previousCached.platform) baseGame.platform = previousCached.platform;
+      if (jp.developer && previousCached.developer) baseGame.developer = previousCached.developer;
+      if (jp.publisher && previousCached.publisher) baseGame.publisher = previousCached.publisher;
+      if (jp.release && previousCached.release) baseGame.release = previousCached.release;
+      if (jp.cover_art && (previousCached.custom_cover_art || previousCached.cover_art)) {
+        baseGame.cover_art = previousCached.custom_cover_art || previousCached.cover_art;
+        baseGame.custom_cover_art = previousCached.custom_cover_art || previousCached.cover_art;
+      }
+      if (jp.metacritic_score && previousCached.metacritic_score != null) {
+        baseGame.metacritic_score = previousCached.metacritic_score;
+      }
+      if (jp.metacritic_link && previousCached.metacritic_link) {
+        baseGame.metacritic_link = previousCached.metacritic_link;
+      }
+      if (jp.hltb && previousCached.hltb) {
+        baseGame.hltb = previousCached.hltb;
+        baseGame.hltb_id = previousCached.hltb_id || previousCached.hltb?.hltbId || null;
+      }
+      if (jp.youtube_embed && previousCached.youtube_embed) {
+        baseGame.youtube_embed = previousCached.youtube_embed;
+      }
+      if (jp.screenshots && previousCached.screenshots?.length) {
+        baseGame.screenshots = previousCached.screenshots;
+      }
+    }
     if (previousCached.custom_title) {
       baseGame.custom_title = previousCached.custom_title;
       baseGame.title = previousCached.custom_title;
@@ -711,9 +749,33 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
     attempted_sections: { ...(baseGame.attempted_sections || {}) },
   };
 
+  const jp = current.json_protected_fields || {};
+  const isLegacyFullJson = Boolean(current.manual_json_override && Object.keys(jp).length === 0);
+  const isJsonLockedField = (fieldKey, hasNonEmptyVal) =>
+    Boolean(jp[fieldKey] || (isLegacyFullJson && hasNonEmptyVal));
+
   const isExplicitManual = Array.isArray(sections) && sections.length > 0;
   const wantAllExplicit = isExplicitManual && sections.includes("all");
   const shouldRunSection = (secKey, alreadyHasValue) => {
+    if (secKey === "video" && isJsonLockedField("youtube_embed", Boolean(current.youtube_embed))) return false;
+    if (secKey === "screenshots" && isJsonLockedField("screenshots", Boolean(current.screenshots?.length))) return false;
+    if (secKey === "cover" && isJsonLockedField("cover_art", Boolean(current.custom_cover_art || current.cover_art))) return false;
+    if (
+      secKey === "metadata" &&
+      isJsonLockedField("platform", Boolean(current.platform)) &&
+      isJsonLockedField("developer", Boolean(current.developer)) &&
+      isJsonLockedField("publisher", Boolean(current.publisher)) &&
+      isJsonLockedField("release", Boolean(current.release))
+    ) {
+      return false;
+    }
+    if (
+      secKey === "scores" &&
+      isJsonLockedField("metacritic_score", current.metacritic_score != null) &&
+      isJsonLockedField("hltb", Boolean(current.hltb))
+    ) {
+      return false;
+    }
     if (wantAllExplicit) return true;
     if (isExplicitManual) return sections.includes(secKey);
     if (alreadyHasValue) return false;
@@ -739,11 +801,32 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
     return current;
   }
 
-  const applyPatch = (patch) => {
+  const applyPatch = (rawPatch) => {
+    const safePatch = { ...rawPatch };
+    // Blindaje absoluto: ningún dato cargado/actualizado por JSON puede ser sobrescrito por IA ni por refrescos automáticos
+    if (isJsonLockedField("title", Boolean(current.title))) delete safePatch.title;
+    if (isJsonLockedField("english_title", Boolean(current.english_title))) delete safePatch.english_title;
+    if (isJsonLockedField("platform", Boolean(current.platform))) delete safePatch.platform;
+    if (isJsonLockedField("developer", Boolean(current.developer))) delete safePatch.developer;
+    if (isJsonLockedField("publisher", Boolean(current.publisher))) delete safePatch.publisher;
+    if (isJsonLockedField("release", Boolean(current.release))) delete safePatch.release;
+    if (isJsonLockedField("cover_art", Boolean(current.custom_cover_art || current.cover_art))) {
+      delete safePatch.cover_art;
+      delete safePatch.custom_cover_art;
+    }
+    if (isJsonLockedField("metacritic_score", current.metacritic_score != null)) delete safePatch.metacritic_score;
+    if (isJsonLockedField("metacritic_link", Boolean(current.metacritic_link))) delete safePatch.metacritic_link;
+    if (isJsonLockedField("hltb", Boolean(current.hltb))) {
+      delete safePatch.hltb;
+      delete safePatch.hltb_id;
+    }
+    if (isJsonLockedField("youtube_embed", Boolean(current.youtube_embed))) delete safePatch.youtube_embed;
+    if (isJsonLockedField("screenshots", Boolean(current.screenshots?.length))) delete safePatch.screenshots;
+
     current = {
       ...current,
-      ...patch,
-      attempted_sections: { ...(current.attempted_sections || {}), ...(patch.attempted_sections || {}) },
+      ...safePatch,
+      attempted_sections: { ...(current.attempted_sections || {}), ...(safePatch.attempted_sections || {}) },
       cached_at: new Date().toISOString(),
     };
     onPartialUpdate?.(current);
@@ -1344,83 +1427,128 @@ export async function fetchAndSaveSingleTrophyHowTo(
 export async function completeAndExpandTrophiesWithAi(
   game,
   currentTrophiesData,
-  { onPartialData = null, onProgress = null } = {},
+  {
+    onPartialData = null,
+    onProgress = null,
+    tasks = {
+      platinumSpecs: true,
+      missingTrophies: true,
+      icons: false,
+      expandHowTo: true,
+      verifyNames: true,
+    },
+  } = {},
 ) {
-  if (!game?.url || game?.ficha_locked) return { updatedData: currentTrophiesData, addedCount: 0, expandedCount: 0 };
+  if (!game?.url || game?.ficha_locked) {
+    return { updatedData: currentTrophiesData, addedCount: 0, expandedCount: 0, specsFilled: false, iconsAddedCount: 0, nameSuggestions: [] };
+  }
 
   const freshRec = await getCachedTrophies(game.url).catch(() => null);
   let baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
   const initialCount = baseData?.trophies?.length || 0;
-  const isListLocked = Boolean(baseData?.manual_override || baseData?.auto_locked || game?.manual_json_override);
+  const isJsonTrophyList = Boolean(baseData?.manual_override || game?.manual_json_override);
+  const isAutoLockedList = Boolean(baseData?.auto_locked);
 
-  const expectedCount = Number(baseData?.expectedTotalTrophies) || 0;
-  const needsMoreTrophies = !baseData?.trophies?.length || (expectedCount > baseData.trophies.length);
-  const needsSpecsBefore = hasIncompletePlatinumSpecs(baseData?.specs);
   let specsUpdatedNow = false;
+  let expandedCount = 0;
+  let iconsAddedCount = 0;
+  let nameSuggestions = [];
 
-  // Paso 1.A: Pedir trofeos faltantes si aún no hay trofeos o si faltan trofeos en una lista no bloqueada
-  if (!baseData?.trophies?.length || (!isListLocked && needsMoreTrophies)) {
-    const fetched = await getOrFetchGameTrophies(game, "missing_only", {
-      manualAi: true,
-      onPartialData: (partial) => {
-        if (partial?.trophies?.length) {
-          onPartialData?.(partial);
-        }
-      },
-    });
-    if (fetched?.trophies?.length) {
-      baseData = fetched;
+  // 1) Buscar / completar lista de trofeos faltantes (SOLO si el usuario lo marcó Y la lista NO procede de un JSON manual ni está auto-bloqueada)
+  if (tasks.missingTrophies && (!baseData?.trophies?.length || (!isJsonTrophyList && !isAutoLockedList))) {
+    const expectedCount = Number(baseData?.expectedTotalTrophies) || 0;
+    const needsMoreTrophies = !baseData?.trophies?.length || expectedCount > baseData.trophies.length;
+    if (needsMoreTrophies) {
+      const fetched = await getOrFetchGameTrophies(game, "missing_only", {
+        manualAi: true,
+        onPartialData: (partial) => {
+          if (partial?.trophies?.length) {
+            onPartialData?.(partial);
+          }
+        },
+      });
+      if (fetched?.trophies?.length) {
+        baseData = fetched;
+      }
     }
   }
 
   if (!baseData?.trophies?.length) {
-    return { updatedData: null, addedCount: 0, expandedCount: 0, specsFilled: false };
-  }
-
-  // Paso 1.B: Rellenar SIEMPRE "Datos del Platino" (con web + IA + HLTB) si tenía algún "--", incluso en listas de LaPS4 / JSON Manual!
-  if (needsSpecsBefore || hasIncompletePlatinumSpecs(baseData.specs)) {
-    const completedSpecs = await resolveMissingPlatinumSpecs(game, baseData, { allowAi: true });
-    baseData = { ...baseData, specs: completedSpecs };
-    specsUpdatedNow = true;
-    await saveCachedTrophies(game.url, baseData);
-    onPartialData?.(baseData);
+    return { updatedData: null, addedCount: 0, expandedCount: 0, specsFilled: false, iconsAddedCount: 0, nameSuggestions: [] };
   }
 
   const addedCount = Math.max(0, baseData.trophies.length - initialCount);
 
-  // Paso 2: Revisar el "Cómo lograrlo" de cada trofeo y ampliarlo con IA conservando intacta la parte de Guía
-  const { updatedData: expandedData, expandedCount, specsFilled } = await expandAllTrophiesHowToWithAi(game, baseData, {
-    onProgress,
-    onPartialData: (partialExpanded) => {
-      if (partialExpanded?.trophies?.length) {
-        saveCachedTrophies(game.url, partialExpanded).catch(() => {});
-        onPartialData?.(partialExpanded);
+  // 2) Completar "Datos del Platino" (SOLO rellena campos que no estén protegidos por JSON)
+  if (tasks.platinumSpecs) {
+    const jsonSpecsProt = baseData.json_protected_specs || {};
+    const allSpecsFromJson =
+      isJsonTrophyList &&
+      !hasIncompletePlatinumSpecs(baseData.specs) &&
+      Object.keys(jsonSpecsProt).length >= 6;
+
+    if (!allSpecsFromJson) {
+      const completedSpecs = await resolveMissingPlatinumSpecs(game, baseData, { allowAi: true });
+      baseData = { ...baseData, specs: completedSpecs };
+      specsUpdatedNow = true;
+      await saveCachedTrophies(game.url, baseData);
+      onPartialData?.(baseData);
+    }
+  }
+
+  // 3) Ampliar "Cómo lograrlo" con IA (respeta intactos los trofeos cuyo howTo fue subido por JSON!)
+  if (tasks.expandHowTo) {
+    const expRes = await expandAllTrophiesHowToWithAi(game, baseData, {
+      skipSpecs: true,
+      onProgress,
+      onPartialData: (partialExpanded) => {
+        if (partialExpanded?.trophies?.length) {
+          saveCachedTrophies(game.url, partialExpanded).catch(() => {});
+          onPartialData?.(partialExpanded);
+        }
+      },
+    });
+    if (expRes?.updatedData) {
+      baseData = expRes.updatedData;
+      expandedCount = expRes.expandedCount || 0;
+      await saveCachedTrophies(game.url, baseData);
+    }
+  }
+
+  // 4) Buscar iconos oficiales pendientes (respeta intactos todos los iconos puestos manualmente o por JSON!)
+  if (tasks.icons) {
+    const iconsBefore = baseData.trophies.filter((t) => Boolean(t.iconUrl)).length;
+    if (baseData.trophies.some((t) => !t.iconUrl && !t.iconLocked && !t.jsonProtectedFields?.iconUrl)) {
+      const withIcons = await enrichCachedTrophiesIconsInBackground(game, baseData);
+      if (withIcons) {
+        baseData = withIcons;
+        const iconsAfter = baseData.trophies.filter((t) => Boolean(t.iconUrl)).length;
+        iconsAddedCount = Math.max(0, iconsAfter - iconsBefore);
       }
-    },
-  });
+    }
+  }
 
-  let finalData = expandedData || baseData;
-  await saveCachedTrophies(game.url, finalData);
-
-  // Paso 3: Si algún trofeo nuevo aún no tenía icono oficial y no está bloqueado, intentar resolver iconos en 2.º plano
-  if (!finalData.iconsResolved && !finalData.auto_locked && finalData.trophies.some((t) => !t.iconUrl && !t.iconLocked)) {
-    const withIcons = await enrichCachedTrophiesIconsInBackground(game, finalData);
-    if (withIcons) finalData = withIcons;
+  // 5) Comprobar nombres oficiales de trofeos frente a PSN España (salta automáticamente nombres editados a mano o cargados por JSON!)
+  if (tasks.verifyNames && !isJsonTrophyList) {
+    try {
+      nameSuggestions = await detectMismatchedTrophyNamesWithAi(game, baseData);
+    } catch {
+      nameSuggestions = [];
+    }
   }
 
   const savedRec = await getCachedTrophies(game.url).catch(() => null);
   scheduleAutoCloudSync();
   return {
-    updatedData: savedRec?.data || finalData,
+    updatedData: savedRec?.data || baseData,
     addedCount,
     expandedCount,
-    specsFilled: Boolean(specsUpdatedNow || specsFilled),
+    specsFilled: specsUpdatedNow,
+    iconsAddedCount,
+    nameSuggestions,
   };
 }
 
-/**
- * Devuelve metadatos de sincronización del catálogo de +1.300 guías para mostrar en Configuración.
- */
 export async function getGuidesCatalogSyncMeta() {
   const [meta, all] = await Promise.all([
     getMeta("guides_index_meta").catch(() => null),
@@ -1545,34 +1673,52 @@ export async function saveSingleTrophyIconChoice(
   currentTrophiesData,
   trophyId,
   chosenIconUrl,
-  { chosenCandidate = null } = {},
+  { chosenCandidate = null, customName = null } = {},
 ) {
   if (!gameUrl || !trophyId) return currentTrophiesData;
   const freshRec = await getCachedTrophies(gameUrl).catch(() => null);
   const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
   if (!baseData?.trophies?.length) return currentTrophiesData;
 
+  const prevTarget = baseData.trophies.find((t) => t.id === trophyId) || null;
   const rawCleanIcon = String(chosenIconUrl || "").trim() || null;
-  const cleanIcon = rawCleanIcon ? await bakeManualIconToPermanentDataUrl(rawCleanIcon, 112) : null;
+  const isUnchangedExistingIcon = Boolean(prevTarget && rawCleanIcon && rawCleanIcon === prevTarget.iconUrl);
+
+  const cleanIcon = rawCleanIcon
+    ? isUnchangedExistingIcon
+      ? prevTarget.iconUrl
+      : await bakeManualIconToPermanentDataUrl(rawCleanIcon, 112)
+    : prevTarget?.iconUrl || null;
+
+  const trimmedCustomName = typeof customName === "string" ? customName.replace(/\s+/g, " ").trim() : "";
   const nowTs = Date.now();
   let targetTrophy = null;
+  let iconActuallyChanged = false;
 
   const nextTrophies = baseData.trophies.map((t) => {
     if (t.id === trophyId) {
       targetTrophy = t;
+      const nameChanged = Boolean(trimmedCustomName && trimmedCustomName !== t.name);
+      iconActuallyChanged = Boolean(rawCleanIcon && rawCleanIcon !== t.iconUrl);
       return {
         ...t,
+        name: trimmedCustomName || t.name,
+        nameLocked: Boolean(nameChanged || t.nameLocked),
         iconUrl: cleanIcon,
-        iconSourceUrl: rawCleanIcon || null,
-        iconLocked: Boolean(cleanIcon),
-        iconUpdatedTs: nowTs,
+        iconSourceUrl: iconActuallyChanged ? rawCleanIcon : (t.iconSourceUrl || rawCleanIcon || null),
+        iconLocked: iconActuallyChanged ? true : Boolean(t.iconLocked),
+        iconUpdatedTs: iconActuallyChanged ? nowTs : (t.iconUpdatedTs || null),
       };
     }
     return t;
   });
 
-  if (targetTrophy && cleanIcon) {
-    learnFromUserIconSelection(targetTrophy, chosenCandidate, rawCleanIcon || cleanIcon);
+  if (targetTrophy && iconActuallyChanged && cleanIcon) {
+    learnFromUserIconSelection(
+      { ...targetTrophy, name: trimmedCustomName || targetTrophy.name },
+      chosenCandidate,
+      rawCleanIcon || cleanIcon,
+    );
   }
 
   const nextData = {
@@ -1583,6 +1729,37 @@ export async function saveSingleTrophyIconChoice(
   await saveCachedTrophies(gameUrl, nextData, { explicitManualTrophyId: trophyId });
   const verifiedRec = await getCachedTrophies(gameUrl).catch(() => null);
   scheduleAutoCloudSync();
+  return verifiedRec?.data || nextData;
+}
+
+export async function applyConfirmedTrophyNameFixes(gameUrl, currentTrophiesData, acceptedRenamesMap = {}) {
+  if (!gameUrl || !acceptedRenamesMap || typeof acceptedRenamesMap !== "object") return currentTrophiesData;
+  const entries = Object.entries(acceptedRenamesMap).filter(([, newName]) => Boolean(String(newName || "").trim()));
+  if (!entries.length) return currentTrophiesData;
+
+  const freshRec = await getCachedTrophies(gameUrl).catch(() => null);
+  const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  if (!baseData?.trophies?.length) return currentTrophiesData;
+
+  const renameLookup = new Map(entries.map(([id, nm]) => [String(id), String(nm).replace(/\s+/g, " ").trim()]));
+
+  const nextTrophies = baseData.trophies.map((t) => {
+    const newNm = renameLookup.get(String(t.id));
+    if (!newNm || newNm === t.name) return t;
+    return {
+      ...t,
+      name: newNm,
+      nameLocked: true,
+    };
+  });
+
+  const nextData = {
+    ...baseData,
+    trophies: nextTrophies,
+  };
+  await saveCachedTrophies(gameUrl, nextData, { allowPreviewBulkOverride: true });
+  const verifiedRec = await getCachedTrophies(gameUrl).catch(() => null);
+  scheduleAutoCloudSync(800, { urgent: true });
   return verifiedRec?.data || nextData;
 }
 

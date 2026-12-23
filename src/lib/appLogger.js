@@ -1,4 +1,4 @@
-export const APP_VERSION = "v48";
+export const APP_VERSION = "v50";
 
 const LOG_HISTORY_KEY = "guias_app_event_log_last2_v1";
 const LEARNED_ICON_BRAIN_KEY = "guias_learned_icon_associations_v1";

@@ -415,6 +415,7 @@ function mergeGameFicha(loc, rem) {
     hltb_id: newer.hltb_id || newer.hltb?.hltbId || older.hltb_id || older.hltb?.hltbId || null,
     hltb: newer.hltb || older.hltb || null,
     youtube_embed: newer.youtube_embed || older.youtube_embed || null,
+    json_protected_fields: { ...(older.json_protected_fields || {}), ...(newer.json_protected_fields || {}) },
     attempted_sections: { ...(older.attempted_sections || {}), ...(newer.attempted_sections || {}) },
     screenshots: cleanNewerShots?.length ? cleanNewerShots : cleanOlderShots || [],
     sections: newer.sections?.length ? newer.sections : older.sections || [],
@@ -453,6 +454,15 @@ function mergeTrophyRecordEntry(locRec, remRec) {
   const mergedList = newerList.map((nt) => {
     const matchOld = olderByKey.get(nt?.id) || olderByKey.get(normTrophyKeySimple(nt?.name));
     if (!matchOld) return nt;
+    if (matchOld.nameLocked && matchOld.name && !nt.nameLocked) {
+      nt = { ...nt, name: matchOld.name, nameLocked: true };
+    }
+    if (matchOld.jsonProtectedFields || nt.jsonProtectedFields) {
+      nt = {
+        ...nt,
+        jsonProtectedFields: { ...(matchOld.jsonProtectedFields || {}), ...(nt.jsonProtectedFields || {}) },
+      };
+    }
 
     if (nt.iconLocked && matchOld.iconLocked) {
       const nIconTs = Number(nt.iconUpdatedTs) || (newerRec === remRec ? remTs : locTs);
@@ -485,6 +495,10 @@ function mergeTrophyRecordEntry(locRec, remRec) {
     data: {
       ...(olderRec.data || {}),
       ...(newerRec.data || {}),
+      json_protected_specs: {
+        ...(olderRec.data?.json_protected_specs || {}),
+        ...(newerRec.data?.json_protected_specs || {}),
+      },
       trophies: mergedList,
       iconsResolved: mergedList.length > 0 && mergedList.every((t) => Boolean(t.iconUrl)),
     },

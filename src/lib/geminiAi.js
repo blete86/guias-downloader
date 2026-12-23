@@ -1513,3 +1513,75 @@ Devuelve OBLIGATORIAMENTE este JSON exacto:
   if (!sp || typeof sp !== "object") return null;
   return sp;
 }
+
+
+/**
+ * Revisa la lista actual de nombres de trofeos de un juego frente a los nombres oficiales exactos
+ * de Sony PlayStation Network España (apoyándose en una lista oficial web si se le proporciona, o en el conocimiento/búsqueda web de la IA).
+ * Devuelve únicamente aquellos trofeos cuyo nombre actual parezca incorrecto, mal traducido, errata o distinto del oficial en PSN España.
+ */
+export async function verifyTrophyNamesBatchViaAi(
+  gameTitle,
+  trophiesList = [],
+  { gameKey = "", releaseYear = null, officialReferenceList = [] } = {},
+) {
+  if (!hasGeminiApiKey() || !gameTitle || !Array.isArray(trophiesList) || trophiesList.length === 0) {
+    return [];
+  }
+
+  const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
+  const compactCurrent = trophiesList.map((t, idx) => ({
+    id: String(t.id),
+    pos: idx + 1,
+    name: String(t.name || "").trim(),
+    grade: t.grade || "bronze",
+    requirement: String(t.requirement || "").slice(0, 140),
+  }));
+
+  const refBlock =
+    Array.isArray(officialReferenceList) && officialReferenceList.length >= 5
+      ? `\n\nLISTA OFICIAL DE REFERENCIA DETECTADA EN PSN ESPAÑA (úsala como fuente principal para detectar nombres distintos o mal escritos):\n${JSON.stringify(
+          officialReferenceList.map((r, i) => ({
+            pos: i + 1,
+            officialName: r.name,
+            grade: r.grade || undefined,
+            requirement: (r.requirement || "").slice(0, 110) || undefined,
+          })),
+        )}`
+      : "";
+
+  const prompt = `Comprueba los nombres en español de estos ${compactCurrent.length} trofeos del videojuego "${gameTitle}" en PlayStation frente a los nombres OFICIALES reales de Sony PlayStation Network España (es-ES).${refBlock}
+
+Lista actual en la app:
+${JSON.stringify(compactCurrent)}
+
+Reglas estrictas:
+1) Devuelve en "corrections" ÚNICAMENTE los trofeos cuyo "name" actual NO sea el nombre oficial exacto en PSN España (por ejemplo: traducciones literales erróneas del inglés, faltas de ortografía, palabras cambiadas, nombres en inglés cuando en PSN España están traducidos o viceversa, o signos/títulos incompletos).
+2) NO propongas cambios triviales si el nombre ya es correcto (ignora si es exactamente el mismo nombre).
+3) PROHIBIDO INVENTAR NOMBRES: incluye una corrección SOLO cuando tengas certeza del nombre oficial real en PSN España (o coincida claramente por requisito/posición con la lista oficial de referencia). Si todos están bien o no tienes certeza de ninguna corrección, devuelve {"corrections": []}.
+
+Devuelve OBLIGATORIAMENTE este JSON exacto:
+{
+  "corrections": [
+    {
+      "id": "id_exacto_del_trofeo_en_la_app",
+      "officialName": "Nombre oficial correcto en PSN España",
+      "reason": "Motivo breve (ej. Nombre oficial en PSN España según requisito / corrección de traducción literal)"
+    }
+  ]
+}`;
+
+  const { parsed } = await runPromptWithSmartFailover(
+    `${gameKey || gameTitle.toLowerCase()}:verify-trophy-names`,
+    prompt,
+    {
+      releaseYear,
+      expectedTotalTrophies: 0,
+      needsWebSearch: isNewYear && (!officialReferenceList || officialReferenceList.length < 5),
+      requireGroundedWebOnly: false,
+      timeoutMs: 30000,
+    },
+  );
+
+  return Array.isArray(parsed?.corrections) ? parsed.corrections : [];
+}

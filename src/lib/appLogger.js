@@ -1,3 +1,5 @@
+export const APP_VERSION = "v45";
+
 const LOG_HISTORY_KEY = "guias_app_event_log_last2_v1";
 const LEARNED_ICON_BRAIN_KEY = "guias_learned_icon_associations_v1";
 const API_KEY_TIMESTAMPS_KEY = "guias_api_key_timestamps_v1";

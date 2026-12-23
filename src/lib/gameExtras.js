@@ -754,6 +754,8 @@ export function parseHltbFromPayload(payload, fallbackTitle = "") {
           main_extra: secondsToHours(node.comp_plus),
           completionist: secondsToHours(node.comp_100),
           name: node.game_name || fallbackTitle,
+          hltbId: node.game_id ? String(node.game_id) : null,
+          hltbUrl: node.game_id ? `https://howlongtobeat.com/game/${node.game_id}` : null,
         };
         if (res.main || res.main_extra || res.completionist) return res;
       }
@@ -762,15 +764,19 @@ export function parseHltbFromPayload(payload, fallbackTitle = "") {
     }
   }
 
+  const mId = payload.match(/"game_id"\s*:\s*(\d+)/);
   const mMain = payload.match(/"comp_main"\s*:\s*(\d+)/);
   const mPlus = payload.match(/"comp_plus"\s*:\s*(\d+)/);
   const m100 = payload.match(/"comp_100"\s*:\s*(\d+)/);
   if (mMain || mPlus || m100) {
+    const gid = mId ? String(mId[1]) : null;
     const res = {
       main: mMain ? secondsToHours(mMain[1]) : null,
       main_extra: mPlus ? secondsToHours(mPlus[1]) : null,
       completionist: m100 ? secondsToHours(m100[1]) : null,
       name: fallbackTitle,
+      hltbId: gid,
+      hltbUrl: gid ? `https://howlongtobeat.com/game/${gid}` : null,
     };
     if (res.main || res.main_extra || res.completionist) return res;
   }
@@ -805,7 +811,7 @@ async function fetchHltbById(hltbId, title) {
   try {
     const html = await fetchExternalResource(gameUrl, { timeoutMs: 9500, allowShort: false, preferJinaReader: false });
     const parsed = parseHltbFromPayload(html, title);
-    if (parsed) return parsed;
+    if (parsed) return { ...parsed, hltbId: String(hltbId), hltbUrl: gameUrl };
   } catch {
     // fallback Jina
   }
@@ -813,7 +819,7 @@ async function fetchHltbById(hltbId, title) {
   try {
     const rendered = await fetchExternalResource(gameUrl, { timeoutMs: 11000, allowShort: false, preferJinaReader: true });
     const parsed = parseHltbFromPayload(rendered, title);
-    if (parsed) return parsed;
+    if (parsed) return { ...parsed, hltbId: String(hltbId), hltbUrl: gameUrl };
   } catch {
     // ignore
   }
@@ -873,11 +879,14 @@ export async function resolveHltbData(rawTitle, releaseText = "", wdInfo = null)
             ),
           ) || data.results[0];
           if (valid && (valid.main || valid.main_extra || valid.completionist)) {
+            const validId = valid.hltbId ? String(valid.hltbId) : null;
             return {
               main: valid.main,
               main_extra: valid.main_extra,
               completionist: valid.completionist,
               name: valid.name || preferredTitle,
+              hltbId: validId,
+              hltbUrl: validId ? `https://howlongtobeat.com/game/${validId}` : null,
             };
           }
         }
@@ -1509,9 +1518,11 @@ export async function resolveHltbByCustomInput(customInput) {
 
   if (directId) {
     const data = await fetchHltbById(directId, `HLTB #${directId}`);
+    const cleanId = String(directId);
     return {
-      hltb: data,
-      hltb_url: `https://howlongtobeat.com/game/${directId}`,
+      hltb: data ? { ...data, hltbId: cleanId, hltbUrl: `https://howlongtobeat.com/game/${cleanId}` } : null,
+      hltb_id: cleanId,
+      hltb_url: `https://howlongtobeat.com/game/${cleanId}`,
       custom_hltb_query: input,
     };
   }
@@ -1521,6 +1532,8 @@ export async function resolveHltbByCustomInput(customInput) {
   const data = await resolveHltbData(input, "", wdInfo);
   return {
     hltb: data,
+    hltb_id: data?.hltbId ? String(data.hltbId) : null,
+    hltb_url: data?.hltbId ? `https://howlongtobeat.com/game/${data.hltbId}` : null,
     custom_hltb_query: input,
   };
 }

@@ -6,7 +6,7 @@ import GameDetail from "./components/GameDetail";
 import StorageModal from "./components/StorageModal";
 import PersonalLibrary from "./components/PersonalLibrary";
 import { purgeExpiredPlayingCaches } from "./lib/api";
-import { notifyAppEvent, onAppToastEvent } from "./lib/appLogger";
+import { APP_VERSION, notifyAppEvent, onAppToastEvent } from "./lib/appLogger";
 import {
   getCloudSyncStatus,
   initAutomaticCloudSyncLifecycle,
@@ -261,6 +261,12 @@ export default function App() {
             <span className="truncate font-heading text-base sm:text-lg font-black uppercase tracking-tight text-white">
               Guías <span className="text-cyan-400">Downloader</span>
             </span>
+            <span
+              data-testid="app-version-badge"
+              className="shrink-0 rounded-md border border-cyan-400/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono2 text-[10px] font-bold tracking-wider text-cyan-300"
+            >
+              {APP_VERSION}
+            </span>
           </button>
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
@@ -381,7 +387,7 @@ export default function App() {
 
       <footer className="border-t border-cyan-500/10 px-4 py-6 text-center text-xs text-slate-600">
         <span data-testid="creator-credit">
-          Datos y guías: eliteguias.com · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete
+          Datos y guías: eliteguias.com · Duraciones: HowLongToBeat · Puntuación: Metacritic · Creado por Blete · {APP_VERSION}
         </span>
       </footer>
 

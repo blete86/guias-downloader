@@ -412,6 +412,7 @@ function mergeGameFicha(loc, rem) {
     metacritic_score: newer.metacritic_score ?? older.metacritic_score ?? null,
     metacritic_link: newer.metacritic_link || older.metacritic_link || null,
     custom_hltb_query: newer.custom_hltb_query ?? older.custom_hltb_query ?? null,
+    hltb_id: newer.hltb_id || newer.hltb?.hltbId || older.hltb_id || older.hltb?.hltbId || null,
     hltb: newer.hltb || older.hltb || null,
     youtube_embed: newer.youtube_embed || older.youtube_embed || null,
     attempted_sections: { ...(older.attempted_sections || {}), ...(newer.attempted_sections || {}) },

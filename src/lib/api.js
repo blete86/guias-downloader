@@ -81,6 +81,7 @@ import {
   resolvePlayStationTrophyIconsWithReview,
   resolveSingleTrophyHowToOnDemand,
   shouldCheckTrophiesForGame,
+  expandAllTrophiesHowToWithAi,
   extractStructuredTrophiesFromUrlOrHtml,
 } from "./trofeosPsn";
 export { detectPlayStationPlatform, fetchSingleTrophyHowTo, shouldCheckTrophiesForGame };
@@ -662,6 +663,18 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     if (previousCached.custom_hltb_query) {
       baseGame.custom_hltb_query = previousCached.custom_hltb_query;
     }
+    if (previousCached.hltb_id) {
+      baseGame.hltb_id = previousCached.hltb_id;
+    }
+    if (previousCached.hltb && !baseGame.hltb) {
+      baseGame.hltb = previousCached.hltb;
+    }
+    if (previousCached.metacritic_link && !baseGame.metacritic_link) {
+      baseGame.metacritic_link = previousCached.metacritic_link;
+      if (previousCached.metacritic_score != null && baseGame.metacritic_score == null) {
+        baseGame.metacritic_score = previousCached.metacritic_score;
+      }
+    }
     if (previousCached.custom_trophies_query) {
       baseGame.custom_trophies_query = previousCached.custom_trophies_query;
     }
@@ -804,12 +817,16 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
                       applyPatch(meta);
                     }
                   }),
-                  (baseGame.custom_hltb_query
-                    ? resolveHltbByCustomInput(baseGame.custom_hltb_query).then((r) => r?.hltb || null)
+                  (baseGame.custom_hltb_query || baseGame.hltb_id
+                    ? resolveHltbByCustomInput(baseGame.custom_hltb_query || String(baseGame.hltb_id)).then((r) => r?.hltb || null)
                     : resolveHltbData(title, releaseText, wdInfo)
                   ).then((hltb) => {
                     if (hltb) {
-                      applyPatch({ hltb });
+                      const code = hltb.hltbId || baseGame.hltb_id || null;
+                      applyPatch({
+                        hltb: code ? { ...hltb, hltbId: String(code) } : hltb,
+                        ...(code ? { hltb_id: String(code) } : {}),
+                      });
                     }
                   }),
                 ]).then(() => markAttempted("scores", "done"))
@@ -1248,21 +1265,118 @@ export async function getOrFetchGameTrophies(
 /**
  * Consulta bajo clic manual cómo conseguir un único trofeo y lo guarda permanentemente en IndexedDB + Bóveda KV.
  */
-export async function fetchAndSaveSingleTrophyHowTo(game, currentTrophiesData, trophy) {
-  if (!game?.url || !trophy?.id) return null;
-  const res = await resolveSingleTrophyHowToOnDemand(game, trophy);
-  if (!res?.howTo || !currentTrophiesData?.trophies?.length) return null;
+export async function fetchAndSaveSingleTrophyHowTo(
+  game,
+  currentTrophiesData,
+  trophy,
+  { expandExistingGuide = false } = {},
+) {
+  if (!game?.url || !trophy?.id || game?.ficha_locked) return null;
+  const freshRec = await getCachedTrophies(game.url).catch(() => null);
+  const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  if (!baseData?.trophies?.length) return null;
 
-  const nextTrophies = currentTrophiesData.trophies.map((t) =>
-    t.id === trophy.id ? { ...t, howTo: res.howTo, howToSource: res.howToSource || "ai" } : t,
-  );
+  const currentTr = baseData.trophies.find((t) => t.id === trophy.id) || trophy;
+  const res = await resolveSingleTrophyHowToOnDemand(game, currentTr, { expandExistingGuide });
+  if (!res || (!res.howTo && !res.aiHowTo)) return null;
+
+  const nextTrophies = baseData.trophies.map((t) => {
+    if (t.id !== trophy.id) return t;
+    const prevIsGuide = t.howToSource === "guide" || t.howToSource === "both" || Boolean(t.guideHowTo || t.detailUrl);
+    const preservedGuide = res.guideHowTo || t.guideHowTo || (prevIsGuide ? t.howTo : "") || "";
+    const nextAi = res.aiHowTo || (res.howToSource === "ai" ? res.howTo : t.aiHowTo || "");
+    const nextPrimaryHowTo = preservedGuide || nextAi || res.howTo || t.howTo || "";
+    const nextSource =
+      preservedGuide && nextAi
+        ? "both"
+        : preservedGuide
+          ? "guide"
+          : "ai";
+    return {
+      ...t,
+      howTo: nextPrimaryHowTo,
+      guideHowTo: preservedGuide,
+      aiHowTo: nextAi,
+      howToSource: nextSource,
+    };
+  });
+
   const nextData = {
-    ...currentTrophiesData,
+    ...baseData,
     trophies: nextTrophies,
   };
   await saveCachedTrophies(game.url, nextData);
+  const savedRec = await getCachedTrophies(game.url).catch(() => null);
   scheduleAutoCloudSync();
-  return { updatedData: nextData, howTo: res.howTo, howToSource: res.howToSource || "ai" };
+  return {
+    updatedData: savedRec?.data || nextData,
+    howTo: res.howTo,
+    aiHowTo: res.aiHowTo || "",
+    howToSource: res.howToSource || "ai",
+  };
+}
+
+/**
+ * Acción del botón "Completar con IA" en Trofeos:
+ *  1) Si aún no había trofeos o faltaban trofeos/datos del Platino (y la lista no estaba bloqueada por JSON manual), los completa primero.
+ *  2) Revisa el "Cómo lograrlo" de TODOS los trofeos de la ficha y los AMPLÍA con consejos verificados de IA sin borrar jamás la parte de Guía,
+ *     guardando por separado `guideHowTo` (Guía) y `aiHowTo` (IA).
+ */
+export async function completeAndExpandTrophiesWithAi(game, currentTrophiesData, { onPartialData = null } = {}) {
+  if (!game?.url || game?.ficha_locked) return { updatedData: currentTrophiesData, addedCount: 0, expandedCount: 0 };
+
+  const freshRec = await getCachedTrophies(game.url).catch(() => null);
+  let baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
+  const initialCount = baseData?.trophies?.length || 0;
+  const isListLocked = Boolean(baseData?.manual_override || baseData?.auto_locked || game?.manual_json_override);
+
+  // Paso 1: Si no hay lista aún, o si no está bloqueada y faltan trofeos/specs del Platino, completar la estructura base
+  if (!baseData?.trophies?.length || !isListLocked) {
+    const fetched = await getOrFetchGameTrophies(game, "missing_only", {
+      manualAi: true,
+      onPartialData: (partial) => {
+        if (partial?.trophies?.length) {
+          onPartialData?.(partial);
+        }
+      },
+    });
+    if (fetched?.trophies?.length) {
+      baseData = fetched;
+    }
+  }
+
+  if (!baseData?.trophies?.length) {
+    return { updatedData: null, addedCount: 0, expandedCount: 0 };
+  }
+
+  const addedCount = Math.max(0, baseData.trophies.length - initialCount);
+
+  // Paso 2: Revisar el "Cómo lograrlo" de cada trofeo y ampliarlo con IA conservando intacta la parte de Guía
+  const { updatedData: expandedData, expandedCount } = await expandAllTrophiesHowToWithAi(game, baseData, {
+    onPartialData: (partialExpanded) => {
+      if (partialExpanded?.trophies?.length) {
+        saveCachedTrophies(game.url, partialExpanded).catch(() => {});
+        onPartialData?.(partialExpanded);
+      }
+    },
+  });
+
+  let finalData = expandedData || baseData;
+  await saveCachedTrophies(game.url, finalData);
+
+  // Paso 3: Si algún trofeo nuevo aún no tenía icono oficial y no está bloqueado, intentar resolver iconos en 2.º plano
+  if (!finalData.iconsResolved && !finalData.auto_locked && finalData.trophies.some((t) => !t.iconUrl && !t.iconLocked)) {
+    const withIcons = await enrichCachedTrophiesIconsInBackground(game, finalData);
+    if (withIcons) finalData = withIcons;
+  }
+
+  const savedRec = await getCachedTrophies(game.url).catch(() => null);
+  scheduleAutoCloudSync();
+  return {
+    updatedData: savedRec?.data || finalData,
+    addedCount,
+    expandedCount,
+  };
 }
 
 /**
@@ -1714,16 +1828,20 @@ export async function applyCustomHltb(game, customInput) {
   if (!clean) {
     const wdInfo = await resolveWikidataGameIds(game.title, game.release || "");
     const autoHltb = await resolveHltbData(game.title, game.release || "", wdInfo);
+    const autoCode = autoHltb?.hltbId ? String(autoHltb.hltbId) : null;
     updated = {
       ...game,
       hltb: autoHltb,
+      hltb_id: autoCode,
       custom_hltb_query: null,
     };
   } else {
     const res = await resolveHltbByCustomInput(clean);
+    const resolvedCode = res.hltb_id || res.hltb?.hltbId || (/^\d{2,8}$/.test(clean) ? clean : clean.match(/howlongtobeat\.com\/game\/(\d{1,8})\b/i)?.[1]) || game.hltb_id || null;
     updated = {
       ...game,
-      hltb: res.hltb,
+      hltb: res.hltb && resolvedCode ? { ...res.hltb, hltbId: String(resolvedCode) } : res.hltb,
+      hltb_id: resolvedCode ? String(resolvedCode) : null,
       custom_hltb_query: clean,
     };
   }

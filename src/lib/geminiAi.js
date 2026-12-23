@@ -1310,19 +1310,29 @@ export async function fetchSingleTrophyHowToViaAi(
   gameTitle,
   trophyName,
   trophyRequirement = "",
-  { releaseYear = null, englishGuideExcerpt = "" } = {},
+  { releaseYear = null, englishGuideExcerpt = "", existingGuideText = "" } = {},
 ) {
   if (!hasGeminiApiKey() || !gameTitle || !trophyName) return null;
   const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
+  const cleanExisting = String(existingGuideText || "").trim();
 
-  const prompt = englishGuideExcerpt
-    ? `Traduce y resume al ESPAÑOL de forma clara y directa (2 a 4 frases prácticas) cómo conseguir el trofeo "${trophyName}" (${trophyRequirement}) del juego "${gameTitle}", basándote EXCLUSIVAMENTE en este fragmento real de guía verificada (no inventes datos fuera del texto):
+  const prompt = cleanExisting
+    ? `Para el trofeo oficial "${trophyName}" (requisito: "${trophyRequirement}") del videojuego "${gameTitle}", la guía actual ya indica esto:
+---
+${cleanExisting.slice(0, 1800)}
+---
+Tu tarea es AMPLIAR y COMPLEMENTAR esa explicación en ESPAÑOL (2 a 4 frases prácticas adicionales: ubicación exacta, capítulo/momento ideal, truco rápido, aviso si es perdible o consejo estratégico) SIN repetir lo que ya dice la guía.
+PROHIBIDO INVENTAR DATOS FALSOS: si la explicación actual ya es totalmente completa o no tienes datos reales verificados adicionales sobre este trofeo, devuelve {"howTo": ""}.
+Devuelve exactamente este JSON:
+{"howTo": "Ampliación práctica adicional en español (o cadena vacía si no hay nada real que añadir)"}`
+    : englishGuideExcerpt
+      ? `Traduce y resume al ESPAÑOL de forma clara y directa (2 a 4 frases prácticas) cómo conseguir el trofeo "${trophyName}" (${trophyRequirement}) del juego "${gameTitle}", basándote EXCLUSIVAMENTE en este fragmento real de guía verificada (no inventes datos fuera del texto):
 ---
 ${englishGuideExcerpt.slice(0, 4500)}
 ---
 Devuelve exactamente este JSON:
 {"howTo": "Explicación clara en español"}`
-    : `Busca cómo conseguir realmente el trofeo oficial "${trophyName}" (requisito: "${trophyRequirement}") del videojuego "${gameTitle}" en PlayStation.
+      : `Busca cómo conseguir realmente el trofeo oficial "${trophyName}" (requisito: "${trophyRequirement}") del videojuego "${gameTitle}" en PlayStation.
 PROHIBIDO INVENTAR: si no encuentras datos reales verificados sobre cómo lograr este trofeo concreto, devuelve {"howTo": ""}.
 Devuelve exactamente este JSON:
 {"howTo": "Explicación práctica y real en español de 2 a 4 frases"}`;
@@ -1343,6 +1353,61 @@ Devuelve exactamente este JSON:
   if (!text) return null;
   return {
     howTo: text,
-    howToSource: englishGuideExcerpt ? "guide" : "ai",
+    howToSource: cleanExisting ? "ai" : (englishGuideExcerpt ? "guide" : "ai"),
   };
+}
+
+
+/**
+ * Revisa en lotes los trofeos existentes de un juego para rellenar los que no tienen "Cómo lograrlo"
+ * y AMPLIAR con consejos adicionales de IA los que ya tienen texto de guía (sin borrar ni pisar jamás el texto de guía).
+ */
+export async function expandTrophiesHowToBatchViaAi(
+  gameTitle,
+  trophiesBatch = [],
+  { gameKey = "", releaseYear = null } = {},
+) {
+  if (!hasGeminiApiKey() || !gameTitle || !Array.isArray(trophiesBatch) || trophiesBatch.length === 0) {
+    return [];
+  }
+  const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
+  const compactItems = trophiesBatch.map((t) => ({
+    id: t.id,
+    name: t.name,
+    requirement: t.requirement || "",
+    currentGuide: (t.guideHowTo || t.howTo || "").slice(0, 420),
+  }));
+
+  const prompt = `Revisa estos ${compactItems.length} trofeos oficiales del videojuego "${gameTitle}" en PlayStation y genera en ESPAÑOL una explicación práctica ("aiHowTo") de cómo lograr cada uno:
+- Si "currentGuide" está vacío: explica de forma clara y verificada (2 a 4 frases) cómo conseguir el trofeo (capítulo/zona, método rápido y si es perdible).
+- Si "currentGuide" YA tiene texto: NO repitas ni resumas lo que ya dice "currentGuide"; escribe ÚNICAMENTE información adicional útil que lo AMPLÍE (consejos prácticos, localización exacta, estrategia, sinergia o advertencia si es perdible). Si "currentGuide" ya es suficientemente completo o es el trofeo de Platino y no aporta nada nuevo real, deja "aiHowTo": "".
+- PROHIBIDO INVENTAR: si no conoces con certeza datos reales de algún trofeo, pon "aiHowTo": "" en ese trofeo. Si alguno es perdible, incluye "Perdible" en "tags".
+
+Trofeos a revisar:
+${JSON.stringify(compactItems)}
+
+Devuelve OBLIGATORIAMENTE este JSON exacto:
+{
+  "expansions": [
+    {
+      "id": "id_exacto_del_trofeo",
+      "aiHowTo": "Explicación o ampliación práctica en español (o vacío si no aplica)",
+      "tags": []
+    }
+  ]
+}`;
+
+  const { parsed } = await runPromptWithSmartFailover(
+    `${gameKey || gameTitle.toLowerCase()}:expand-howto:${compactItems[0]?.id || "0"}`,
+    prompt,
+    {
+      releaseYear,
+      expectedTotalTrophies: 0,
+      needsWebSearch: isNewYear,
+      requireGroundedWebOnly: isNewYear,
+      timeoutMs: 32000,
+    },
+  );
+
+  return Array.isArray(parsed?.expansions) ? parsed.expansions : [];
 }

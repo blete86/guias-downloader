@@ -265,7 +265,8 @@ function extractNumericIdIfPresent(str = "") {
   return "";
 }
 
-export function HltbDeck({ hltb, gameTitle = "", loading = false, customQuery = null, onApplyCustom }) {
+export function HltbDeck({ hltb, hltbId = null, gameTitle = "", loading = false, customQuery = null, onApplyCustom }) {
+  const storedHltbCode = hltbId || hltb?.hltbId || extractNumericIdIfPresent(customQuery || "") || "";
   const values = HLTB_ROWS.map((r) => hltb?.[r.key]).filter((v) => typeof v === "number");
   const max = values.length ? Math.max(...values) : 0;
 
@@ -279,7 +280,7 @@ export function HltbDeck({ hltb, gameTitle = "", loading = false, customQuery = 
   const [feedback, setFeedback] = useState(null);
 
   const openEditor = () => {
-    const existingId = extractNumericIdIfPresent(customQuery || "");
+    const existingId = extractNumericIdIfPresent(customQuery || "") || storedHltbCode;
     if (customQuery && !existingId) {
       setInputMode("text");
       setTextVal(customQuery);
@@ -352,7 +353,18 @@ export function HltbDeck({ hltb, gameTitle = "", loading = false, customQuery = 
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h3 className="flex items-center gap-2 text-[11px] font-mono2 uppercase tracking-[0.3em] text-cyan-400">
           <span>Duración · HowLongToBeat</span>
-          {customQuery && (
+          {storedHltbCode && (
+            <a
+              href={`https://howlongtobeat.com/game/${storedHltbCode}`}
+              target="_blank"
+              rel="noreferrer"
+              title={`Abrir ficha #${storedHltbCode} en HowLongToBeat`}
+              className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] tracking-normal text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+            >
+              ID #{storedHltbCode}
+            </a>
+          )}
+          {customQuery && !storedHltbCode && (
             <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] tracking-normal text-cyan-300">
               Manual
             </span>

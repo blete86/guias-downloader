@@ -11,6 +11,7 @@ import { fetchExternalResource, fetchText, repairMojibake } from "./http";
 import { computeLearnedIconAffinityBonus, loadLearnedIconBrain } from "./appLogger";
 import {
   buildFlexibleTitleAliases,
+  expandTrophiesHowToBatchViaAi,
   fetchSingleTrophyHowToViaAi,
   fetchTrophiesProgressiveMultiAi,
   getManualAiOnlyMode,
@@ -252,7 +253,21 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
       iconUpdatedTs: raw.iconUpdatedTs || eliteEntry?.iconUpdatedTs || null,
       requirement: req,
       howTo,
-      howToSource: howTo ? howToSource : (eliteEntry?.detailUrl || raw.detailUrl ? "guide" : null),
+      guideHowTo: cleanText(
+        raw.guideHowTo ||
+          eliteEntry?.guideHowTo ||
+          (howTo && (howToSource === "guide" || eliteEntry?.howTo) ? howTo : ""),
+      ),
+      aiHowTo: cleanText(raw.aiHowTo || eliteEntry?.aiHowTo || ""),
+      howToSource:
+        cleanText(raw.aiHowTo || eliteEntry?.aiHowTo || "") &&
+        (howToSource === "guide" || Boolean(eliteEntry?.howTo || raw.guideHowTo))
+          ? "both"
+          : howTo
+            ? howToSource
+            : eliteEntry?.detailUrl || raw.detailUrl
+              ? "guide"
+              : null,
       detailUrl: eliteEntry?.detailUrl || raw.detailUrl || null,
       tags,
       dlcGroup: raw.dlcGroup || eliteEntry?.dlcGroup || inlineDlcGroup || null,
@@ -909,16 +924,23 @@ export async function fetchTrofeosPsnGuide(
             const matchAi = aiByKey.get(trophyKey(ot.name));
             if (!matchAi) return ot;
             const keepGuideHowTo = Boolean(ot.howTo);
-            const nextHowTo = keepGuideHowTo ? ot.howTo : cleanText(matchAi.howTo || "");
+            const aiExtra = cleanText(matchAi.howTo || "");
+            const isDistinctAi = keepGuideHowTo && aiExtra && normalize(aiExtra) !== normalize(ot.howTo);
+            const nextHowTo = keepGuideHowTo ? ot.howTo : aiExtra;
             return {
               ...ot,
               grade: ot.grade !== "bronze" ? ot.grade : normalizeGrade(matchAi.grade, ot.grade),
               howTo: nextHowTo,
-              howToSource: keepGuideHowTo
-                ? "guide"
-                : nextHowTo
-                  ? (verifiedSnippets ? "guide" : "ai")
-                  : ot.howToSource || null,
+              guideHowTo: keepGuideHowTo ? ot.howTo : (verifiedSnippets && aiExtra ? aiExtra : ""),
+              aiHowTo: isDistinctAi ? aiExtra : (!keepGuideHowTo && !verifiedSnippets ? aiExtra : (ot.aiHowTo || "")),
+              howToSource:
+                keepGuideHowTo && isDistinctAi
+                  ? "both"
+                  : keepGuideHowTo
+                    ? "guide"
+                    : nextHowTo
+                      ? (verifiedSnippets ? "guide" : "ai")
+                      : ot.howToSource || null,
               tags: Array.from(new Set([...(ot.tags || []), ...(Array.isArray(matchAi.tags) ? matchAi.tags : [])])),
             };
           });
@@ -1017,23 +1039,32 @@ export async function fetchTrofeosPsnGuide(
   return null;
 }
 
-export async function resolveSingleTrophyHowToOnDemand(game, trophy) {
+export async function resolveSingleTrophyHowToOnDemand(game, trophy, { expandExistingGuide = false } = {}) {
   if (!game || !trophy?.name) return null;
   const titleVariants = Array.from(
     new Set([game.english_title, cleanGameNameForTrophyLookup(game.title || ""), game.title].filter(Boolean)),
   );
   const releaseYear = extractYearFromText(game.release || game.title || "");
 
-  if (trophy.detailUrl) {
+  let existingGuideTxt = cleanText(
+    trophy.guideHowTo || (trophy.howToSource === "guide" || trophy.howToSource === "both" ? trophy.howTo : ""),
+  );
+
+  if (!existingGuideTxt && trophy.detailUrl) {
     try {
       const guideTxt = await fetchSingleTrophyHowTo(trophy.detailUrl, trophy.name);
-      if (guideTxt) return { howTo: guideTxt, howToSource: "guide" };
+      if (guideTxt) {
+        existingGuideTxt = guideTxt;
+        if (!expandExistingGuide) {
+          return { howTo: guideTxt, guideHowTo: guideTxt, aiHowTo: trophy.aiHowTo || "", howToSource: trophy.aiHowTo ? "both" : "guide" };
+        }
+      }
     } catch {
       // continuar
     }
   }
 
-  const enSnippets = await fetchVerifiedEnglishGuideSnippets(titleVariants);
+  const enSnippets = !existingGuideTxt ? await fetchVerifiedEnglishGuideSnippets(titleVariants) : "";
   let relevantExcerpt = "";
   if (enSnippets) {
     const searchName = (trophy.enName || trophy.name || "").trim();
@@ -1041,15 +1072,163 @@ export async function resolveSingleTrophyHowToOnDemand(game, trophy) {
     relevantExcerpt = pos !== -1 ? enSnippets.slice(Math.max(0, pos - 120), pos + 1400) : "";
   }
 
-  return fetchSingleTrophyHowToViaAi(
+  const aiRes = await fetchSingleTrophyHowToViaAi(
     titleVariants[0] || game.title,
     trophy.name,
     trophy.requirement || "",
     {
       releaseYear,
       englishGuideExcerpt: relevantExcerpt,
+      existingGuideText: existingGuideTxt,
     },
   );
+
+  if (!aiRes?.howTo) {
+    return existingGuideTxt
+      ? { howTo: existingGuideTxt, guideHowTo: existingGuideTxt, aiHowTo: trophy.aiHowTo || "", howToSource: trophy.aiHowTo ? "both" : "guide" }
+      : null;
+  }
+
+  if (existingGuideTxt) {
+    return {
+      howTo: existingGuideTxt,
+      guideHowTo: existingGuideTxt,
+      aiHowTo: aiRes.howTo,
+      howToSource: "both",
+    };
+  }
+
+  const isFromVerifiedGuide = aiRes.howToSource === "guide";
+  return {
+    howTo: aiRes.howTo,
+    guideHowTo: isFromVerifiedGuide ? aiRes.howTo : "",
+    aiHowTo: isFromVerifiedGuide ? "" : aiRes.howTo,
+    howToSource: aiRes.howToSource || "ai",
+  };
+}
+
+/**
+ * Revisa en lotes todos los trofeos del juego para ampliar su sección "Cómo lograrlo" con IA:
+ *  - Si un trofeo ya tenía texto de guía (o enlace `detailUrl`), lo conserva INTACTO en `guideHowTo` y añade la ampliación en `aiHowTo` (`howToSource: "both"`).
+ *  - Si un trofeo no tenía explicación todavía, rellena `aiHowTo` / `howTo` (`howToSource: "ai"`).
+ *  - Nunca borra ni sustituye explicaciones de guía previas.
+ */
+export async function expandAllTrophiesHowToWithAi(game, trophiesData, { onPartialData = null } = {}) {
+  if (!game || !trophiesData?.trophies?.length || !hasGeminiApiKey()) {
+    return { updatedData: trophiesData, expandedCount: 0 };
+  }
+
+  const lookupTitle = cleanGameNameForTrophyLookup(game.title || "") || game.title;
+  const releaseYear = extractYearFromText(game.release || game.title || "");
+
+  // 1) Preparar lista normalizando qué parte actual pertenece a Guía vs IA (y descargando detailUrl si alguno solo tenía enlace)
+  let workingList = trophiesData.trophies.map((t) => {
+    const isCurrentAiOnly = t.howToSource === "ai" && !t.guideHowTo && !t.detailUrl;
+    const guidePart = cleanText(t.guideHowTo || (!isCurrentAiOnly ? t.howTo : "") || "");
+    const aiPart = cleanText(t.aiHowTo || (isCurrentAiOnly ? t.howTo : "") || "");
+    return {
+      ...t,
+      guideHowTo: guidePart,
+      aiHowTo: aiPart,
+    };
+  });
+
+  // Si hay trofeos con `detailUrl` de guía cuyo texto aún no se había descargado, traerlo rápido en lotes de 5 antes de pedir ampliación a la IA
+  const needDetailFetch = workingList.filter((t) => !t.guideHowTo && t.detailUrl);
+  for (let i = 0; i < needDetailFetch.length; i += 5) {
+    await Promise.all(
+      needDetailFetch.slice(i, i + 5).map(async (item) => {
+        try {
+          const fetchedGuide = await fetchSingleTrophyHowTo(item.detailUrl, item.name);
+          if (fetchedGuide) {
+            item.guideHowTo = cleanText(fetchedGuide);
+            if (!item.howTo) item.howTo = item.guideHowTo;
+          }
+        } catch {
+          // continuar
+        }
+      }),
+    );
+  }
+
+  // Seleccionar todos los trofeos (excepto el Platino genérico si ya dice "Consigue todos los demás trofeos") que aún no tengan ampliación `aiHowTo`
+  const candidatesToExpand = workingList.filter((t, idx) => {
+    if (t.grade === "platinum" && idx === 0 && t.guideHowTo) return false;
+    return !t.aiHowTo || t.aiHowTo.length < 25;
+  });
+
+  if (candidatesToExpand.length === 0) {
+    return { updatedData: { ...trophiesData, trophies: workingList }, expandedCount: 0 };
+  }
+
+  let expandedCount = 0;
+  const BATCH_SZ = 10;
+
+  for (let b = 0; b < candidatesToExpand.length; b += BATCH_SZ) {
+    const slice = candidatesToExpand.slice(b, b + BATCH_SZ);
+    try {
+      const expansions = await expandTrophiesHowToBatchViaAi(lookupTitle, slice, {
+        gameKey: game.url || lookupTitle.toLowerCase(),
+        releaseYear,
+      });
+
+      if (expansions.length > 0) {
+        const expById = new Map();
+        const expByKey = new Map();
+        for (const ex of expansions) {
+          if (ex?.id) expById.set(String(ex.id), ex);
+          if (ex?.name) expByKey.set(trophyKey(ex.name), ex);
+        }
+
+        workingList = workingList.map((wt) => {
+          const hit = expById.get(String(wt.id)) || expByKey.get(trophyKey(wt.name));
+          if (!hit) return wt;
+          const cleanAi = cleanText(hit.aiHowTo || "");
+          if (!cleanAi) return wt;
+
+          // Evitar duplicar si la IA devolvió exactamente la misma frase que ya estaba en la guía
+          if (wt.guideHowTo && normalize(cleanAi) === normalize(wt.guideHowTo)) {
+            return wt;
+          }
+
+          expandedCount += 1;
+          const hasGuide = Boolean(wt.guideHowTo);
+          const mergedTags = Array.from(
+            new Set([
+              ...(wt.tags || []),
+              ...(Array.isArray(hit.tags) && hit.tags.some((tg) => /perdible|missable/i.test(tg)) ? ["Perdible"] : []),
+            ]),
+          );
+
+          return {
+            ...wt,
+            howTo: hasGuide ? wt.guideHowTo : cleanAi,
+            guideHowTo: wt.guideHowTo || "",
+            aiHowTo: cleanAi,
+            howToSource: hasGuide ? "both" : "ai",
+            tags: mergedTags,
+          };
+        });
+
+        const partialPayload = {
+          ...trophiesData,
+          trophies: workingList,
+          partialLoading: b + BATCH_SZ < candidatesToExpand.length,
+        };
+        onPartialData?.(partialPayload);
+      }
+    } catch {
+      // continuar con el siguiente lote si uno falla
+    }
+  }
+
+  const finalData = {
+    ...trophiesData,
+    trophies: workingList,
+    partialLoading: false,
+  };
+  onPartialData?.(finalData);
+  return { updatedData: finalData, expandedCount };
 }
 
 export async function fetchTrofeosPsnByCustomInput(

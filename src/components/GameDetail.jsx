@@ -13,6 +13,8 @@ import {
   Heart,
   ImagePlus,
   Loader2,
+  Lock,
+  LockOpen,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -38,6 +40,7 @@ import {
   saveGameAsFavorite,
   saveGameProgress,
   shouldCheckTrophiesForGame,
+  toggleGameFichaLock,
 } from "../lib/api";
 import { GeminiStarGlyph, HltbDeck, InfoPanel, MetacriticBadge } from "./Stats";
 import Gallery from "./Gallery";
@@ -132,7 +135,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     // 1) Si el juego fue importado manualmente por plantilla JSON (manual_json_override), jamás re-buscar al abrir la ficha.
     // 2) Si la ficha ya se cargó una vez (extras_loaded && extras_version === 10), NO volver a ejecutar búsquedas ni gastar tokens de IA
     //    cada vez que entres aunque le falte fecha/Metacritic/HLTB (ej. juegos aún no lanzados): solo se vuelve a consultar si pulsas "Actualizar".
-    if (game.manual_json_override) return;
+    if (game.manual_json_override || game.ficha_locked) return;
     // CERROJO PERMANENTE: Solo buscar automáticamente la PRIMERA vez en la historia que se crea la ficha (!game.extras_loaded).
     // Si ya se cargó una vez en el pasado, 0 llamadas automáticas al volver a entrar; todo reintento posterior es 100% manual.
     if (game.extras_loaded) return;
@@ -159,8 +162,30 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setSelected(new Set(pdfCapable.map((i) => i.index)));
   }, [allItems]);
 
-  const handleOpenTitleEditor = () => {
+  const handleToggleFichaLock = async () => {
     if (!game) return;
+    const nextLock = !game.ficha_locked;
+    try {
+      const updated = await toggleGameFichaLock(game, nextLock);
+      qc.setQueryData(["game", picked.url], updated);
+      if (nextLock) {
+        setEditingTitle(false);
+        setCoverPickerOpen(false);
+        setRefreshMenuOpen(false);
+        notifyAppEvent(
+          `Ficha de «${updated.title}» bloqueada: portada, puntuaciones, horas, multimedia y trofeos protegidos.`,
+          "ok",
+        );
+      } else {
+        notifyAppEvent(`Ficha de «${updated.title}» desbloqueada: edición habilitada.`, "info");
+      }
+    } catch (err) {
+      notifyAppEvent(apiErrorMessage(err), "err");
+    }
+  };
+
+  const handleOpenTitleEditor = () => {
+    if (!game || game.ficha_locked) return;
     setTitleInput(game.title || "");
     setTitleFeedback(null);
     setEditingTitle(true);
@@ -441,6 +466,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const explicitPsConsole = detectPlayStationPlatform(game.platform || "");
   const checkTrophies = shouldCheckTrophiesForGame(game) || Boolean(game.custom_trophies_query);
   const extrasBusy = loadingExtras || refreshing;
+  const isFichaLocked = Boolean(game.ficha_locked);
 
   const coverCandidates = [game.custom_cover_art, game.cover_art, game.cover, game.banner].filter(
     (u) => u && !coverFailedUrls.has(u),
@@ -457,9 +483,18 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             <button
               type="button"
               data-testid="cover-picker-trigger"
-              onClick={() => setCoverPickerOpen(true)}
-              title="Pulsa para elegir otra portada desde SteamGridDB o URL"
-              className="group relative inline-flex max-w-full items-center justify-center focus:outline-none cursor-pointer"
+              onClick={() => {
+                if (!isFichaLocked) setCoverPickerOpen(true);
+              }}
+              title={
+                isFichaLocked
+                  ? "Ficha bloqueada (pulsa el candado para desbloquear cambios)"
+                  : "Pulsa para elegir otra portada desde SteamGridDB o URL"
+              }
+              className={cn(
+                "group relative inline-flex max-w-full items-center justify-center focus:outline-none",
+                isFichaLocked ? "cursor-default" : "cursor-pointer",
+              )}
             >
               {activeCoverSrc ? (
                 <div className="relative inline-flex overflow-hidden rounded-2xl p-[2.5px] bg-gradient-to-br from-cyan-400/85 via-sky-400/25 to-fuchsia-500/80 shadow-[0_0_28px_rgba(0,240,255,0.28),0_18px_44px_rgba(0,0,0,0.86)] ring-1 ring-white/15 transition-all duration-300 group-hover:scale-[1.015] group-hover:from-cyan-300 group-hover:via-cyan-400/45 group-hover:to-fuchsia-400 group-hover:shadow-[0_0_40px_rgba(0,240,255,0.48),0_22px_50px_rgba(0,0,0,0.92)]">
@@ -479,9 +514,11 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                   />
                   {/* Brillo especular sutil sobre el bisel interior */}
                   <div className="pointer-events-none absolute inset-[2.5px] rounded-[13.5px] ring-1 ring-inset ring-white/20 bg-gradient-to-tr from-transparent via-white/[0.03] to-white/[0.11]" />
-                  <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/50 bg-[#070a10]/85 px-3 py-1.5 text-xs font-semibold text-cyan-300 opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100">
-                    <ImagePlus className="h-3.5 w-3.5" /> Elegir portada
-                  </span>
+                  {!isFichaLocked && (
+                    <span className="pointer-events-none absolute bottom-3 right-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-400/50 bg-[#070a10]/85 px-3 py-1.5 text-xs font-semibold text-cyan-300 opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100">
+                      <ImagePlus className="h-3.5 w-3.5" /> Elegir portada
+                    </span>
+                  )}
                 </div>
               ) : (
                 <div className="flex min-h-[280px] sm:min-h-[320px] w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-cyan-500/35 bg-[#0b111c]/50 p-6 text-center text-xs font-mono2 uppercase tracking-widest text-slate-400 hover:border-cyan-400 hover:text-cyan-300 transition-colors">
@@ -499,16 +536,18 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                   <p className="min-w-0 truncate text-[10px] sm:text-[11px] font-mono2 uppercase tracking-[0.22em] sm:tracking-[0.3em] text-cyan-400">
                     {game.is_catalog_only ? "Ficha · Sin guía escrita" : "Guía de videojuego"}
                   </p>
-                  <button
-                    type="button"
-                    data-testid="edit-game-title-trigger"
-                    onClick={handleOpenTitleEditor}
-                    title="Actualizar nombre del juego manualmente o usar el de Metacritic"
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
-                  >
-                    <Edit3 className="h-2.5 w-2.5" />
-                    <span>Editar nombre</span>
-                  </button>
+                  {!isFichaLocked && (
+                    <button
+                      type="button"
+                      data-testid="edit-game-title-trigger"
+                      onClick={handleOpenTitleEditor}
+                      title="Actualizar nombre del juego manualmente o usar el de Metacritic"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+                    >
+                      <Edit3 className="h-2.5 w-2.5" />
+                      <span>Editar nombre</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
@@ -568,7 +607,35 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                     <span className="hidden sm:inline">{favoriteRecord ? "Favorito" : "Favorito"}</span>
                   </button>
 
-                  {/* Menú Desplegable Selectivo "Actualizar ▾" (Opción B: elige qué apartado buscar y cuándo gastar IA) */}
+                  {/* Botón CANDADO DE BLOQUEO INTEGRAL DE LA FICHA */}
+                  <button
+                    type="button"
+                    data-testid="ficha-lock-toggle-button"
+                    onClick={handleToggleFichaLock}
+                    aria-label={isFichaLocked ? "Desbloquear ficha del juego" : "Bloquear ficha del juego"}
+                    title={
+                      isFichaLocked
+                        ? "Ficha bloqueada: portada, puntuaciones, horas, vídeo, imágenes y trofeos protegidos (clic para desbloquear)"
+                        : "Bloquear ficha para impedir cambios en portada, puntuaciones, horas, vídeo, imágenes y trofeos"
+                    }
+                    className={cn(
+                      "flex items-center justify-center gap-1.5 rounded-full border p-2.5 sm:px-3.5 sm:py-2 text-sm font-semibold transition-colors",
+                      isFichaLocked
+                        ? "border-amber-400/70 bg-amber-500/20 text-amber-200 shadow-[0_0_16px_rgba(251,191,36,0.22)] hover:bg-amber-500/30"
+                        : "border-cyan-500/35 text-slate-300 hover:border-amber-400/55 hover:text-amber-200 hover:bg-amber-500/10",
+                    )}
+                  >
+                    {isFichaLocked ? (
+                      <Lock className="h-4 w-4 text-amber-300" />
+                    ) : (
+                      <LockOpen className="h-4 w-4 text-slate-300" />
+                    )}
+                    <span className="hidden xl:inline text-xs">
+                      {isFichaLocked ? "Bloqueada" : "Bloquear"}
+                    </span>
+                  </button>
+
+                  {!isFichaLocked && (
                   <div className="relative" ref={refreshMenuRef}>
                     <button
                       type="button"
@@ -681,6 +748,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                       </div>
                     )}
                   </div>
+                  )}
                 </div>
               </div>
 
@@ -783,7 +851,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 loading={extrasBusy}
                 refreshingMetadata={sectionBusy === "metadata"}
                 onManualCompleteAi={
-                  !game.manual_json_override
+                  !isFichaLocked && !game.manual_json_override
                     ? () => handleSelectiveSectionRefresh("metadata", { manualAi: true })
                     : null
                 }
@@ -793,7 +861,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 link={game.metacritic_link}
                 loading={extrasBusy}
                 customQuery={game.custom_metacritic_query || null}
-                onApplyCustom={handleApplyCustomMetacritic}
+                onApplyCustom={isFichaLocked ? null : handleApplyCustomMetacritic}
               />
             </div>
           </div>
@@ -805,7 +873,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         gameTitle={game.title}
         loading={extrasBusy}
         customQuery={game.custom_hltb_query || null}
-        onApplyCustom={handleApplyCustomHltb}
+        onApplyCustom={isFichaLocked ? null : handleApplyCustomHltb}
       />
 
       <div className="grid gap-6 lg:grid-cols-[1.35fr_1.05fr] min-w-0">
@@ -814,17 +882,19 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             <span className="flex items-center gap-2">
               <SquarePlay className="h-3.5 w-3.5 shrink-0" /> Gameplay en español
             </span>
-            <button
-              type="button"
-              disabled={extrasBusy || sectionBusy === "video"}
-              onClick={() => handleSelectiveSectionRefresh("video")}
-              data-testid="manual-refresh-video-button"
-              title="Buscar o recargar manualmente solo el vídeo gameplay (0 tokens IA)"
-              className="inline-flex items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-sans font-semibold normal-case tracking-normal text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
-            >
-              <RotateCcw className={cn("h-2.5 w-2.5", sectionBusy === "video" ? "animate-spin" : "")} />
-              <span>{game.youtube_embed ? "Recargar" : "Buscar vídeo"}</span>
-            </button>
+            {!isFichaLocked && (
+              <button
+                type="button"
+                disabled={extrasBusy || sectionBusy === "video"}
+                onClick={() => handleSelectiveSectionRefresh("video")}
+                data-testid="manual-refresh-video-button"
+                title="Buscar o recargar manualmente solo el vídeo gameplay (0 tokens IA)"
+                className="inline-flex items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-sans font-semibold normal-case tracking-normal text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
+              >
+                <RotateCcw className={cn("h-2.5 w-2.5", sectionBusy === "video" ? "animate-spin" : "")} />
+                <span>{game.youtube_embed ? "Recargar" : "Buscar vídeo"}</span>
+              </button>
+            )}
           </h3>
           <div className="panel scanlines relative overflow-hidden aspect-video w-full" data-testid="youtube-embed">
             {game.youtube_embed ? (
@@ -852,13 +922,14 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           title={game.title}
           loading={extrasBusy}
           refreshingSection={sectionBusy === "screenshots"}
-          onManualRefresh={() => handleSelectiveSectionRefresh("screenshots")}
+          onManualRefresh={isFichaLocked ? null : () => handleSelectiveSectionRefresh("screenshots")}
         />
       </div>
 
       {checkTrophies && (
         <TrophiesSection
           game={game}
+          fichaLocked={isFichaLocked}
           explicitPsConsole={explicitPsConsole}
           fullRefreshRev={fullRefreshRev}
           manualTrophiesAiRev={manualTrophiesAiRev}
@@ -930,7 +1001,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
       )}
 
       <CoverPickerModal
-        open={coverPickerOpen}
+        open={!isFichaLocked && coverPickerOpen}
         onClose={() => setCoverPickerOpen(false)}
         game={game}
         onSelectCover={handleApplyCustomCover}

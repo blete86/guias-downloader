@@ -352,7 +352,7 @@ function mergeProgressEntry(loc, rem) {
     false,
   );
 
-  const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem), Date.now());
+  const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem)) || 1;
   const newerPrePlat =
     toTimestamp(rem) > toTimestamp(loc)
       ? (rem.prePlatinumTrophies ?? loc.prePlatinumTrophies ?? null)
@@ -380,13 +380,18 @@ function mergeGameFicha(loc, rem) {
   if (loc && !rem) return loc;
   if (!loc && rem) return rem;
 
-  if (loc.manual_json_override && !rem.manual_json_override) return { ...rem, ...loc };
-  if (rem.manual_json_override && !loc.manual_json_override) return { ...loc, ...rem };
-
   const locTs = toTimestamp(loc, "cached_at");
   const remTs = toTimestamp(rem, "cached_at");
   const newer = remTs > locTs ? rem : loc;
   const older = remTs > locTs ? loc : rem;
+
+  const locLockTs = Number(loc.ficha_locked_ts) || 0;
+  const remLockTs = Number(rem.ficha_locked_ts) || 0;
+  let resolvedFichaLocked = Boolean(newer.ficha_locked ?? older.ficha_locked);
+  const resolvedFichaLockedTs = Math.max(locLockTs, remLockTs);
+  if (locLockTs > 0 || remLockTs > 0) {
+    resolvedFichaLocked = remLockTs > locLockTs ? Boolean(rem.ficha_locked) : Boolean(loc.ficha_locked);
+  }
 
   const cleanNewerShots = !hasLegacyPollutedScreenshots(newer) ? newer.screenshots : [];
   const cleanOlderShots = !hasLegacyPollutedScreenshots(older) ? older.screenshots : [];
@@ -394,6 +399,8 @@ function mergeGameFicha(loc, rem) {
   return {
     ...older,
     ...newer,
+    ficha_locked: resolvedFichaLocked,
+    ficha_locked_ts: resolvedFichaLockedTs || undefined,
     english_title: newer.english_title || older.english_title || null,
     custom_title: newer.custom_title ?? older.custom_title ?? null,
     title: newer.custom_title || newer.title || older.custom_title || older.title,
@@ -483,21 +490,26 @@ function mergeTrophyRecordEntry(locRec, remRec) {
   };
 }
 
+function mergeTombDict(remDict = {}, locDict = {}) {
+  const out = { ...(remDict || {}) };
+  for (const [u, ts] of Object.entries(locDict || {})) {
+    const nTs = Number(ts) || 0;
+    if (!out[u] || nTs > Number(out[u])) out[u] = nTs;
+  }
+  return out;
+}
+
 export function smartMergeSnapshots(localSnap, remoteSnap) {
-  const mergedPlayTombs = { ...(remoteSnap.tombstones?.playing || {}) };
-  for (const [u, ts] of Object.entries(localSnap.tombstones?.playing || {})) {
-    if (!mergedPlayTombs[u] || ts > mergedPlayTombs[u]) mergedPlayTombs[u] = ts;
-  }
-
-  const mergedFavTombs = { ...(remoteSnap.tombstones?.favorites || {}) };
-  for (const [u, ts] of Object.entries(localSnap.tombstones?.favorites || {})) {
-    if (!mergedFavTombs[u] || ts > mergedFavTombs[u]) mergedFavTombs[u] = ts;
-  }
-
-  const mergedRecTombs = { ...(remoteSnap.tombstones?.recents || {}) };
-  for (const [u, ts] of Object.entries(localSnap.tombstones?.recents || {})) {
-    if (!mergedRecTombs[u] || ts > mergedRecTombs[u]) mergedRecTombs[u] = ts;
-  }
+  const mergedWipeAllTs = Math.max(
+    Number(localSnap.tombstones?.wipeAllTs) || 0,
+    Number(remoteSnap.tombstones?.wipeAllTs) || 0,
+  );
+  const mergedPlayTombs = mergeTombDict(remoteSnap.tombstones?.playing, localSnap.tombstones?.playing);
+  const mergedFavTombs = mergeTombDict(remoteSnap.tombstones?.favorites, localSnap.tombstones?.favorites);
+  const mergedRecTombs = mergeTombDict(remoteSnap.tombstones?.recents, localSnap.tombstones?.recents);
+  const mergedGameTombs = mergeTombDict(remoteSnap.tombstones?.games, localSnap.tombstones?.games);
+  const mergedTrophyTombs = mergeTombDict(remoteSnap.tombstones?.trophies, localSnap.tombstones?.trophies);
+  const mergedProgTombs = mergeTombDict(remoteSnap.tombstones?.progress, localSnap.tombstones?.progress);
 
   const allPlayUrls = new Set([
     ...Object.keys(localSnap.playing || {}),
@@ -509,10 +521,10 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
   for (const url of allPlayUrls) {
     const loc = localSnap.playing?.[url] || null;
     const rem = remoteSnap.playing?.[url] || null;
-    const tombTs = Number(mergedPlayTombs[url]) || 0;
+    const tombTs = Math.max(mergedWipeAllTs, Number(mergedPlayTombs[url]) || 0);
     const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem));
 
-    if (tombTs > newestTs) continue;
+    if (tombTs >= newestTs) continue;
 
     if (loc && !rem) {
       mergedPlaying[url] = loc;
@@ -538,10 +550,10 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
   for (const url of allFavUrls) {
     const loc = localSnap.favorites?.[url] || null;
     const rem = remoteSnap.favorites?.[url] || null;
-    const tombTs = Number(mergedFavTombs[url]) || 0;
+    const tombTs = Math.max(mergedWipeAllTs, Number(mergedFavTombs[url]) || 0);
     const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem));
 
-    if (tombTs > newestTs) continue;
+    if (tombTs >= newestTs) continue;
 
     if (loc && !rem) {
       mergedFavorites[url] = loc;
@@ -565,10 +577,10 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
   for (const url of allRecUrls) {
     const loc = localSnap.recents?.[url] || null;
     const rem = remoteSnap.recents?.[url] || null;
-    const tombTs = Number(mergedRecTombs[url]) || 0;
+    const tombTs = Math.max(mergedWipeAllTs, Number(mergedRecTombs[url]) || 0);
     const locTs = toTimestamp(loc, "visited_at");
     const remTs = toTimestamp(rem, "visited_at");
-    if (tombTs > Math.max(locTs, remTs)) continue;
+    if (tombTs >= Math.max(locTs, remTs)) continue;
 
     mergedRecents[url] = remTs > locTs ? { ...loc, ...rem } : { ...rem, ...loc };
   }
@@ -582,6 +594,10 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
   for (const url of allProgUrls) {
     const loc = localSnap.progress?.[url] || null;
     const rem = remoteSnap.progress?.[url] || null;
+    const tombTs = Math.max(mergedWipeAllTs, Number(mergedProgTombs[url]) || 0);
+    const newestProgTs = Math.max(toTimestamp(loc), toTimestamp(rem));
+    if (tombTs >= newestProgTs) continue;
+
     if (!loc && rem) progressUpdated += 1;
     else if (loc && rem && toTimestamp(rem) > toTimestamp(loc)) progressUpdated += 1;
     mergedProgress[url] = mergeProgressEntry(loc, rem);
@@ -593,7 +609,12 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
   ]);
   const mergedGames = {};
   for (const url of allGameUrls) {
-    mergedGames[url] = mergeGameFicha(localSnap.games?.[url], remoteSnap.games?.[url]);
+    const locG = localSnap.games?.[url] || null;
+    const remG = remoteSnap.games?.[url] || null;
+    const tombTs = Math.max(mergedWipeAllTs, Number(mergedGameTombs[url]) || 0);
+    const newestGameTs = Math.max(toTimestamp(locG, "cached_at"), toTimestamp(remG, "cached_at"));
+    if (tombTs >= newestGameTs) continue;
+    mergedGames[url] = mergeGameFicha(locG, remG);
   }
 
   const allTrophyUrls = new Set([
@@ -602,7 +623,13 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
   ]);
   const mergedTrophies = {};
   for (const url of allTrophyUrls) {
-    mergedTrophies[url] = mergeTrophyRecordEntry(localSnap.trophies?.[url], remoteSnap.trophies?.[url]);
+    const locT = localSnap.trophies?.[url] || null;
+    const remT = remoteSnap.trophies?.[url] || null;
+    const tombTs = Math.max(mergedWipeAllTs, Number(mergedTrophyTombs[url]) || 0);
+    const locTTs = Number(locT?.cached_ts) || toTimestamp(locT, "cached_at");
+    const remTTs = Number(remT?.cached_ts) || toTimestamp(remT, "cached_at");
+    if (tombTs >= Math.max(locTTs, remTTs)) continue;
+    mergedTrophies[url] = mergeTrophyRecordEntry(locT, remT);
   }
 
   const locApiTs = localSnap.apis?.timestamps || {};
@@ -647,6 +674,10 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
         playing: mergedPlayTombs,
         favorites: mergedFavTombs,
         recents: mergedRecTombs,
+        games: mergedGameTombs,
+        trophies: mergedTrophyTombs,
+        progress: mergedProgTombs,
+        wipeAllTs: mergedWipeAllTs,
       },
       apis: mergedApis,
       iconBrain: mergedIconBrain,
@@ -931,26 +962,37 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
 let autoSyncDebounceTimer = null;
 let lastAutoSyncRunTs = 0;
 let autoSyncIntervalInstalled = false;
+let globalSyncedUiCallback = null;
 
-const AUTO_SYNC_DEBOUNCE_MS = 4500;
-const AUTO_SYNC_MIN_GAP_MS = 35 * 1000;
-const AUTO_SYNC_PERIODIC_MS = 10 * 60 * 1000;
+const AUTO_SYNC_DEBOUNCE_MS = 1600;
+const AUTO_SYNC_MIN_GAP_MS = 6 * 1000;
+const AUTO_SYNC_PERIODIC_MS = 5 * 60 * 1000;
 
-export function scheduleAutoCloudSync() {
+export function scheduleAutoCloudSync(customDelayMs = AUTO_SYNC_DEBOUNCE_MS, { urgent = false } = {}) {
   const st = getCloudSyncStatus();
   if (!st.ready) return;
 
   clearTimeout(autoSyncDebounceTimer);
+  const baseDelay = typeof customDelayMs === "number" && customDelayMs >= 300 ? customDelayMs : AUTO_SYNC_DEBOUNCE_MS;
   const elapsed = Date.now() - lastAutoSyncRunTs;
-  const waitMs = elapsed < AUTO_SYNC_MIN_GAP_MS ? AUTO_SYNC_MIN_GAP_MS - elapsed : AUTO_SYNC_DEBOUNCE_MS;
+  const waitMs = urgent
+    ? Math.min(baseDelay, 900)
+    : elapsed < AUTO_SYNC_MIN_GAP_MS
+      ? Math.max(baseDelay, AUTO_SYNC_MIN_GAP_MS - elapsed)
+      : baseDelay;
 
   autoSyncDebounceTimer = setTimeout(async () => {
-    if (syncingNow) return;
+    if (syncingNow) {
+      // Si había una sincronización corriendo justo en ese instante, reintentar enseguida al terminar para no perder el último cambio
+      scheduleAutoCloudSync(1500, { urgent });
+      return;
+    }
     const nowSt = getCloudSyncStatus();
     if (!nowSt.ready) return;
     lastAutoSyncRunTs = Date.now();
     try {
       await runEncryptedCloudSync("merge");
+      globalSyncedUiCallback?.();
     } catch {
       // silencioso en segundo plano
     }
@@ -958,6 +1000,7 @@ export function scheduleAutoCloudSync() {
 }
 
 export function initAutomaticCloudSyncLifecycle(onSyncedCallback) {
+  globalSyncedUiCallback = onSyncedCallback;
   if (autoSyncIntervalInstalled || typeof window === "undefined") return;
   autoSyncIntervalInstalled = true;
 
@@ -983,7 +1026,7 @@ export function initAutomaticCloudSyncLifecycle(onSyncedCallback) {
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-      trySilentPullMerge(3 * 60 * 1000);
+      trySilentPullMerge(45 * 1000);
     }
   });
 

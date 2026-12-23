@@ -23,14 +23,14 @@ import {
   getSectionText,
   purgeExpiredPlayingCaches,
   recordRecentGame,
-  removeFavorite,
-  removePlaying,
-  removeRecentGame,
+  removeFavorite as dbRemoveFavorite,
+  removePlaying as dbRemovePlaying,
+  removeRecentGame as dbRemoveRecentGame,
   saveCachedGame,
   saveCachedPdf,
   saveCachedTrophies,
   saveFavorite,
-  saveGameProgress,
+  saveGameProgress as dbSaveGameProgress,
   saveGuidesIndex,
   savePlaying,
   saveSectionText,
@@ -52,10 +52,6 @@ export {
   purgeExpiredPlayingCaches,
   RETENTION_OPTIONS_DAYS,
   setInfoRetentionDays,
-  removeFavorite,
-  removePlaying,
-  removeRecentGame,
-  saveGameProgress,
 };
 import { fetchText, hasMojibake, resetProxyCooldowns } from "./http";
 import { getManualAiOnlyMode } from "./geminiAi";
@@ -691,7 +687,7 @@ export async function getGame(url, refresh = false, fallbackName = "") {
  *    por clic manual del usuario: ejecuta ÚNICAMENTE esos apartados solicitados sin tocar los demás!
  */
 export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = null, manualAi = false } = {}) {
-  if (!baseGame || !baseGame.url) return baseGame;
+  if (!baseGame || !baseGame.url || baseGame.ficha_locked) return baseGame;
   const title = baseGame.title || baseGame.slug.replace(/-/g, " ");
   const releaseText = baseGame.release || "";
   let current = {
@@ -1122,7 +1118,10 @@ export async function getOrFetchGameTrophies(
   const cached = mode === "full_reset" ? null : await getCachedTrophies(game.url);
   const cachedData = cached?.data?.trophies?.length ? cached.data : null;
 
-  const isManualTrophyList = Boolean(cachedData?.manual_override || game?.manual_json_override);
+  if (game?.ficha_locked) {
+    return cachedData;
+  }
+  const isManualTrophyList = Boolean(cachedData?.manual_override || cachedData?.auto_locked || game?.manual_json_override);
   if (mode === "cached" && isManualTrophyList) {
     return cachedData;
   }
@@ -1326,7 +1325,7 @@ async function bakeManualIconToPermanentDataUrl(rawUrl, targetSize = 112) {
 }
 
 export async function enrichCachedTrophiesIconsInBackground(game, currentTrophiesData) {
-  if (!game?.url) return null;
+  if (!game?.url || game?.ficha_locked) return null;
   const freshRec = await getCachedTrophies(game.url).catch(() => null);
   const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
   if (!baseData?.trophies?.length || baseData.iconsResolved) return null;
@@ -2106,4 +2105,41 @@ export async function toggleLockDetectedGameTrophies(gameUrl, currentTrophiesDat
   const savedRec = await getCachedTrophies(gameUrl).catch(() => null);
   scheduleAutoCloudSync();
   return savedRec?.data || nextData;
+}
+
+export async function removeFavorite(url) {
+  await dbRemoveFavorite(url);
+  scheduleAutoCloudSync(900, { urgent: true });
+}
+
+export async function removePlaying(url) {
+  await dbRemovePlaying(url);
+  scheduleAutoCloudSync(900, { urgent: true });
+}
+
+export async function removeRecentGame(url) {
+  await dbRemoveRecentGame(url);
+  scheduleAutoCloudSync(900, { urgent: true });
+}
+
+export async function saveGameProgress(gameUrl, progressPatch) {
+  const res = await dbSaveGameProgress(gameUrl, progressPatch);
+  scheduleAutoCloudSync(1400);
+  return res;
+}
+
+export async function toggleGameFichaLock(game, lockState) {
+  if (!game?.url) throw new Error("Juego no válido.");
+  const stored = (await getCachedGame(game.url).catch(() => null)) || game;
+  const nextLocked = Boolean(lockState);
+  const nowTs = Date.now();
+  const updatedGame = {
+    ...stored,
+    ...game,
+    ficha_locked: nextLocked,
+    ficha_locked_ts: nowTs,
+    updated_ts: nowTs,
+  };
+  await persistUpdatedGameEverywhere(updatedGame);
+  return updatedGame;
 }

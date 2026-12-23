@@ -1,4 +1,4 @@
-const CACHE_NAME = "guias-downloader-v40";
+const CACHE_NAME = "guias-downloader-v43";
 const PRECACHE_URLS = [
   "./manifest.webmanifest",
   "./favicon.svg",

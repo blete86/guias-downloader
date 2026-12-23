@@ -703,6 +703,8 @@ export default function StorageModal({
   const [mistralFeedback, setMistralFeedback] = useState(null);
 
   const [recentLogs, setRecentLogs] = useState(() => loadLastTwoEventLogs());
+  const [manualDropActive, setManualDropActive] = useState(false);
+  const [backupDropActive, setBackupDropActive] = useState(false);
 
   useEffect(() => {
     const unsub = onAppLogHistoryChange((logs) => setRecentLogs(logs));
@@ -1154,6 +1156,7 @@ export default function StorageModal({
     setBusy(true);
     try {
       await clearCacheStores({ includeFavorites: true, clearIndex: false });
+      scheduleAutoCloudSync(700, { urgent: true });
       setConfirmResetAll(false);
       await loadAll();
       onMemoryChanged?.();
@@ -1178,6 +1181,7 @@ export default function StorageModal({
         clearRecents: cleanOpts.recents,
         protectPlayingAndFavorites: true,
       });
+      scheduleAutoCloudSync(700, { urgent: true });
       await loadAll();
       onMemoryChanged?.();
       setMsg(
@@ -1213,6 +1217,7 @@ export default function StorageModal({
         clearProgress: progress,
         deleteAll: all,
       });
+      scheduleAutoCloudSync(700, { urgent: true });
       queryClient.invalidateQueries();
       await loadAll();
       onMemoryChanged?.();
@@ -1273,7 +1278,21 @@ export default function StorageModal({
   const handleImportJsonFile = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (file) await processBackupJsonFile(file);
+  };
+
+  const handleBackupJsonDrop = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setBackupDropActive(false);
+    const file = Array.from(e.dataTransfer?.files || []).find(
+      (f) => f && (/\.json$/i.test(f.name) || f.type.includes("json") || f.type.startsWith("text/")),
+    ) || e.dataTransfer?.files?.[0];
+    if (file) await processBackupJsonFile(file);
+  };
+
+  const processBackupJsonFile = async (file) => {
+    if (!file || busy) return;
 
     setBusy(true);
     setBackupFeedback({ tone: "info", text: "Leyendo e importando backup JSON…" });
@@ -1281,6 +1300,7 @@ export default function StorageModal({
       const rawText = await file.text();
       const parsed = JSON.parse(rawText);
       const res = await restoreFullAppBackupJson(parsed, { replaceExisting: backupReplaceMode });
+      scheduleAutoCloudSync(900, { urgent: true });
       await loadAll();
       onMemoryChanged?.();
 
@@ -1336,7 +1356,21 @@ export default function StorageModal({
   const handleManualGameJsonUpload = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (file) await processManualGameJsonFile(file);
+  };
+
+  const handleManualGameJsonDrop = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setManualDropActive(false);
+    const file = Array.from(e.dataTransfer?.files || []).find(
+      (f) => f && (/\.json$/i.test(f.name) || f.type.includes("json") || f.type.startsWith("text/")),
+    ) || e.dataTransfer?.files?.[0];
+    if (file) await processManualGameJsonFile(file);
+  };
+
+  const processManualGameJsonFile = async (file) => {
+    if (!file || busy) return;
 
     setBusy(true);
     setCopiedManualLog(false);
@@ -1357,6 +1391,7 @@ export default function StorageModal({
         targetGameUrl: effectiveTarget,
       });
       setManualLogs(res.logs);
+      scheduleAutoCloudSync(900, { urgent: true });
       await loadAll();
       onMemoryChanged?.();
     } catch (err) {
@@ -1387,10 +1422,10 @@ export default function StorageModal({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-2xl p-6 max-h-[92vh] overflow-y-auto" data-testid="storage-settings-modal">
-        <div className="flex items-center gap-2.5 text-cyan-400">
-          <Database className="h-5 w-5" />
-          <DialogTitle className="font-heading text-xl font-black uppercase tracking-tight text-white">
+      <DialogContent className="max-w-2xl p-4 sm:p-6 max-h-[92vh] overflow-y-auto overflow-x-hidden" data-testid="storage-settings-modal">
+        <div className="flex items-start sm:items-center gap-2.5 pr-7 text-cyan-400">
+          <Database className="mt-0.5 sm:mt-0 h-5 w-5 shrink-0" />
+          <DialogTitle className="font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white leading-tight">
             Configuración, Memoria y Sincronización
           </DialogTitle>
         </div>
@@ -1399,31 +1434,31 @@ export default function StorageModal({
         </DialogDescription>
 
         {/* BLOQUE 1: MEMORIA LOCAL INDEXEDDB */}
-        <div className="mt-4 rounded-2xl border border-cyan-500/20 bg-[#070a10]/75 p-4 space-y-3">
+        <div className="mt-4 rounded-2xl border border-cyan-500/20 bg-[#070a10]/75 p-3.5 sm:p-4 space-y-3">
           <h3 className="flex items-center gap-2 text-xs font-mono2 font-bold uppercase tracking-wider text-cyan-400">
-            <HardDrive className="h-3.5 w-3.5" /> 1. Memoria Local (IndexedDB)
+            <HardDrive className="h-3.5 w-3.5 shrink-0" /> 1. Memoria Local (IndexedDB)
           </h3>
 
-          <div className="grid grid-cols-5 gap-2 text-center">
-            <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c] p-2.5">
-              <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Índice</p>
-              <p className="mt-1 font-heading text-xl font-black text-cyan-400">{stats?.guidesCount ?? "—"}</p>
+          <div className="grid grid-cols-6 sm:grid-cols-5 gap-2 text-center">
+            <div className="col-span-2 sm:col-span-1 min-w-0 overflow-hidden rounded-xl border border-cyan-500/20 bg-[#0b111c] px-2 py-2.5">
+              <p className="truncate text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Índice</p>
+              <p className="mt-1 truncate font-heading text-lg sm:text-xl font-black text-cyan-400">{stats?.guidesCount ?? "—"}</p>
             </div>
-            <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-2">
-              <p className="text-[10px] font-mono2 uppercase tracking-wider text-emerald-300">Jugando</p>
-              <p className="mt-1 font-heading text-xl font-black text-emerald-400">{stats?.playingCount ?? 0}</p>
+            <div className="col-span-2 sm:col-span-1 min-w-0 overflow-hidden rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-2 py-2.5">
+              <p className="truncate text-[10px] font-mono2 uppercase tracking-wider text-emerald-300">Jugando</p>
+              <p className="mt-1 truncate font-heading text-lg sm:text-xl font-black text-emerald-400">{stats?.playingCount ?? 0}</p>
             </div>
-            <div className="rounded-xl border border-pink-500/25 bg-pink-500/5 p-2">
-              <p className="text-[10px] font-mono2 uppercase tracking-wider text-pink-300">Favoritos</p>
-              <p className="mt-1 font-heading text-xl font-black text-pink-400">{stats?.favoritesCount ?? 0}</p>
+            <div className="col-span-2 sm:col-span-1 min-w-0 overflow-hidden rounded-xl border border-pink-500/25 bg-pink-500/5 px-2 py-2.5">
+              <p className="truncate text-[10px] font-mono2 uppercase tracking-wider text-pink-300">Favoritos</p>
+              <p className="mt-1 truncate font-heading text-lg sm:text-xl font-black text-pink-400">{stats?.favoritesCount ?? 0}</p>
             </div>
-            <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c] p-2.5">
-              <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Fichas</p>
-              <p className="mt-1 font-heading text-xl font-black text-fuchsia-400">{stats?.gamesCount ?? "—"}</p>
+            <div className="col-span-3 sm:col-span-1 min-w-0 overflow-hidden rounded-xl border border-cyan-500/20 bg-[#0b111c] px-2 py-2.5">
+              <p className="truncate text-[10px] font-mono2 uppercase tracking-wider text-slate-400">Fichas</p>
+              <p className="mt-1 truncate font-heading text-lg sm:text-xl font-black text-fuchsia-400">{stats?.gamesCount ?? "—"}</p>
             </div>
-            <div className="rounded-xl border border-cyan-500/20 bg-[#0b111c] p-2.5">
-              <p className="text-[10px] font-mono2 uppercase tracking-wider text-slate-400">PDFs</p>
-              <p className="mt-1 font-heading text-xl font-black text-emerald-400">{stats?.pdfsCount ?? "—"}</p>
+            <div className="col-span-3 sm:col-span-1 min-w-0 overflow-hidden rounded-xl border border-cyan-500/20 bg-[#0b111c] px-2 py-2.5">
+              <p className="truncate text-[10px] font-mono2 uppercase tracking-wider text-slate-400">PDFs</p>
+              <p className="mt-1 truncate font-heading text-lg sm:text-xl font-black text-emerald-400">{stats?.pdfsCount ?? "—"}</p>
             </div>
           </div>
 
@@ -1822,10 +1857,28 @@ export default function StorageModal({
               data-testid="upload-manual-game-json-button"
               disabled={busy}
               onClick={() => manualJsonFileRef.current?.click()}
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-300 transition-colors disabled:opacity-50"
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!busy) setManualDropActive(true);
+              }}
+              onDragLeave={() => setManualDropActive(false)}
+              onDrop={handleManualGameJsonDrop}
+              className={cn(
+                "inline-flex flex-1 flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 rounded-xl border-2 px-3.5 py-2.5 text-xs font-black uppercase tracking-wider transition-all disabled:opacity-50",
+                manualDropActive
+                  ? "border-dashed border-cyan-300 bg-cyan-400 text-slate-950 ring-2 ring-cyan-300 scale-[1.01]"
+                  : "border-transparent bg-amber-400 text-slate-950 hover:bg-amber-300",
+              )}
             >
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-              {manualMode === "single" ? "2. Subir JSON del Juego" : "2. Subir JSON Múltiple"}
+              <span className="inline-flex items-center gap-1.5">
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                {manualDropActive
+                  ? "Suelta aquí el archivo .JSON"
+                  : manualMode === "single"
+                    ? "2. Subir o arrastrar JSON del Juego"
+                    : "2. Subir o arrastrar JSON Múltiple"}
+              </span>
             </button>
           </div>
 
@@ -1936,9 +1989,22 @@ export default function StorageModal({
               data-testid="import-json-backup-button"
               disabled={busy}
               onClick={() => fileImportRef.current?.click()}
-              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-emerald-400/50 bg-emerald-500/15 px-4 py-2.5 text-xs font-bold uppercase tracking-wider text-emerald-200 hover:bg-emerald-500/25 transition-colors disabled:opacity-50"
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (!busy) setBackupDropActive(true);
+              }}
+              onDragLeave={() => setBackupDropActive(false)}
+              onDrop={handleBackupJsonDrop}
+              className={cn(
+                "inline-flex flex-1 items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-all disabled:opacity-50",
+                backupDropActive
+                  ? "border-2 border-dashed border-cyan-300 bg-cyan-500/25 text-white ring-2 ring-cyan-400/50"
+                  : "border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25",
+              )}
             >
-              <Upload className="h-4 w-4" /> Importar Backup JSON
+              <Upload className="h-4 w-4" />
+              {backupDropActive ? "Suelta aquí el Backup .JSON" : "Importar o arrastrar Backup JSON"}
             </button>
           </div>
 
@@ -2502,9 +2568,9 @@ export default function StorageModal({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label htmlFor="input-sync-token" className="block text-xs font-semibold text-slate-300">
+          <div className="grid gap-3 sm:grid-cols-2 sm:items-end">
+            <div className="flex h-full flex-col justify-between gap-1.5">
+              <label htmlFor="input-sync-token" className="block text-xs font-semibold leading-snug text-slate-300">
                 Cerradura 1: Token del Worker (<code className="text-cyan-300">SYNC_SECRET</code>)
               </label>
               <input
@@ -2520,9 +2586,9 @@ export default function StorageModal({
               />
             </div>
 
-            <div className="space-y-1.5">
-              <label htmlFor="input-master-pass" className="block text-xs font-semibold text-slate-300">
-                Cerradura 2: Contraseña Maestra (Cifrado AES-256)
+            <div className="flex h-full flex-col justify-between gap-1.5">
+              <label htmlFor="input-master-pass" className="block text-xs font-semibold leading-snug text-slate-300">
+                Cerradura 2: Contraseña Maestra (<span className="text-indigo-300 font-mono2 text-[11px]">AES-256</span>)
               </label>
               <input
                 id="input-master-pass"

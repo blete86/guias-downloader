@@ -9,9 +9,13 @@ export function loadSyncTombstones() {
       playing: parsed?.playing && typeof parsed.playing === "object" ? parsed.playing : {},
       favorites: parsed?.favorites && typeof parsed.favorites === "object" ? parsed.favorites : {},
       recents: parsed?.recents && typeof parsed.recents === "object" ? parsed.recents : {},
+      games: parsed?.games && typeof parsed.games === "object" ? parsed.games : {},
+      trophies: parsed?.trophies && typeof parsed.trophies === "object" ? parsed.trophies : {},
+      progress: parsed?.progress && typeof parsed.progress === "object" ? parsed.progress : {},
+      wipeAllTs: Number(parsed?.wipeAllTs) || 0,
     };
   } catch {
-    return { playing: {}, favorites: {}, recents: {} };
+    return { playing: {}, favorites: {}, recents: {}, games: {}, trophies: {}, progress: {}, wipeAllTs: 0 };
   }
 }
 
@@ -21,7 +25,7 @@ export function saveSyncTombstones(tombObj) {
       Object.fromEntries(
         Object.entries(obj || {})
           .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
-          .slice(0, 1000),
+          .slice(0, 1200),
       );
     localStorage.setItem(
       SYNC_TOMBSTONES_KEY,
@@ -29,11 +33,30 @@ export function saveSyncTombstones(tombObj) {
         playing: trimMap(tombObj?.playing),
         favorites: trimMap(tombObj?.favorites),
         recents: trimMap(tombObj?.recents),
+        games: trimMap(tombObj?.games),
+        trophies: trimMap(tombObj?.trophies),
+        progress: trimMap(tombObj?.progress),
+        wipeAllTs: Number(tombObj?.wipeAllTs) || 0,
       }),
     );
   } catch {
     // ignore
   }
+}
+
+function markManyTombstones(groupsWithUrls = [], { setWipeAll = false } = {}) {
+  const nowTs = Date.now();
+  const tombs = loadSyncTombstones();
+  if (setWipeAll) {
+    tombs.wipeAllTs = nowTs;
+  }
+  for (const [group, urls] of groupsWithUrls) {
+    if (!tombs[group] || typeof tombs[group] !== "object") tombs[group] = {};
+    for (const u of urls || []) {
+      if (u) tombs[group][u] = nowTs;
+    }
+  }
+  saveSyncTombstones(tombs);
 }
 
 function markTombstone(group, url) {
@@ -273,6 +296,7 @@ export async function getCachedGame(url) {
 
 export async function saveCachedGame(game) {
   if (!game?.url) return;
+  clearTombstone("games", game.url);
   const db = await openDb();
   const tx = db.transaction("games", "readwrite");
   tx.objectStore("games").put({
@@ -532,7 +556,7 @@ export async function purgeExpiredPlayingCaches(maxAgeMs = PLAYING_PDF_RETENTION
     for (const g of allG) {
       if (playSet.has(g.url) || favSet.has(g.url)) continue;
       const hasCustom = Boolean(
-        g.manual_json_override || g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
+        g.ficha_locked || g.manual_json_override || g.ficha_locked || g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
       );
       if (hasCustom) continue;
       const ts = g.updated_ts || (g.cached_at ? Date.parse(g.cached_at) : 0);
@@ -637,6 +661,7 @@ export async function getGameProgress(gameUrl) {
 }
 
 export async function saveGameProgress(gameUrl, { completedSections, completedTrophies, prePlatinumTrophies }) {
+  if (gameUrl) clearTombstone("progress", gameUrl);
   const db = await openDb();
   const tx = db.transaction("progress", "readwrite");
   const existing = (await reqPromise(tx.objectStore("progress").get(gameUrl))) || {};
@@ -715,8 +740,10 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
   const store = tx.objectStore("trophies");
 
   if (!data) {
+    markTombstone("trophies", gameUrl);
     store.delete(gameUrl);
   } else {
+    clearTombstone("trophies", gameUrl);
     const prevRec = await reqPromise(store.get(gameUrl));
     let safeData = data;
 
@@ -918,6 +945,28 @@ export async function clearCacheStores({ includeFavorites = false, clearIndex = 
   const names = ["games", "pdfs", "section_texts", "trophies", "recent_games", "favorites", "playing", "progress"];
   if (clearIndex) names.push("guides_index", "meta");
   const tx = db.transaction(names, "readwrite");
+
+  const [playKeys, favKeys, recKeys, gameKeys, trophyKeys, progKeys] = await Promise.all([
+    reqPromise(tx.objectStore("playing").getAllKeys()),
+    reqPromise(tx.objectStore("favorites").getAllKeys()),
+    reqPromise(tx.objectStore("recent_games").getAllKeys()),
+    reqPromise(tx.objectStore("games").getAllKeys()),
+    reqPromise(tx.objectStore("trophies").getAllKeys()),
+    reqPromise(tx.objectStore("progress").getAllKeys()),
+  ]);
+
+  markManyTombstones(
+    [
+      ["playing", playKeys],
+      ["favorites", favKeys],
+      ["recents", recKeys],
+      ["games", gameKeys],
+      ["trophies", trophyKeys],
+      ["progress", progKeys],
+    ],
+    { setWipeAll: true },
+  );
+
   for (const n of names) {
     if (n === "meta") tx.objectStore("meta").delete("guides_index");
     else tx.objectStore(n).clear();
@@ -977,7 +1026,8 @@ export async function exportVaultDatabaseSnapshot() {
   for (const g of allGames || []) {
     if (!g?.url) continue;
     const hasCustom = Boolean(
-      g.custom_title ||
+      g.ficha_locked ||
+        g.custom_title ||
         g.custom_cover_art ||
         g.custom_metacritic_query ||
         g.custom_hltb_query ||
@@ -1043,11 +1093,16 @@ export async function applyVaultDatabaseSnapshot(snapshot, { replaceAll = false 
     favStore.clear();
     recStore.clear();
     progStore.clear();
+    gameStore.clear();
+    trophyStore.clear();
   } else {
+    const wipeAllTs = Number(snapshot.tombstones?.wipeAllTs) || 0;
     const playTombs = snapshot.tombstones?.playing || {};
     const existingPlay = (await reqPromise(playStore.getAll())) || [];
     for (const ep of existingPlay) {
-      if (!snapshot.playing?.[ep.url] && playTombs[ep.url]) {
+      const epTs = Number(ep.updated_ts) || (ep.updated_at ? Date.parse(ep.updated_at) : 0) || 1;
+      const delTs = Math.max(wipeAllTs, Number(playTombs[ep.url]) || 0);
+      if (!snapshot.playing?.[ep.url] && delTs >= epTs) {
         playStore.delete(ep.url);
         expMap[ep.url] = Date.now();
       }
@@ -1056,7 +1111,9 @@ export async function applyVaultDatabaseSnapshot(snapshot, { replaceAll = false 
     const favTombs = snapshot.tombstones?.favorites || {};
     const existingFavs = (await reqPromise(favStore.getAll())) || [];
     for (const ef of existingFavs) {
-      if (!snapshot.favorites?.[ef.url] && favTombs[ef.url]) {
+      const efTs = Number(ef.updated_ts) || (ef.updated_at ? Date.parse(ef.updated_at) : 0) || 1;
+      const delTs = Math.max(wipeAllTs, Number(favTombs[ef.url]) || 0);
+      if (!snapshot.favorites?.[ef.url] && delTs >= efTs) {
         favStore.delete(ef.url);
       }
     }
@@ -1064,8 +1121,40 @@ export async function applyVaultDatabaseSnapshot(snapshot, { replaceAll = false 
     const recTombs = snapshot.tombstones?.recents || {};
     const existingRecs = (await reqPromise(recStore.getAll())) || [];
     for (const er of existingRecs) {
-      if (!snapshot.recents?.[er.url] && recTombs[er.url]) {
+      const erTs = Number(er.visited_ts) || (er.visited_at ? Date.parse(er.visited_at) : 0) || 1;
+      const delTs = Math.max(wipeAllTs, Number(recTombs[er.url]) || 0);
+      if (!snapshot.recents?.[er.url] && delTs >= erTs) {
         recStore.delete(er.url);
+      }
+    }
+
+    const gameTombs = snapshot.tombstones?.games || {};
+    const existingGames = (await reqPromise(gameStore.getAll())) || [];
+    for (const eg of existingGames) {
+      const egTs = Number(eg.updated_ts) || (eg.cached_at ? Date.parse(eg.cached_at) : 0) || 1;
+      const delTs = Math.max(wipeAllTs, Number(gameTombs[eg.url]) || 0);
+      if (!snapshot.games?.[eg.url] && delTs >= egTs) {
+        gameStore.delete(eg.url);
+      }
+    }
+
+    const trophyTombs = snapshot.tombstones?.trophies || {};
+    const existingTrophies = (await reqPromise(trophyStore.getAll())) || [];
+    for (const et of existingTrophies) {
+      const etTs = Number(et.cached_ts) || (et.cached_at ? Date.parse(et.cached_at) : 0) || 1;
+      const delTs = Math.max(wipeAllTs, Number(trophyTombs[et.url]) || 0);
+      if (!snapshot.trophies?.[et.url] && delTs >= etTs) {
+        trophyStore.delete(et.url);
+      }
+    }
+
+    const progTombs = snapshot.tombstones?.progress || {};
+    const existingProg = (await reqPromise(progStore.getAll())) || [];
+    for (const epr of existingProg) {
+      const eprTs = Number(epr.updated_ts) || (epr.updated_at ? Date.parse(epr.updated_at) : 0) || 1;
+      const delTs = Math.max(wipeAllTs, Number(progTombs[epr.url]) || 0);
+      if (!snapshot.progress?.[epr.url] && delTs >= eprTs) {
+        progStore.delete(epr.url);
       }
     }
   }
@@ -1177,6 +1266,9 @@ export async function clearSelectiveCache({
   }
 
   let removedCount = 0;
+  const delTrophyUrls = [];
+  const delGameUrls = [];
+  const delRecentUrls = [];
 
   if (clearTrophies) {
     const trStore = tx.objectStore("trophies");
@@ -1184,6 +1276,7 @@ export async function clearSelectiveCache({
     for (const tr of allTr) {
       if (protectPlayingAndFavorites && playingUrls.has(tr.url)) continue;
       trStore.delete(tr.url);
+      delTrophyUrls.push(tr.url);
       removedCount += 1;
     }
   }
@@ -1217,6 +1310,7 @@ export async function clearSelectiveCache({
         continue;
       }
       gStore.delete(g.url);
+      delGameUrls.push(g.url);
       removedCount += 1;
     }
   }
@@ -1226,8 +1320,17 @@ export async function clearSelectiveCache({
     const allRecs = (await reqPromise(recStore.getAll())) || [];
     for (const r of allRecs) {
       recStore.delete(r.url);
+      delRecentUrls.push(r.url);
       removedCount += 1;
     }
+  }
+
+  if (delTrophyUrls.length || delGameUrls.length || delRecentUrls.length) {
+    markManyTombstones([
+      ["trophies", delTrophyUrls],
+      ["games", delGameUrls],
+      ["recents", delRecentUrls],
+    ]);
   }
 
   await txDone(tx);
@@ -1258,7 +1361,7 @@ export async function buildFullAppBackupJson({ includeLocalKeys = false } = {}) 
   const gamesToSave = (allGames || []).filter((g) => {
     if (!g?.url) return false;
     const hasCustom = Boolean(
-      g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
+      g.ficha_locked || g.custom_title || g.custom_cover_art || g.custom_metacritic_query || g.custom_hltb_query || g.custom_trophies_query,
     );
     return relevantUrls.has(g.url) || hasCustom;
   });
@@ -1513,10 +1616,12 @@ export async function deleteSpecificGameData(
 
   if (deleteAll || clearTrophies) {
     tx.objectStore("trophies").delete(gameUrl);
+    markTombstone("trophies", gameUrl);
   }
 
   if (deleteAll || clearProgress) {
     tx.objectStore("progress").delete(gameUrl);
+    markTombstone("progress", gameUrl);
   }
 
   if (deleteAll) {
@@ -1524,6 +1629,7 @@ export async function deleteSpecificGameData(
     tx.objectStore("playing").delete(gameUrl);
     tx.objectStore("favorites").delete(gameUrl);
     tx.objectStore("recent_games").delete(gameUrl);
+    markTombstone("games", gameUrl);
     markTombstone("playing", gameUrl);
     markTombstone("favorites", gameUrl);
     markTombstone("recents", gameUrl);

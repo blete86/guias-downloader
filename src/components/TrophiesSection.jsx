@@ -20,6 +20,7 @@ import {
   Search,
   Sparkles,
   Upload,
+  Wifi,
   X,
 } from "lucide-react";
 import {
@@ -407,17 +408,24 @@ function TrophyItemCard({
             type="button"
             data-testid="trophy-icon-dropzone"
             onClick={() => onOpenQuickIconEditor?.(trophy)}
-            onDragOver={handleIconDragOver}
-            onDragLeave={handleIconDragLeave}
-            onDrop={handleIconDrop}
-            title="Arrastra aquí un icono o haz clic para asignarlo manualmente"
+            onDragOver={onDirectIconDrop ? handleIconDragOver : undefined}
+            onDragLeave={onDirectIconDrop ? handleIconDragLeave : undefined}
+            onDrop={onDirectIconDrop ? handleIconDrop : undefined}
+            title={
+              onOpenQuickIconEditor
+                ? "Arrastra aquí un icono o haz clic para asignarlo manualmente"
+                : trophy.name
+            }
             className={cn(
-              "group/icon relative h-11 w-11 sm:h-12 sm:w-12 shrink-0 overflow-hidden rounded-xl border bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center transition-all cursor-pointer focus:outline-none",
+              "group/icon relative h-11 w-11 sm:h-12 sm:w-12 shrink-0 overflow-hidden rounded-xl border bg-[#070a10] shadow-[0_4px_12px_rgba(0,0,0,0.65)] flex items-center justify-center transition-all focus:outline-none",
+              onOpenQuickIconEditor ? "cursor-pointer" : "cursor-default",
               isDragOverIcon
                 ? "scale-110 border-cyan-300 ring-2 ring-cyan-400 shadow-[0_0_20px_rgba(0,240,255,0.6)]"
                 : justDroppedOk
                   ? "border-emerald-400 ring-2 ring-emerald-400/60"
-                  : "border-cyan-400/25 hover:border-cyan-400/75",
+                  : onOpenQuickIconEditor
+                    ? "border-cyan-400/25 hover:border-cyan-400/75"
+                    : "border-cyan-400/20",
             )}
           >
             {(!trophy.iconUrl || iconFailed || !iconLoaded) && (
@@ -445,11 +453,11 @@ function TrophyItemCard({
               <span className="absolute inset-0 flex items-center justify-center bg-emerald-950/75 text-emerald-300">
                 <Check className="h-4 w-4" />
               </span>
-            ) : (
+            ) : onOpenQuickIconEditor ? (
               <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55 opacity-0 transition-opacity group-hover/icon:opacity-100">
                 <ImageIcon className="h-3.5 w-3.5 text-cyan-300" />
               </span>
-            )}
+            ) : null}
           </button>
 
           <div className="min-w-0 flex-1">
@@ -585,6 +593,7 @@ function parseEffectiveDlcAndCleanTrophy(t) {
 
 export default function TrophiesSection({
   game,
+  fichaLocked = false,
   explicitPsConsole,
   fullRefreshRev = 0,
   manualTrophiesAiRev = 0,
@@ -610,6 +619,7 @@ export default function TrophiesSection({
   const jsonUploadInputRef = useRef(null);
 
   const [option1Open, setOption1Open] = useState(false);
+  const [option1DropActive, setOption1DropActive] = useState(false);
   const [importingJsonBusy, setImportingJsonBusy] = useState(false);
 
   const [option2Open, setOption2Open] = useState(false);
@@ -632,6 +642,15 @@ export default function TrophiesSection({
   const [savingIconChoice, setSavingIconChoice] = useState(false);
 
   const aiReady = hasGeminiApiKey();
+
+  useEffect(() => {
+    if (fichaLocked) {
+      setIconsMenuOpen(false);
+      setOption1Open(false);
+      setOption2Open(false);
+      setIconReviewOpen(false);
+    }
+  }, [fichaLocked]);
 
   // Cerrar desplegable de Iconos al hacer clic fuera
   useEffect(() => {
@@ -673,6 +692,7 @@ export default function TrophiesSection({
         // No lanzar enriquecimiento automático si el juego está bloqueado o si todos los huecos están bloqueados
         if (
           res &&
+          !fichaLocked &&
           !res.auto_locked &&
           !res.iconsResolved &&
           res.trophies?.some((t) => !t.iconUrl && !t.iconLocked)
@@ -849,7 +869,21 @@ export default function TrophiesSection({
   const handleUploadIconsJsonFile = async (event) => {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
+    if (file) await processOption1JsonFile(file);
+  };
+
+  const handleOption1JsonDrop = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setOption1DropActive(false);
+    const file = Array.from(e.dataTransfer?.files || []).find(
+      (f) => f && (/\.json$/i.test(f.name) || f.type.includes("json") || f.type.startsWith("text/")),
+    ) || e.dataTransfer?.files?.[0];
+    if (file) await processOption1JsonFile(file);
+  };
+
+  const processOption1JsonFile = async (file) => {
+    if (!file || importingJsonBusy || fichaLocked) return;
 
     setImportingJsonBusy(true);
     try {
@@ -1106,6 +1140,22 @@ export default function TrophiesSection({
     [allTrophiesList],
   );
 
+  const isOnlineTrophy = (t) =>
+    Boolean(
+      t?.tags?.some((tg) => /online|multijugador|multiplayer|coop/i.test(tg)) ||
+        (/\b(?:online|multijugador|en\s+l[íi]nea|cooperativo\s+online)\b/i.test(
+          `${t?.requirement || ""} ${t?.howTo || ""}`,
+        ) &&
+          !/\b(?:sin\s+online|offline|no\s+requiere\s+online)\b/i.test(
+            `${t?.requirement || ""} ${t?.howTo || ""}`,
+          )),
+    );
+
+  const onlineTrophiesAll = useMemo(
+    () => allTrophiesList.filter(isOnlineTrophy),
+    [allTrophiesList],
+  );
+
   const filteredTrophies = useMemo(() => {
     const term = normalize(query);
     const words = term ? term.split(/\s+/).filter(Boolean) : [];
@@ -1114,9 +1164,10 @@ export default function TrophiesSection({
       if (gradeFilter === "dlc" && !t.dlcGroup) return false;
       if (gradeFilter === "base" && t.dlcGroup) return false;
       if (gradeFilter === "missable" && !t.tags?.some((tg) => /perdible|missable/i.test(tg))) return false;
+      if (gradeFilter === "online" && !isOnlineTrophy(t)) return false;
       if (gradeFilter === "pending" && completedSet.has(t.id)) return false;
       if (
-        !["all", "pending", "dlc", "base", "missable"].includes(gradeFilter) &&
+        !["all", "pending", "dlc", "base", "missable", "online"].includes(gradeFilter) &&
         t.grade !== gradeFilter
       ) {
         return false;
@@ -1158,7 +1209,7 @@ export default function TrophiesSection({
   }
 
   const badgeConsole = explicitPsConsole || data?.consoleBadge || "PS5";
-  const isManualProtected = Boolean(data?.manual_override || data?.auto_locked || game?.manual_json_override);
+  const isManualProtected = Boolean(fichaLocked || data?.manual_override || data?.auto_locked || game?.manual_json_override);
   const isAutoLocked = Boolean(data?.auto_locked);
   const missingIconsCount = allTrophiesList.filter((t) => !t.iconUrl && !t.iconLocked).length;
 
@@ -1178,6 +1229,7 @@ export default function TrophiesSection({
   const totalTrophies = allTrophiesList.length;
   const expectedTotal = Number(data?.expectedTotalTrophies) || totalTrophies;
   const doneCount = allTrophiesList.filter((t) => completedSet.has(t.id)).length;
+  const pendingCount = Math.max(0, totalTrophies - doneCount);
   const isStreamingMore = Boolean(data?.partialLoading || updatingMissing || searchingIcons);
 
   return (
@@ -1218,7 +1270,7 @@ export default function TrophiesSection({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!loading && iconReviewQueue.length > 0 && !iconReviewOpen && (
+          {!fichaLocked && !loading && iconReviewQueue.length > 0 && !iconReviewOpen && (
             <button
               type="button"
               data-testid="reopen-icon-review-button"
@@ -1230,8 +1282,8 @@ export default function TrophiesSection({
             </button>
           )}
 
-          {/* BOTÓN DESPLEGABLE UNIFICADO DE ICONOS (OPCIÓN 1 JSON/IA + OPCIÓN 2 URL LAPS4 + ASISTENTE + BLOQUEAR TROFEOS) */}
-          {!loading && (
+          {/* BOTÓN DESPLEGABLE UNIFICADO DE ICONOS (oculto mientras el candado de la ficha esté bloqueado) */}
+          {!fichaLocked && !loading && (
             <div ref={iconsMenuRef} className="relative">
               <button
                 type="button"
@@ -1378,6 +1430,7 @@ export default function TrophiesSection({
             {loadError ||
               `No hay lista automática cargada todavía para «${game.title}». Puedes usar el menú «Iconos» (Opción 1 JSON o Opción 2 URL de LaPS4) o buscar con IA.`}
           </span>
+          {!fichaLocked && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
@@ -1409,6 +1462,7 @@ export default function TrophiesSection({
               )
             )}
           </div>
+          )}
         </div>
       ) : (
         <>
@@ -1506,7 +1560,12 @@ export default function TrophiesSection({
                       label: missableTrophiesAll.length > 0 ? `Perdibles (${missableTrophiesAll.length})` : "Perdibles",
                       isMissableBtn: true,
                     },
-                    { id: "pending", label: "Pendientes" },
+                    {
+                      id: "online",
+                      label: onlineTrophiesAll.length > 0 ? `Online (${onlineTrophiesAll.length})` : "Online",
+                      isOnlineBtn: true,
+                    },
+                    { id: "pending", label: `Pendientes (${pendingCount})` },
                     ...(dlcTrophiesAll.length > 0
                       ? [{ id: "dlc", label: `DLC (${dlcTrophiesAll.length})`, isDlcBtn: true }]
                       : []),
@@ -1523,16 +1582,21 @@ export default function TrophiesSection({
                             ? "border-indigo-400 bg-indigo-500/25 text-white"
                             : f.isMissableBtn
                               ? "border-rose-400 bg-rose-500/25 text-white"
-                              : "border-cyan-400 bg-cyan-500/20 text-white"
+                              : f.isOnlineBtn
+                                ? "border-sky-400 bg-sky-500/25 text-white"
+                                : "border-cyan-400 bg-cyan-500/20 text-white"
                           : f.isDlcBtn
                             ? "border-indigo-400/35 bg-indigo-500/10 text-indigo-200 hover:border-indigo-300"
                             : f.isMissableBtn
                               ? "border-rose-500/30 bg-rose-500/[0.08] text-rose-200 hover:border-rose-400/60"
-                              : "border-cyan-500/20 bg-[#070a10]/60 text-slate-400 hover:text-slate-200",
+                              : f.isOnlineBtn
+                                ? "border-sky-400/30 bg-sky-500/[0.08] text-sky-200 hover:border-sky-400/60"
+                                : "border-cyan-500/20 bg-[#070a10]/60 text-slate-400 hover:text-slate-200",
                       )}
                     >
                       {f.cup && <TrophyCupIcon grade={f.cup} className="h-3.5 w-3.5" />}
                       {f.isMissableBtn && <AlertTriangle className="h-3 w-3 text-rose-300" />}
+                      {f.isOnlineBtn && <Wifi className="h-3 w-3 text-sky-300" />}
                       {f.isDlcBtn && <Layers className="h-3 w-3 text-indigo-300" />}
                       {f.label}
                     </button>
@@ -1544,7 +1608,9 @@ export default function TrophiesSection({
                 <div className="panel p-6 text-center text-sm text-slate-400">
                   {gradeFilter === "missable" && !query
                     ? "Este juego no tiene trofeos marcados como Perdibles."
-                    : `No hay trofeos que coincidan${query ? ` con «${query}»` : ""} en este filtro.`}
+                    : gradeFilter === "online" && !query
+                      ? "Este juego no tiene trofeos marcados como Online / Multijugador."
+                      : `No hay trofeos que coincidan${query ? ` con «${query}»` : ""} en este filtro.`}
                 </div>
               ) : (
                 <div className="max-h-[720px] overflow-y-auto overflow-x-hidden space-y-6 pr-0.5">
@@ -1560,8 +1626,8 @@ export default function TrophiesSection({
                           aiAvailable={aiReady && !isManualProtected}
                           onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
                           onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
-                          onDirectIconDrop={handleDirectCardIconDrop}
-                          onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
+                          onDirectIconDrop={fichaLocked ? null : handleDirectCardIconDrop}
+                          onOpenQuickIconEditor={fichaLocked ? null : handleOpenQuickSingleIconEditor}
                         />
                       ))}
                     </div>
@@ -1623,8 +1689,8 @@ export default function TrophiesSection({
                                     aiAvailable={aiReady && !isManualProtected}
                                     onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
                                     onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
-                                    onDirectIconDrop={handleDirectCardIconDrop}
-                                    onOpenQuickIconEditor={handleOpenQuickSingleIconEditor}
+                                    onDirectIconDrop={fichaLocked ? null : handleDirectCardIconDrop}
+                                    onOpenQuickIconEditor={fichaLocked ? null : handleOpenQuickSingleIconEditor}
                                   />
                                 ))}
                               </div>
@@ -1672,20 +1738,42 @@ export default function TrophiesSection({
             </div>
 
             <div className="rounded-xl border border-cyan-400/25 bg-cyan-500/[0.06] p-3.5 space-y-2.5">
-              <p className="font-bold text-cyan-200">Paso 2: Subir el JSON resultante a la ficha</p>
+              <p className="font-bold text-cyan-200">Paso 2: Subir o arrastrar el JSON resultante a la ficha</p>
               <p className="text-slate-300">
-                Sube el archivo <code>.json</code> que te haya devuelto la IA (o el descargado con la Opción 2). La app
-                cargará los trofeos, vinculará cada icono oficial por su nombre exacto y los dejará bloqueados.
+                Pincha o arrastra aquí el archivo <code>.json</code> que te haya devuelto la IA (o el descargado con la
+                Opción 2). La app cargará los trofeos, vinculará cada icono oficial y los dejará bloqueados.
               </p>
               <button
                 type="button"
                 data-testid="upload-option1-json-btn"
                 disabled={importingJsonBusy}
                 onClick={() => jsonUploadInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50 transition-colors"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!importingJsonBusy) setOption1DropActive(true);
+                }}
+                onDragLeave={() => setOption1DropActive(false)}
+                onDrop={handleOption1JsonDrop}
+                className={cn(
+                  "w-full flex flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed px-4 py-5 text-center transition-all disabled:opacity-50 cursor-pointer",
+                  option1DropActive
+                    ? "border-cyan-300 bg-cyan-500/25 ring-2 ring-cyan-400 text-white scale-[1.01]"
+                    : "border-cyan-400/45 bg-[#05080f]/80 text-cyan-200 hover:border-cyan-300 hover:bg-cyan-500/15",
+                )}
               >
-                {importingJsonBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-                {importingJsonBusy ? "Procesando e incrustando iconos…" : "Subir archivo .JSON de trofeos"}
+                {importingJsonBusy ? (
+                  <Loader2 className="h-5 w-5 animate-spin text-cyan-300" />
+                ) : (
+                  <Upload className="h-5 w-5 text-cyan-400" />
+                )}
+                <span className="text-xs font-black uppercase tracking-wider">
+                  {importingJsonBusy
+                    ? "Procesando e incrustando iconos…"
+                    : option1DropActive
+                      ? "Suelta aquí el archivo .JSON"
+                      : "Pincha aquí o arrastra el archivo .JSON"}
+                </span>
               </button>
             </div>
           </div>

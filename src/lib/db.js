@@ -929,7 +929,11 @@ export async function cleanNonFavoriteCache() {
   await txDone(tx);
 }
 
-export async function clearCacheStores({ includeFavorites = false, clearIndex = false } = {}) {
+export async function clearCacheStores({
+  includeFavorites = false,
+  clearIndex = false,
+  preserveEssentialGameData = false,
+} = {}) {
   const db = await openDb();
   if (!includeFavorites) {
     await cleanNonFavoriteCache();
@@ -946,15 +950,93 @@ export async function clearCacheStores({ includeFavorites = false, clearIndex = 
   if (clearIndex) names.push("guides_index", "meta");
   const tx = db.transaction(names, "readwrite");
 
-  const [playKeys, favKeys, recKeys, gameKeys, trophyKeys, progKeys] = await Promise.all([
+  const [playKeys, favKeys, recKeys, allGames, trophyKeys, progKeys] = await Promise.all([
     reqPromise(tx.objectStore("playing").getAllKeys()),
     reqPromise(tx.objectStore("favorites").getAllKeys()),
     reqPromise(tx.objectStore("recent_games").getAllKeys()),
-    reqPromise(tx.objectStore("games").getAllKeys()),
+    reqPromise(tx.objectStore("games").getAll()),
     reqPromise(tx.objectStore("trophies").getAllKeys()),
     reqPromise(tx.objectStore("progress").getAllKeys()),
   ]);
 
+  if (preserveEssentialGameData) {
+    // Borrar Jugando, Favoritos, Recientes, Progreso, PDFs, portadas, capturas y vídeos,
+    // PERO CONSERVAR INTACTOS: código/datos de HLTB, enlace/nota de Metacritic y TODOS los Trofeos (iconos, textos, DLCs)!
+    const trophyUrlSet = new Set((trophyKeys || []).map(String));
+    const deletedGameKeys = [];
+    const nowTs = Date.now();
+    const gStore = tx.objectStore("games");
+
+    for (const g of allGames || []) {
+      if (!g?.url) continue;
+      const keepEssential = Boolean(
+        trophyUrlSet.has(g.url) ||
+          g.hltb_id ||
+          g.hltb ||
+          g.custom_hltb_query ||
+          g.metacritic_link ||
+          g.metacritic_score != null ||
+          g.custom_metacritic_query,
+      );
+      if (keepEssential) {
+        gStore.put({
+          url: g.url,
+          slug: g.slug || "",
+          title: g.custom_title || g.title || g.name || "",
+          original_title: g.original_title || g.title || "",
+          english_title: g.english_title || null,
+          platform: g.platform || null,
+          developer: g.developer || null,
+          publisher: g.publisher || null,
+          release: g.release || null,
+          is_catalog_only: Boolean(g.is_catalog_only),
+          sections: g.sections || [],
+          hltb_id: g.hltb_id || g.hltb?.hltbId || null,
+          hltb: g.hltb || null,
+          custom_hltb_query: g.custom_hltb_query || null,
+          metacritic_link: g.metacritic_link || null,
+          metacritic_score: g.metacritic_score ?? null,
+          metacritic_title: g.metacritic_title || null,
+          custom_metacritic_query: g.custom_metacritic_query || null,
+          custom_trophies_query: g.custom_trophies_query || null,
+          trophies_source: g.trophies_source || null,
+          screenshots: [],
+          youtube_embed: null,
+          cover_art: null,
+          custom_cover_art: null,
+          ficha_locked: false,
+          extras_loaded: false,
+          updated_ts: nowTs,
+        });
+      } else {
+        gStore.delete(g.url);
+        deletedGameKeys.push(g.url);
+      }
+    }
+
+    markManyTombstones(
+      [
+        ["playing", playKeys],
+        ["favorites", favKeys],
+        ["recents", recKeys],
+        ["progress", progKeys],
+        ["games", deletedGameKeys],
+      ],
+      { setWipeAll: false },
+    );
+
+    for (const storeName of ["pdfs", "section_texts", "recent_games", "favorites", "playing", "progress"]) {
+      tx.objectStore(storeName).clear();
+    }
+    if (clearIndex) {
+      tx.objectStore("guides_index").clear();
+      tx.objectStore("meta").delete("guides_index");
+    }
+    await txDone(tx);
+    return;
+  }
+
+  const gameKeys = (allGames || []).map((g) => g?.url).filter(Boolean);
   markManyTombstones(
     [
       ["playing", playKeys],
@@ -1027,6 +1109,10 @@ export async function exportVaultDatabaseSnapshot() {
     if (!g?.url) continue;
     const hasCustom = Boolean(
       g.ficha_locked ||
+        g.manual_json_override ||
+        g.hltb_id ||
+        g.hltb ||
+        g.metacritic_link ||
         g.custom_title ||
         g.custom_cover_art ||
         g.custom_metacritic_query ||
@@ -1044,13 +1130,10 @@ export async function exportVaultDatabaseSnapshot() {
     .sort((a, b) => (b.cached_ts || 0) - (a.cached_ts || 0));
 
   for (const tr of sortedTrophies) {
-    const isPinned = Boolean(playMap[tr.url] || favMap[tr.url] || progMap[tr.url] || recMap[tr.url]);
-    if (isPinned || Object.keys(trophiesMap).length < 80) {
-      trophiesMap[tr.url] = tr;
-      if (!gamesMap[tr.url]) {
-        const gMatch = (allGames || []).find((x) => x?.url === tr.url);
-        if (gMatch) gamesMap[tr.url] = gMatch;
-      }
+    trophiesMap[tr.url] = tr;
+    if (!gamesMap[tr.url]) {
+      const gMatch = (allGames || []).find((x) => x?.url === tr.url);
+      if (gMatch) gamesMap[tr.url] = gMatch;
     }
   }
 
@@ -1306,12 +1389,40 @@ export async function clearSelectiveCache({
     const gStore = tx.objectStore("games");
     for (const g of allGames) {
       if (protectedUrls.has(g.url)) {
-        // Si queremos limpiar carátulas automáticas en desuso pero conservar el juego protegido, mantener sus datos personalizados
         continue;
       }
-      gStore.delete(g.url);
-      delGameUrls.push(g.url);
-      removedCount += 1;
+      const hasEssentialRefs = Boolean(
+        g.hltb_id || g.hltb || g.custom_hltb_query || g.metacritic_link || g.custom_metacritic_query,
+      );
+      if (hasEssentialRefs) {
+        gStore.put({
+          url: g.url,
+          slug: g.slug || "",
+          title: g.title || g.name || "",
+          original_title: g.original_title || g.title || "",
+          english_title: g.english_title || null,
+          platform: g.platform || null,
+          is_catalog_only: Boolean(g.is_catalog_only),
+          hltb_id: g.hltb_id || g.hltb?.hltbId || null,
+          hltb: g.hltb || null,
+          custom_hltb_query: g.custom_hltb_query || null,
+          metacritic_link: g.metacritic_link || null,
+          metacritic_score: g.metacritic_score ?? null,
+          metacritic_title: g.metacritic_title || null,
+          custom_metacritic_query: g.custom_metacritic_query || null,
+          screenshots: [],
+          youtube_embed: null,
+          cover_art: null,
+          custom_cover_art: null,
+          extras_loaded: false,
+          updated_ts: Date.now(),
+        });
+        removedCount += 1;
+      } else {
+        gStore.delete(g.url);
+        delGameUrls.push(g.url);
+        removedCount += 1;
+      }
     }
   }
 

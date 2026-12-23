@@ -84,6 +84,7 @@ import {
   getPlayingAndFavoritesDropdownList,
 } from "../lib/manualGameImporter";
 import {
+  APP_VERSION,
   clearEventLogsHistory,
   loadLastTwoEventLogs,
   notifyAppEvent,
@@ -1147,20 +1148,27 @@ export default function StorageModal({
     }
   };
 
-  const handleClearEverything = async () => {
-    if (!confirmResetAll) {
-      setConfirmResetAll(true);
-      setMsg("Pulsa de nuevo 'Confirmar borrado total' si también quieres eliminar tus Favoritos locales.");
-      return;
-    }
+  const handleOpenClearEverythingPrompt = () => {
+    setConfirmResetAll((v) => !v);
+  };
+
+  const executeClearEverything = async ({ preserveEssentialGameData = true } = {}) => {
     setBusy(true);
     try {
-      await clearCacheStores({ includeFavorites: true, clearIndex: false });
+      await clearCacheStores({
+        includeFavorites: true,
+        clearIndex: false,
+        preserveEssentialGameData,
+      });
       scheduleAutoCloudSync(700, { urgent: true });
       setConfirmResetAll(false);
       await loadAll();
       onMemoryChanged?.();
-      setMsg("Toda la memoria caché y los Favoritos locales se han vaciado.");
+      setMsg(
+        preserveEssentialGameData
+          ? "Datos borrados conservando intactos los códigos HLTB, enlaces de Metacritic y todos los Trofeos (iconos y textos)."
+          : "Toda la memoria local (incluidos Favoritos, HLTB, Metacritic y Trofeos) se ha vaciado por completo.",
+      );
     } finally {
       setBusy(false);
     }
@@ -1425,8 +1433,11 @@ export default function StorageModal({
       <DialogContent className="max-w-2xl p-4 sm:p-6 max-h-[92vh] overflow-y-auto overflow-x-hidden" data-testid="storage-settings-modal">
         <div className="flex items-start sm:items-center gap-2.5 pr-7 text-cyan-400">
           <Database className="mt-0.5 sm:mt-0 h-5 w-5 shrink-0" />
-          <DialogTitle className="font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white leading-tight">
-            Configuración, Memoria y Sincronización
+          <DialogTitle className="flex flex-wrap items-center gap-2 font-heading text-lg sm:text-xl font-black uppercase tracking-tight text-white leading-tight">
+            <span>Configuración, Memoria y Sincronización</span>
+            <span className="rounded-md border border-cyan-400/35 bg-cyan-500/15 px-2 py-0.5 font-mono2 text-[11px] font-bold tracking-wider text-cyan-300">
+              {APP_VERSION}
+            </span>
           </DialogTitle>
         </div>
         <DialogDescription className="mt-1 text-xs text-slate-400">
@@ -1744,14 +1755,63 @@ export default function StorageModal({
             </button>
             <button
               type="button"
+              data-testid="trigger-clear-everything-btn"
               disabled={busy}
-              onClick={handleClearEverything}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/15 disabled:opacity-50"
+              onClick={handleOpenClearEverythingPrompt}
+              className={cn(
+                "flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors disabled:opacity-50",
+                confirmResetAll
+                  ? "border-rose-400 bg-rose-500/20 text-rose-100"
+                  : "border-rose-500/40 text-rose-300 hover:bg-rose-500/15",
+              )}
             >
               <Trash2 className="h-3.5 w-3.5" />
-              {confirmResetAll ? "Confirmar borrado total" : "Borrar todo (incl. Favoritos)"}
+              Borrar todo (incl. Favoritos)
             </button>
           </div>
+
+          {confirmResetAll && (
+            <div
+              data-testid="clear-everything-prompt-box"
+              className="rounded-xl border border-amber-400/45 bg-[#0e1320] p-3.5 space-y-3 text-xs"
+            >
+              <p className="font-semibold text-amber-200 leading-relaxed">
+                ¿Quieres dejar guardados sin borrar el <strong className="text-cyan-300">código de HLTB</strong>, el{" "}
+                <strong className="text-cyan-300">enlace de Metacritic</strong> y todos los{" "}
+                <strong className="text-cyan-300">Trofeos</strong> (iconos, textos y DLCs) de las fichas?
+              </p>
+              <div className="flex flex-col sm:flex-row flex-wrap gap-2">
+                <button
+                  type="button"
+                  data-testid="clear-keep-essential-btn"
+                  disabled={busy}
+                  onClick={() => executeClearEverything({ preserveEssentialGameData: true })}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-cyan-400/60 bg-cyan-500/20 px-3 py-2 font-bold text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-50 transition-colors"
+                >
+                  <Check className="h-3.5 w-3.5 text-cyan-300" />
+                  Sí, conservar HLTB, Metacritic y Trofeos
+                </button>
+                <button
+                  type="button"
+                  data-testid="clear-wipe-absolutely-all-btn"
+                  disabled={busy}
+                  onClick={() => executeClearEverything({ preserveEssentialGameData: false })}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-500/55 bg-rose-500/20 px-3 py-2 font-bold text-rose-200 hover:bg-rose-500/30 disabled:opacity-50 transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-rose-300" />
+                  No, borrar absolutamente todo
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setConfirmResetAll(false)}
+                  className="rounded-xl border border-slate-700 px-3 py-2 text-slate-300 hover:text-white transition-colors"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* BLOQUE DE ACTUALIZACIÓN MANUAL DE FICHAS POR PLANTILLA JSON (INDIVIDUAL Y LISTADO MÚLTIPLE) */}

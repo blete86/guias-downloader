@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import {
   applyImportedTrophyIconsPayload,
+  completeAndExpandTrophiesWithAi,
   enrichCachedTrophiesIconsInBackground,
   extractAndApplyTrophiesFromSourceUrl,
   fetchAndSaveSingleTrophyHowTo,
@@ -247,13 +248,33 @@ async function extractIconFromDataTransfer(dt) {
 
 function ProvenanceSymbolBadge({ sourceType }) {
   if (!sourceType) return null;
+  if (sourceType === "both") {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1" data-testid="provenance-both-symbols">
+        <span
+          title="Contiene explicación de Guía verificada"
+          aria-label="Guía verificada"
+          className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-cyan-400/40 bg-cyan-500/10 text-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.18)]"
+        >
+          <BookOpen className="h-3 w-3" />
+        </span>
+        <span
+          title="Contiene ampliación generada con IA"
+          aria-label="Ampliado con IA"
+          className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-fuchsia-400/40 bg-fuchsia-500/10 shadow-[0_0_10px_rgba(168,85,247,0.22)]"
+        >
+          <GeminiStarGlyph className="h-3 w-3" />
+        </span>
+      </span>
+    );
+  }
   if (sourceType === "guide") {
     return (
       <span
         data-testid="provenance-guide-symbol"
         title="Guía verificada"
         aria-label="Guía verificada"
-        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-emerald-400/35 bg-emerald-500/10 text-emerald-300 shadow-[0_0_10px_rgba(52,211,153,0.18)]"
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-cyan-400/40 bg-cyan-500/10 text-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.18)]"
       >
         <BookOpen className="h-3 w-3" />
       </span>
@@ -325,12 +346,12 @@ function TrophyItemCard({
     }
   };
 
-  const handleAskSingleAi = async () => {
+  const handleAskSingleAi = async (expandGuide = false) => {
     if (askingSingleAi || !onRequestSingleAiHowTo) return;
     setAskingSingleAi(true);
     setExpanded(true);
     try {
-      await onRequestSingleAiHowTo(trophy);
+      await onRequestSingleAiHowTo(trophy, { expandExistingGuide: expandGuide });
     } finally {
       setAskingSingleAi(false);
     }
@@ -362,11 +383,28 @@ function TrophyItemCard({
     }
   };
 
-  const fullExplanation = trophy.howTo || extraText || "";
-  const hasGuideOrExplanation = Boolean(trophy.howTo || trophy.detailUrl || extraText);
-  const provenanceType = hasGuideOrExplanation
-    ? trophy.howToSource || (trophy.detailUrl || extraText ? "guide" : "ai")
-    : null;
+  const isPureAiLegacy = trophy.howToSource === "ai" && !trophy.guideHowTo && !trophy.detailUrl && !extraText;
+  const guideExplanation = (
+    trophy.guideHowTo ||
+    extraText ||
+    (!isPureAiLegacy ? trophy.howTo : "") ||
+    ""
+  ).trim();
+  const aiExplanation = (
+    trophy.aiHowTo ||
+    (isPureAiLegacy ? trophy.howTo : "") ||
+    ""
+  ).trim();
+
+  const hasGuideOrExplanation = Boolean(guideExplanation || aiExplanation || trophy.detailUrl);
+  const provenanceType =
+    guideExplanation && aiExplanation
+      ? "both"
+      : guideExplanation || trophy.detailUrl
+        ? "guide"
+        : aiExplanation
+          ? "ai"
+          : null;
 
   return (
     <div
@@ -518,7 +556,7 @@ function TrophyItemCard({
         ) : aiAvailable && onRequestSingleAiHowTo ? (
           <button
             type="button"
-            onClick={handleAskSingleAi}
+            onClick={() => handleAskSingleAi(false)}
             disabled={askingSingleAi}
             data-testid="trophy-ask-single-ai-button"
             title="Consultar cómo lograr este trofeo concreto (Web / IA)"
@@ -536,27 +574,79 @@ function TrophyItemCard({
       </div>
 
       {expanded && (
-        <div className="mt-3 sm:ml-14 rounded-xl border border-cyan-500/20 bg-[#070a10]/85 p-3 sm:p-3.5 text-xs text-slate-200 space-y-2">
-          <div className="flex items-center justify-between gap-2">
+        <div className="mt-3 sm:ml-14 rounded-xl border border-cyan-500/20 bg-[#070a10]/85 p-3 sm:p-3.5 text-xs text-slate-200 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-[10px] font-mono2 uppercase tracking-widest text-cyan-400">
               Cómo conseguir este trofeo
             </p>
-            {provenanceType && <ProvenanceSymbolBadge sourceType={provenanceType} />}
-          </div>
-          {loadingExtra || askingSingleAi ? (
-            <div className="flex items-center gap-2 py-2 text-cyan-300">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>Consultando explicación verificada…</span>
+            <div className="flex items-center gap-2">
+              {guideExplanation && !aiExplanation && aiAvailable && onRequestSingleAiHowTo && !askingSingleAi && (
+                <button
+                  type="button"
+                  data-testid="expand-single-guide-with-ai-btn"
+                  onClick={() => handleAskSingleAi(true)}
+                  className="inline-flex items-center gap-1 rounded-full border border-fuchsia-400/40 bg-fuchsia-500/12 px-2.5 py-0.5 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25 transition-colors"
+                >
+                  <GeminiStarGlyph className="h-3 w-3" />
+                  <span>Ampliar con IA</span>
+                </button>
+              )}
+              {provenanceType && <ProvenanceSymbolBadge sourceType={provenanceType} />}
             </div>
-          ) : fullExplanation ? (
-            <p className="whitespace-pre-line leading-relaxed text-slate-300 break-words">{fullExplanation}</p>
-          ) : (
+          </div>
+
+          {loadingExtra && !guideExplanation && (
+            <div className="flex items-center gap-2 py-1.5 text-cyan-300">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>Cargando explicación de la guía…</span>
+            </div>
+          )}
+
+          {guideExplanation && (
+            <div
+              data-testid="howto-guide-block"
+              className="rounded-lg border border-cyan-400/30 bg-cyan-500/[0.06] p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 rounded border border-cyan-400/40 bg-cyan-500/15 px-1.5 py-0.5 text-[9.5px] font-mono2 font-bold uppercase tracking-wider text-cyan-200">
+                  <BookOpen className="h-2.5 w-2.5 text-cyan-300" />
+                  Parte de Guía
+                </span>
+              </div>
+              <p className="whitespace-pre-line leading-relaxed text-slate-200 break-words">{guideExplanation}</p>
+            </div>
+          )}
+
+          {aiExplanation && (
+            <div
+              data-testid="howto-ai-block"
+              className="rounded-lg border border-fuchsia-400/35 bg-fuchsia-500/[0.07] p-2.5 space-y-1.5"
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 rounded border border-fuchsia-400/45 bg-fuchsia-500/15 px-1.5 py-0.5 text-[9.5px] font-mono2 font-bold uppercase tracking-wider text-fuchsia-200">
+                  <GeminiStarGlyph className="h-2.5 w-2.5" />
+                  {guideExplanation ? "Ampliación IA" : "Parte de IA"}
+                </span>
+              </div>
+              <p className="whitespace-pre-line leading-relaxed text-slate-200 break-words">{aiExplanation}</p>
+            </div>
+          )}
+
+          {askingSingleAi && (
+            <div className="flex items-center gap-2 py-1.5 text-fuchsia-300">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>{guideExplanation ? "Ampliando información con IA (conservando la guía)…" : "Consultando con IA…"}</span>
+            </div>
+          )}
+
+          {!loadingExtra && !askingSingleAi && !guideExplanation && !aiExplanation && (
             <p className="text-slate-400">
               {trophy.requirement || "No se encontró guía verificada adicional para este trofeo."}
             </p>
           )}
+
           {trophy.detailUrl && (
-            <div className="pt-1">
+            <div className="pt-0.5">
               <a
                 href={trophy.detailUrl}
                 target="_blank"
@@ -965,20 +1055,18 @@ export default function TrophiesSection({
   };
 
   const handleManualSearchTrophiesAi = async () => {
-    if (updatingMissing || searchingIcons || loading) return;
-    const isProtected = Boolean(data?.manual_override || data?.auto_locked || game?.manual_json_override);
-    if (isProtected && allTrophiesList.length > 0) {
-      notifyAppEvent("Los trofeos de este juego están bloqueados frente a cambios automáticos.", "info");
+    if (updatingMissing || searchingIcons || loading || fichaLocked) return;
+    if (!aiReady) {
+      notifyAppEvent("Configura primero una API Key de IA en Configuración para ampliar con IA.", "warn");
+      onOpenSettings?.();
       return;
     }
 
     setUpdatingMissing(true);
     setLoadError(null);
-    const haveCount = allTrophiesList.length;
 
     try {
-      const res = await getOrFetchGameTrophies(game, "missing_only", {
-        manualAi: true,
+      const { updatedData, addedCount, expandedCount } = await completeAndExpandTrophiesWithAi(game, data, {
         onPartialData: (partial) => {
           if (partial?.trophies?.length) {
             setData(partial);
@@ -986,28 +1074,28 @@ export default function TrophiesSection({
         },
       });
 
-      if (res?.trophies?.length) {
-        let currentRes = res;
-        setData(currentRes);
-        const addedCount = Math.max(0, currentRes.trophies.length - haveCount);
-        if (!currentRes.iconsResolved && currentRes.trophies.some((t) => !t.iconUrl && !t.iconLocked)) {
-          const withIcons = await enrichCachedTrophiesIconsInBackground(game, currentRes);
-          if (withIcons) {
-            currentRes = withIcons;
-            setData(currentRes);
-          }
+      if (updatedData?.trophies?.length) {
+        setData(updatedData);
+        if (addedCount > 0 && expandedCount > 0) {
+          notifyAppEvent(
+            `Completados +${addedCount} trofeos y ampliadas ${expandedCount} explicaciones «Cómo lograrlo» con IA (conservando la guía).`,
+            "ok",
+          );
+        } else if (expandedCount > 0) {
+          notifyAppEvent(
+            `Ampliadas con IA ${expandedCount} explicaciones de «Cómo lograrlo» (indicando Parte de Guía y Ampliación IA).`,
+            "ok",
+          );
+        } else if (addedCount > 0) {
+          notifyAppEvent(`Completados +${addedCount} trofeos (${updatedData.trophies.length} en total).`, "ok");
+        } else {
+          notifyAppEvent("Todos los trofeos cuentan ya con su explicación completa.", "info");
         }
-        notifyAppEvent(
-          addedCount > 0
-            ? `Completados +${addedCount} trofeos (${currentRes.trophies.length} en total).`
-            : "Lista de trofeos verificada.",
-          "ok",
-        );
       } else {
         notifyAppEvent("No se encontraron trofeos oficiales publicados para este título todavía.", "warn");
       }
     } catch (err) {
-      const msg = err?.message || "No se pudo completar la consulta de trofeos.";
+      const msg = err?.message || "No se pudo completar la ampliación de trofeos con IA.";
       setLoadError(msg);
       notifyAppEvent(msg, "err");
     } finally {
@@ -1042,11 +1130,18 @@ export default function TrophiesSection({
     return () => window.removeEventListener("paste", onWindowPaste);
   }, [iconReviewOpen]);
 
-  const handleSingleTrophyAiLookup = async (trophy) => {
-    const res = await fetchAndSaveSingleTrophyHowTo(game, data, trophy);
+  const handleSingleTrophyAiLookup = async (trophy, { expandExistingGuide = false } = {}) => {
+    const res = await fetchAndSaveSingleTrophyHowTo(game, data, trophy, { expandExistingGuide });
     if (res?.updatedData) {
       setData(res.updatedData);
-      notifyAppEvent(`Explicación añadida para «${trophy.name}».`, "ok");
+      notifyAppEvent(
+        expandExistingGuide
+          ? `Ampliación IA añadida a «${trophy.name}» conservando la guía.`
+          : `Explicación añadida para «${trophy.name}».`,
+        "ok",
+      );
+    } else if (expandExistingGuide) {
+      notifyAppEvent(`La explicación actual de «${trophy.name}» ya está completa.`, "info");
     }
   };
 
@@ -1388,13 +1483,13 @@ export default function TrophiesSection({
             </div>
           )}
 
-          {!loading && !isManualProtected && (
+          {!loading && !fichaLocked && (
             <button
               type="button"
               data-testid="trophies-manual-ai-button"
               disabled={updatingMissing || searchingIcons}
               onClick={handleManualSearchTrophiesAi}
-              title="Buscar o completar manualmente los trofeos faltantes usando IA"
+              title="Completar trofeos y ampliar «Cómo lograrlo» con IA (conservando intacta la parte de guía)"
               className="inline-flex items-center gap-1.5 rounded-full border border-fuchsia-400/40 bg-fuchsia-500/10 px-3 py-1 text-xs font-semibold text-fuchsia-200 hover:bg-fuchsia-500/20 transition-colors disabled:opacity-55"
             >
               {updatingMissing ? (
@@ -1623,9 +1718,9 @@ export default function TrophiesSection({
                           trophy={t}
                           completed={completedSet.has(t.id)}
                           sourceLabel="guía verificada"
-                          aiAvailable={aiReady && !isManualProtected}
+                          aiAvailable={aiReady && !fichaLocked}
                           onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
-                          onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
+                          onRequestSingleAiHowTo={!fichaLocked ? handleSingleTrophyAiLookup : null}
                           onDirectIconDrop={fichaLocked ? null : handleDirectCardIconDrop}
                           onOpenQuickIconEditor={fichaLocked ? null : handleOpenQuickSingleIconEditor}
                         />
@@ -1686,9 +1781,9 @@ export default function TrophiesSection({
                                     trophy={t}
                                     completed={completedSet.has(t.id)}
                                     sourceLabel="guía verificada"
-                                    aiAvailable={aiReady && !isManualProtected}
+                                    aiAvailable={aiReady && !fichaLocked}
                                     onToggleDone={(tr) => onToggleTrophyItem(tr, allTrophiesList)}
-                                    onRequestSingleAiHowTo={!isManualProtected ? handleSingleTrophyAiLookup : null}
+                                    onRequestSingleAiHowTo={!fichaLocked ? handleSingleTrophyAiLookup : null}
                                     onDirectIconDrop={fichaLocked ? null : handleDirectCardIconDrop}
                                     onOpenQuickIconEditor={fichaLocked ? null : handleOpenQuickSingleIconEditor}
                                   />
@@ -1895,14 +1990,15 @@ export default function TrophiesSection({
 
           {currentReviewItem && (
             <div className="mt-3 space-y-4">
-              {/* Indicador interno exclusivo de esta ventana emergente si el icono ya estaba bloqueado manualmente */}
+              {/* Indicador interno exclusivo de esta ventana emergente en ROJO con CANDADO cuando el icono está bloqueado */}
               {currentReviewItem.isLocked && (
                 <div
                   data-testid="modal-internal-lock-status"
-                  className="rounded-xl border border-cyan-400/35 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200 flex items-center justify-between gap-2"
+                  className="rounded-xl border border-rose-500/60 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200 shadow-[0_0_16px_rgba(244,63,94,0.18)] flex items-center gap-2.5"
                 >
-                  <span>
-                    Estado interno: <strong>Icono bloqueado frente a cambios automáticos</strong> (solo cambiará si aceptas o sueltas otro aquí).
+                  <Lock className="h-4 w-4 shrink-0 text-rose-400" />
+                  <span className="leading-relaxed">
+                    Estado interno: <strong className="text-rose-100">Icono bloqueado frente a cambios automáticos</strong> (solo cambiará si aceptas o sueltas otro aquí).
                   </span>
                 </div>
               )}

@@ -551,7 +551,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-                  {/* Botón JUGANDO: en móvil solo icono del mando; descarga guías PDF y almacena trofeos en local */}
+                  {/* Botón JUGANDO: solo icono en reposo; en PC se expande suavemente con el texto al pasar el ratón por encima */}
                   <button
                     type="button"
                     data-testid="playing-toggle-button"
@@ -560,11 +560,12 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                     aria-label={playingRecord ? "Quitar de Jugando" : "Marcar como Jugando"}
                     title={
                       playingRecord
-                        ? "En Jugando: guías PDF y trofeos guardados en local (clic para quitar; los PDFs se borran tras 7 días)"
+                        ? "En Jugando: guías PDF y trofeos guardados en local (clic para quitar)"
                         : "Añadir a Jugando: descarga las guías PDF y guarda los trofeos en local"
                     }
                     className={cn(
-                      "flex items-center justify-center gap-2 rounded-full border p-2.5 sm:px-4 sm:py-2 text-sm font-semibold transition-colors disabled:opacity-75",
+                      "group/play flex items-center justify-center rounded-full border p-2.5 sm:hover:px-4 sm:hover:py-2 text-sm font-semibold transition-all duration-300 ease-out disabled:opacity-75",
+                      pinningProgress && "sm:px-4 sm:py-2",
                       playingRecord
                         ? "border-emerald-400/65 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
                         : "border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15",
@@ -572,20 +573,22 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                   >
                     {pinningProgress ? (
                       <>
-                        <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
-                        <span className="hidden sm:inline text-xs">
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-300" />
+                        <span className="hidden sm:inline ml-2 text-xs whitespace-nowrap">
                           Descargando ({pinningProgress.done}/{pinningProgress.total})…
                         </span>
                       </>
                     ) : (
                       <>
-                        <Gamepad2 className={cn("h-4 w-4", playingRecord ? "text-emerald-300" : "")} />
-                        <span className="hidden sm:inline">Jugando</span>
+                        <Gamepad2 className={cn("h-4 w-4 shrink-0", playingRecord ? "text-emerald-300" : "")} />
+                        <span className="hidden sm:inline-block max-w-0 overflow-hidden whitespace-nowrap opacity-0 transition-all duration-300 ease-out sm:group-hover/play:ml-2 sm:group-hover/play:max-w-[96px] sm:group-hover/play:opacity-100">
+                          Jugando
+                        </span>
                       </>
                     )}
                   </button>
 
-                  {/* Botón FAVORITO: en móvil solo corazón; añade a Favoritos al instante sin descargar guías PDF */}
+                  {/* Botón FAVORITO: solo icono en reposo; en PC se expande suavemente con el texto al pasar el ratón por encima */}
                   <button
                     type="button"
                     data-testid="favorite-toggle-button"
@@ -597,17 +600,19 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                         : "Añadir a Favoritos (sin descargar guías PDF)"
                     }
                     className={cn(
-                      "flex items-center justify-center gap-2 rounded-full border p-2.5 sm:px-4 sm:py-2 text-sm font-semibold transition-colors",
+                      "group/fav flex items-center justify-center rounded-full border p-2.5 sm:hover:px-4 sm:hover:py-2 text-sm font-semibold transition-all duration-300 ease-out",
                       favoriteRecord
                         ? "border-pink-400/60 bg-pink-500/20 text-pink-200 hover:bg-pink-500/30"
                         : "border-pink-500/40 text-pink-300 hover:bg-pink-500/15",
                     )}
                   >
-                    <Heart className={cn("h-4 w-4", favoriteRecord ? "fill-pink-400 text-pink-400" : "")} />
-                    <span className="hidden sm:inline">{favoriteRecord ? "Favorito" : "Favorito"}</span>
+                    <Heart className={cn("h-4 w-4 shrink-0", favoriteRecord ? "fill-pink-400 text-pink-400" : "")} />
+                    <span className="hidden sm:inline-block max-w-0 overflow-hidden whitespace-nowrap opacity-0 transition-all duration-300 ease-out sm:group-hover/fav:ml-2 sm:group-hover/fav:max-w-[96px] sm:group-hover/fav:opacity-100">
+                      Favorito
+                    </span>
                   </button>
 
-                  {/* Botón CANDADO DE BLOQUEO INTEGRAL DE LA FICHA */}
+                  {/* Botón CANDADO DE BLOQUEO INTEGRAL DE LA FICHA: solo icono en reposo; en PC se expande suavemente con el texto al pasar el ratón */}
                   <button
                     type="button"
                     data-testid="ficha-lock-toggle-button"
@@ -619,18 +624,18 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                         : "Bloquear ficha para impedir cambios en portada, puntuaciones, horas, vídeo, imágenes y trofeos"
                     }
                     className={cn(
-                      "flex items-center justify-center gap-1.5 rounded-full border p-2.5 sm:px-3.5 sm:py-2 text-sm font-semibold transition-colors",
+                      "group/lock flex items-center justify-center rounded-full border p-2.5 sm:hover:px-4 sm:hover:py-2 text-sm font-semibold transition-all duration-300 ease-out",
                       isFichaLocked
                         ? "border-amber-400/70 bg-amber-500/20 text-amber-200 shadow-[0_0_16px_rgba(251,191,36,0.22)] hover:bg-amber-500/30"
                         : "border-cyan-500/35 text-slate-300 hover:border-amber-400/55 hover:text-amber-200 hover:bg-amber-500/10",
                     )}
                   >
                     {isFichaLocked ? (
-                      <Lock className="h-4 w-4 text-amber-300" />
+                      <Lock className="h-4 w-4 shrink-0 text-amber-300" />
                     ) : (
-                      <LockOpen className="h-4 w-4 text-slate-300" />
+                      <LockOpen className="h-4 w-4 shrink-0 text-slate-300" />
                     )}
-                    <span className="hidden xl:inline text-xs">
+                    <span className="hidden sm:inline-block max-w-0 overflow-hidden whitespace-nowrap opacity-0 transition-all duration-300 ease-out sm:group-hover/lock:ml-2 sm:group-hover/lock:max-w-[110px] sm:group-hover/lock:opacity-100">
                       {isFichaLocked ? "Bloqueada" : "Bloquear"}
                     </span>
                   </button>
@@ -870,6 +875,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
       <HltbDeck
         hltb={game.hltb}
+        hltbId={game.hltb_id || game.hltb?.hltbId || null}
         gameTitle={game.title}
         loading={extrasBusy}
         customQuery={game.custom_hltb_query || null}

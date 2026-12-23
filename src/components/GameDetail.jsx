@@ -50,6 +50,7 @@ import GuideSearchBox from "./GuideSearchBox";
 import TrophiesSection from "./TrophiesSection";
 import CoverPickerModal from "./CoverPickerModal";
 import AiCompletionModal from "./AiCompletionModal";
+import JsonBypassConfirmDialog from "./JsonBypassConfirmDialog";
 import { hasGeminiApiKey } from "../lib/geminiAi";
 import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
@@ -71,6 +72,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const [trophiesSnapshot, setTrophiesSnapshot] = useState(null);
   const [aiModalState, setAiModalState] = useState({ open: false, mode: "trophies" });
   const [aiTasksRequest, setAiTasksRequest] = useState(null);
+  const [fichaBypassPrompt, setFichaBypassPrompt] = useState(null);
   const refreshMenuRef = useRef(null);
   const [loadingExtras, setLoadingExtras] = useState(false);
   const [refreshError, setRefreshError] = useState(null);
@@ -112,6 +114,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setTrophiesSnapshot(null);
     setAiModalState({ open: false, mode: "trophies" });
     setAiTasksRequest(null);
+    setFichaBypassPrompt(null);
 
     getFavorite(picked.url)
       .then((fav) => setFavoriteRecord(fav || null))
@@ -381,8 +384,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setAiModalState({ open: true, mode });
   };
 
-  const handleConfirmAiModalTasks = async (selectedOpts) => {
+  const handleConfirmAiModalTasks = async (selectedOpts, bypassInfo = {}) => {
     if (!game || game.ficha_locked) return;
+    const bypassMap = bypassInfo?.bypassMap || {};
     const needsAi = Boolean(
       selectedOpts.metadata ||
         selectedOpts.platinumSpecs ||
@@ -399,7 +403,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
     setAiModalState({ open: false, mode: "trophies" });
 
-    // 1) Despachar tareas seleccionadas de Trofeos (si marcó alguna)
+    // 1) Despachar tareas seleccionadas de Trofeos (con su mapa puntual de salto de protección JSON)
     const hasAnyTrophyTask = Boolean(
       checkTrophies &&
         (selectedOpts.platinumSpecs ||
@@ -411,6 +415,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     if (hasAnyTrophyTask) {
       setAiTasksRequest({
         reqId: Date.now(),
+        bypassMap,
         tasks: {
           platinumSpecs: Boolean(selectedOpts.platinumSpecs),
           missingTrophies: Boolean(selectedOpts.missingTrophies),
@@ -421,26 +426,47 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
       });
     }
 
-    // 2) Ejecutar apartados seleccionados de la Ficha General (respetando campos protegidos por JSON)
-    const fichaSectionsToRun = [];
-    if (selectedOpts.metadata) fichaSectionsToRun.push("metadata");
-    if (selectedOpts.scores) fichaSectionsToRun.push("scores");
-    if (selectedOpts.media) fichaSectionsToRun.push("screenshots", "video");
+    // 2) Ejecutar apartados seleccionados de la Ficha General (aplicando salto puntual solo donde el usuario lo autorizó)
+    const normalSections = [];
+    const bypassedSections = [];
 
-    if (fichaSectionsToRun.length > 0) {
+    if (selectedOpts.metadata) {
+      (bypassMap.metadata ? bypassedSections : normalSections).push("metadata");
+    }
+    if (selectedOpts.scores) {
+      (bypassMap.scores ? bypassedSections : normalSections).push("scores");
+    }
+    if (selectedOpts.media) {
+      (bypassMap.media ? bypassedSections : normalSections).push("screenshots", "video");
+    }
+
+    if (normalSections.length > 0 || bypassedSections.length > 0) {
       setRefreshing(true);
       setLoadingExtras(true);
       setRefreshError(null);
       try {
-        await enrichGameExtras(
-          game,
-          (updated) => {
-            qc.setQueryData(["game", picked.url], updated);
-          },
-          { sections: fichaSectionsToRun, manualAi: Boolean(selectedOpts.metadata) },
-        );
+        let latestGame = game;
+        if (normalSections.length > 0) {
+          latestGame = await enrichGameExtras(
+            latestGame,
+            (updated) => {
+              latestGame = updated;
+              qc.setQueryData(["game", picked.url], updated);
+            },
+            { sections: normalSections, manualAi: normalSections.includes("metadata"), bypassJsonProtection: false },
+          );
+        }
+        if (bypassedSections.length > 0) {
+          await enrichGameExtras(
+            latestGame,
+            (updated) => {
+              qc.setQueryData(["game", picked.url], updated);
+            },
+            { sections: bypassedSections, manualAi: bypassedSections.includes("metadata"), bypassJsonProtection: true },
+          );
+        }
         if (!hasAnyTrophyTask) {
-          notifyAppEvent("Apartados seleccionados de la ficha completados.", "ok");
+          notifyAppEvent("Apartados seleccionados de la ficha actualizados.", "ok");
         }
       } catch (err) {
         setRefreshError(apiErrorMessage(err));
@@ -448,6 +474,25 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         setLoadingExtras(false);
         setRefreshing(false);
       }
+    }
+  };
+
+  const runDirectSectionRefreshNow = async (sectionKey, { bypassJson = false } = {}) => {
+    setSectionBusy(sectionKey);
+    setRefreshError(null);
+    try {
+      await enrichGameExtras(
+        game,
+        (updated) => {
+          qc.setQueryData(["game", picked.url], updated);
+        },
+        { sections: [sectionKey], manualAi: false, bypassJsonProtection: bypassJson },
+      );
+      notifyAppEvent(`Apartado actualizado correctamente (${sectionKey}).`, "ok");
+    } catch (err) {
+      setRefreshError(apiErrorMessage(err));
+    } finally {
+      setSectionBusy(null);
     }
   };
 
@@ -470,31 +515,26 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
     const jp = game.json_protected_fields || {};
     const isLegacyFull = Boolean(game.manual_json_override && Object.keys(jp).length === 0);
-    if (
-      (sectionKey === "screenshots" && (jp.screenshots || (isLegacyFull && game.screenshots?.length))) ||
-      (sectionKey === "video" && (jp.youtube_embed || (isLegacyFull && game.youtube_embed))) ||
-      (sectionKey === "scores" && ((jp.metacritic_score && jp.hltb) || (isLegacyFull && game.metacritic_score != null && game.hltb)))
-    ) {
-      notifyAppEvent("Este apartado fue actualizado con un JSON y solo puede modificarse con JSON o manualmente.", "info");
+    const sectionLabels = {
+      screenshots: "Imágenes Gameplay",
+      video: "Vídeo Gameplay de YouTube",
+      scores: "Metacritic y Duración HowLongToBeat",
+    };
+    const isSectionJsonProtected =
+      (sectionKey === "screenshots" && Boolean(jp.screenshots || (isLegacyFull && game.screenshots?.length))) ||
+      (sectionKey === "video" && Boolean(jp.youtube_embed || (isLegacyFull && game.youtube_embed))) ||
+      (sectionKey === "scores" && Boolean((jp.metacritic_score || jp.hltb) || (isLegacyFull && (game.metacritic_score != null || game.hltb))));
+
+    if (isSectionJsonProtected) {
+      setFichaBypassPrompt({
+        label: `${sectionLabels[sectionKey] || sectionKey} protegido por JSON`,
+        detail: `Los datos actuales de «${sectionLabels[sectionKey] || sectionKey}» proceden de un archivo JSON. Si confirmas, la app actualizará este apartado ahora de manera puntual.`,
+        onConfirm: () => runDirectSectionRefreshNow(sectionKey, { bypassJson: true }),
+      });
       return;
     }
 
-    setSectionBusy(sectionKey);
-    setRefreshError(null);
-    try {
-      await enrichGameExtras(
-        game,
-        (updated) => {
-          qc.setQueryData(["game", picked.url], updated);
-        },
-        { sections: [sectionKey], manualAi: false },
-      );
-      notifyAppEvent(`Apartado actualizado correctamente (${sectionKey}).`, "ok");
-    } catch (err) {
-      setRefreshError(apiErrorMessage(err));
-    } finally {
-      setSectionBusy(null);
-    }
+    await runDirectSectionRefreshNow(sectionKey, { bypassJson: false });
   };
 
   const refresh = () => {
@@ -937,7 +977,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 loading={extrasBusy}
                 refreshingMetadata={sectionBusy === "metadata"}
                 onManualCompleteAi={
-                  !isFichaLocked && !isMetaJsonLocked
+                  !isFichaLocked
                     ? () => openAiCompletionSelector("metadata")
                     : null
                 }
@@ -969,7 +1009,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             <span className="flex items-center gap-2">
               <SquarePlay className="h-3.5 w-3.5 shrink-0" /> Gameplay en español
             </span>
-            {!isFichaLocked && !isVideoJsonLocked && (
+            {!isFichaLocked && (
               <button
                 type="button"
                 disabled={extrasBusy || sectionBusy === "video"}
@@ -1009,7 +1049,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           title={game.title}
           loading={extrasBusy}
           refreshingSection={sectionBusy === "screenshots"}
-          onManualRefresh={isFichaLocked || isShotsJsonLocked ? null : () => handleSelectiveSectionRefresh("screenshots")}
+          onManualRefresh={isFichaLocked ? null : () => handleSelectiveSectionRefresh("screenshots")}
         />
       </div>
 
@@ -1090,6 +1130,18 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           <PdfViewer item={viewing} gameTitle={game.title} gameUrl={game.url} onClose={() => setViewing(null)} />
         </Suspense>
       )}
+
+      <JsonBypassConfirmDialog
+        open={!isFichaLocked && Boolean(fichaBypassPrompt)}
+        titleLabel={fichaBypassPrompt?.label || "Apartado protegido por JSON"}
+        detailText={fichaBypassPrompt?.detail || ""}
+        onCancel={() => setFichaBypassPrompt(null)}
+        onConfirmBypass={() => {
+          const cb = fichaBypassPrompt?.onConfirm;
+          setFichaBypassPrompt(null);
+          cb?.();
+        }}
+      />
 
       <AiCompletionModal
         open={!isFichaLocked && aiModalState.open}

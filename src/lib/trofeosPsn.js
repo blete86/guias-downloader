@@ -1096,10 +1096,14 @@ export async function fetchTrofeosPsnGuide(
   return null;
 }
 
-export async function resolveSingleTrophyHowToOnDemand(game, trophy, { expandExistingGuide = false } = {}) {
+export async function resolveSingleTrophyHowToOnDemand(
+  game,
+  trophy,
+  { expandExistingGuide = false, bypassJsonProtection = false } = {},
+) {
   if (!game || !trophy?.name) return null;
-  if (trophy.jsonProtectedFields?.howTo) {
-    throw new Error("Este «Cómo lograrlo» fue cargado desde un JSON y está protegido frente a IA (solo editable con JSON o manualmente).");
+  if (!bypassJsonProtection && trophy.jsonProtectedFields?.howTo) {
+    throw new Error("Este «Cómo lograrlo» fue cargado desde un JSON y está protegido frente a IA.");
   }
   const titleVariants = Array.from(
     new Set([game.english_title, cleanGameNameForTrophyLookup(game.title || ""), game.title].filter(Boolean)),
@@ -1208,13 +1212,15 @@ ${newAiText}`
  *  - Conserva SIEMPRE intacto `guideHowTo` ("Parte de Guía") y guarda la ampliación complementaria en `aiHowTo` ("Ampliación IA").
  *  - Informa del progreso en vivo lote a lote y propaga errores reales de red/API si ningún proveedor responde.
  */
-export async function resolveMissingPlatinumSpecs(game, trophiesData, { allowAi = true } = {}) {
+export async function resolveMissingPlatinumSpecs(game, trophiesData, { allowAi = true, bypassJsonProtection = false } = {}) {
   const list = trophiesData?.trophies || [];
   const baseList = list.filter((t) => !t.dlcGroup);
   const currentSpecs = trophiesData?.specs || {};
-  const keptSpecs = Object.fromEntries(
-    Object.entries(currentSpecs).filter(([, v]) => v && String(v).trim() !== "--"),
-  );
+  const keptSpecs = bypassJsonProtection
+    ? {}
+    : Object.fromEntries(
+        Object.entries(currentSpecs).filter(([, v]) => v && String(v).trim() !== "--"),
+      );
 
   const lookupTitle = cleanGameNameForTrophyLookup(game?.title || "") || game?.title || "";
   const titleVariants = Array.from(
@@ -1287,16 +1293,22 @@ export async function resolveMissingPlatinumSpecs(game, trophiesData, { allowAi 
   }
 
   const normalized = normalizeSpecsObject(combinedRaw, baseList.length ? baseList : list, game?.hltb || null);
-  const jsonProtSpecs = trophiesData?.json_protected_specs || {};
-  for (const [sk, isProt] of Object.entries(jsonProtSpecs)) {
-    if (isProt && currentSpecs[sk] && currentSpecs[sk] !== "--") {
-      normalized[sk] = currentSpecs[sk];
+  if (!bypassJsonProtection) {
+    const jsonProtSpecs = trophiesData?.json_protected_specs || {};
+    for (const [sk, isProt] of Object.entries(jsonProtSpecs)) {
+      if (isProt && currentSpecs[sk] && currentSpecs[sk] !== "--") {
+        normalized[sk] = currentSpecs[sk];
+      }
     }
   }
   return normalized;
 }
 
-export async function detectMismatchedTrophyNamesWithAi(game, trophiesData) {
+export async function detectMismatchedTrophyNamesWithAi(
+  game,
+  trophiesData,
+  { bypassJsonProtection = false } = {},
+) {
   if (!game || !trophiesData?.trophies?.length || !hasGeminiApiKey()) {
     return [];
   }
@@ -1322,7 +1334,14 @@ export async function detectMismatchedTrophyNamesWithAi(game, trophiesData) {
     officialRef = [];
   }
 
-  const candidatesToVerify = list.filter((t) => !t.nameLocked && !t.jsonProtectedFields?.name);
+  const candidatesToVerify = list.filter((t) => {
+    if (bypassJsonProtection) {
+      // Si se salta puntualmente la protección JSON, revisar también los nombres de JSON (respetando solo nombres editados a mano sin marca JSON)
+      const onlyHumanEdited = Boolean(t.nameLocked && !t.jsonProtectedFields?.name && !trophiesData?.manual_override);
+      return !onlyHumanEdited;
+    }
+    return !t.nameLocked && !t.jsonProtectedFields?.name;
+  });
   if (!candidatesToVerify.length) return [];
 
   const suggestions = [];
@@ -1376,7 +1395,7 @@ export async function detectMismatchedTrophyNamesWithAi(game, trophiesData) {
 export async function expandAllTrophiesHowToWithAi(
   game,
   trophiesData,
-  { onPartialData = null, onProgress = null, skipSpecs = false } = {},
+  { onPartialData = null, onProgress = null, skipSpecs = false, bypassJsonProtection = false } = {},
 ) {
   if (!game || !trophiesData?.trophies?.length || !hasGeminiApiKey()) {
     return { updatedData: trophiesData, expandedCount: 0 };
@@ -1445,10 +1464,12 @@ export async function expandAllTrophiesHowToWithAi(
   //    - Si tiene `guideHowTo` pero no tiene `aiHowTo` -> ampliar con IA para tener Guía + IA!
   //    - Si aún no fue ampliado expresamente (`!t.aiExpandedExplicitly`) -> ampliar con IA!
   const candidatesToExpand = workingList.filter((t, idx) => {
-    // REGLA ESTRICTA: Si el texto howTo de este trofeo fue actualizado mediante JSON, NO modificarlo jamás con IA!
-    if (t.jsonProtectedFields?.howTo) return false;
-    if (trophiesData.manual_override && (t.guideHowTo || t.howTo)) return false;
+    if (!bypassJsonProtection) {
+      if (t.jsonProtectedFields?.howTo) return false;
+      if (trophiesData.manual_override && (t.guideHowTo || t.howTo)) return false;
+    }
     if (t.grade === "platinum" && idx === 0 && (t.guideHowTo || t.aiHowTo || t.requirement)) return false;
+    if (bypassJsonProtection) return true;
     if (t.guideHowTo && !t.aiHowTo) return true;
     if (!t.aiHowTo) return true;
     if (!t.aiExpandedExplicitly) return true;
@@ -2554,13 +2575,13 @@ export async function fetchAllCandidatePsnIconsPool(game, trophiesData, { custom
 export async function resolvePlayStationTrophyIconsWithReview(
   game,
   trophiesData,
-  { interactiveReview = false, customSourceUrl = "" } = {},
+  { interactiveReview = false, customSourceUrl = "", bypassJsonProtection = false } = {},
 ) {
   if (!trophiesData?.trophies?.length) {
     return { updatedData: null, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
   }
   const currentList = trophiesData.trophies;
-  if (!customSourceUrl && currentList.every((t) => Boolean(t.iconUrl))) {
+  if (!customSourceUrl && !bypassJsonProtection && currentList.every((t) => Boolean(t.iconUrl))) {
     return { updatedData: trophiesData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
   }
 
@@ -2574,7 +2595,8 @@ export async function resolvePlayStationTrophyIconsWithReview(
   const autoThreshold = interactiveReview ? 0.91 : 0.88;
 
   const updatedTrophies = currentList.map((t, idx) => {
-    if (t.iconLocked || t.iconUrl || !pool.length) return t;
+    const isHumanOnlyIcon = Boolean(t.iconLocked && !t.jsonProtectedFields?.iconUrl && !trophiesData?.manual_override);
+    if (!pool.length || isHumanOnlyIcon || (!bypassJsonProtection && (t.iconLocked || t.iconUrl))) return t;
 
     let bestCand = null;
     let bestScore = 0;
@@ -2682,9 +2704,10 @@ export async function resolvePlayStationTrophyIconsWithReview(
   };
 }
 
-export async function resolvePlayStationTrophyIconsInBackground(game, trophiesData) {
+export async function resolvePlayStationTrophyIconsInBackground(game, trophiesData, { bypassJsonProtection = false } = {}) {
   const { updatedData, autoMatchedCount } = await resolvePlayStationTrophyIconsWithReview(game, trophiesData, {
     interactiveReview: false,
+    bypassJsonProtection,
   });
   return autoMatchedCount > 0 ? updatedData : null;
 }

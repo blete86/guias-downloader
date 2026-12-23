@@ -40,6 +40,7 @@ import {
 } from "../lib/api";
 import { buildIconExtractionAiTemplate, prepareManualGamesJsonPreview } from "../lib/manualGameImporter";
 import JsonImportPreviewModal from "./JsonImportPreviewModal";
+import JsonBypassConfirmDialog from "./JsonBypassConfirmDialog";
 import { getManualAiOnlyMode, hasGeminiApiKey } from "../lib/geminiAi";
 import { notifyAppEvent } from "../lib/appLogger";
 import SafeCoverImage from "./SafeCoverImage";
@@ -559,7 +560,7 @@ function TrophyItemCard({
               </>
             )}
           </button>
-        ) : aiAvailable && onRequestSingleAiHowTo && !trophy.jsonProtectedFields?.howTo ? (
+        ) : aiAvailable && onRequestSingleAiHowTo ? (
           <button
             type="button"
             onClick={() => handleAskSingleAi(false)}
@@ -586,7 +587,7 @@ function TrophyItemCard({
               Cómo conseguir este trofeo
             </p>
             <div className="flex items-center gap-2">
-              {aiAvailable && onRequestSingleAiHowTo && !askingSingleAi && trophy.grade !== "platinum" && !trophy.jsonProtectedFields?.howTo && !(isJsonListProtected && Boolean(guideExplanation)) && (
+              {aiAvailable && onRequestSingleAiHowTo && !askingSingleAi && trophy.grade !== "platinum" && (
                 <button
                   type="button"
                   data-testid="expand-single-guide-with-ai-btn"
@@ -749,6 +750,7 @@ export default function TrophiesSection({
   const [nameSuggestionsQueue, setNameSuggestionsQueue] = useState([]);
   const [nameDecisions, setNameDecisions] = useState({});
   const [savingNameFixes, setSavingNameFixes] = useState(false);
+  const [trophyBypassPrompt, setTrophyBypassPrompt] = useState(null);
 
   const aiReady = hasGeminiApiKey();
 
@@ -764,6 +766,7 @@ export default function TrophiesSection({
       setOption2Open(false);
       setIconReviewOpen(false);
       setNameReviewOpen(false);
+      setTrophyBypassPrompt(null);
     }
   }, [fichaLocked]);
 
@@ -913,24 +916,41 @@ export default function TrophiesSection({
     setIconReviewOpen(true);
   };
 
-  const handleManualIconsOnly = async (explicitSourceUrl = "") => {
+  const handleManualIconsOnly = async (explicitSourceUrl = "", { bypassJson = false } = {}) => {
     setIconsMenuOpen(false);
     if (searchingIcons || updatingMissing || loading || !allTrophiesList.length) return;
     const cleanExplicit = typeof explicitSourceUrl === "string" ? explicitSourceUrl.trim() : "";
+
+    const missingUnlocked = allTrophiesList.filter(
+      (t) => !t.iconUrl && !t.iconLocked && !t.jsonProtectedFields?.iconUrl,
+    ).length;
+    const hasJsonIcons = Boolean(
+      data?.manual_override || allTrophiesList.some((t) => Boolean(t.iconUrl && t.jsonProtectedFields?.iconUrl)),
+    );
+
+    if (!bypassJson && missingUnlocked === 0 && hasJsonIcons && !cleanExplicit) {
+      setTrophyBypassPrompt({
+        label: "Iconos de trofeos protegidos por JSON",
+        detail:
+          "Los iconos actuales de esta ficha proceden de un archivo JSON y están protegidos. Puedes saltarte la protección puntualmente para volver a buscarlos/emparejarlos ahora.",
+        onConfirm: () => handleManualIconsOnly(cleanExplicit, { bypassJson: true }),
+      });
+      return;
+    }
+
     setSearchingIcons(true);
     if (cleanExplicit) setLoadingCustomSource(true);
     setLoadError(null);
 
     try {
-      const missingBefore = allTrophiesList.filter((t) => !t.iconUrl && !t.iconLocked).length;
-      if (missingBefore === 0 && !cleanExplicit) {
-        // Si ya están todos pero el usuario abrió el asistente desde el menú, abrir el primer trofeo para edición manual
+      if (!bypassJson && missingUnlocked === 0 && !cleanExplicit) {
         handleOpenQuickSingleIconEditor(allTrophiesList[0]);
         return;
       }
 
       const reviewRes = await reviewMissingTrophyIconsInteractive(game, data, {
         customSourceUrl: cleanExplicit,
+        bypassJsonProtection: bypassJson,
       });
       const latestData = reviewRes.updatedData || data;
       setData(latestData);
@@ -1092,7 +1112,7 @@ export default function TrophiesSection({
     );
   };
 
-  const executeSelectedTrophyAiTasks = async (tasksObj) => {
+  const executeSelectedTrophyAiTasks = async (tasksObj, bypassMap = {}) => {
     if (updatingMissing || searchingIcons || fichaLocked) return;
     const needsAiKey = Boolean(
       tasksObj?.platinumSpecs || tasksObj?.missingTrophies || tasksObj?.expandHowTo || tasksObj?.verifyNames,
@@ -1111,7 +1131,7 @@ export default function TrophiesSection({
       !tasksObj?.expandHowTo &&
       !tasksObj?.verifyNames
     ) {
-      await handleManualIconsOnly("");
+      await handleManualIconsOnly("", { bypassJson: Boolean(bypassMap?.icons) });
       return;
     }
 
@@ -1129,6 +1149,7 @@ export default function TrophiesSection({
         nameSuggestions = [],
       } = await completeAndExpandTrophiesWithAi(game, data, {
         tasks: tasksObj,
+        bypassJsonProtection: bypassMap,
         onProgress: (prog) => setAiExpandProgress(prog),
         onPartialData: (partial) => {
           if (partial?.trophies?.length) {
@@ -1237,7 +1258,7 @@ export default function TrophiesSection({
 
   useEffect(() => {
     if (aiTasksRequest?.reqId && aiTasksRequest?.tasks) {
-      executeSelectedTrophyAiTasks(aiTasksRequest.tasks);
+      executeSelectedTrophyAiTasks(aiTasksRequest.tasks, aiTasksRequest.bypassMap || {});
     }
   }, [aiTasksRequest?.reqId]);
 
@@ -1262,8 +1283,11 @@ export default function TrophiesSection({
     return () => window.removeEventListener("paste", onWindowPaste);
   }, [iconReviewOpen]);
 
-  const handleSingleTrophyAiLookup = async (trophy, { expandExistingGuide = false } = {}) => {
-    const res = await fetchAndSaveSingleTrophyHowTo(game, data, trophy, { expandExistingGuide });
+  const runSingleTrophyAiLookupNow = async (trophy, { expandExistingGuide = false, bypassJson = false } = {}) => {
+    const res = await fetchAndSaveSingleTrophyHowTo(game, data, trophy, {
+      expandExistingGuide,
+      bypassJsonProtection: bypassJson,
+    });
     if (res?.updatedData) {
       setData(res.updatedData);
       notifyAppEvent(
@@ -1275,6 +1299,31 @@ export default function TrophiesSection({
     } else if (expandExistingGuide) {
       notifyAppEvent(`La explicación actual de «${trophy.name}» ya está completa.`, "info");
     }
+  };
+
+  const handleSingleTrophyAiLookup = async (trophy, { expandExistingGuide = false } = {}) => {
+    const isProtectedByJson = Boolean(
+      trophy?.jsonProtectedFields?.howTo ||
+        (data?.manual_override && Boolean(trophy?.guideHowTo || trophy?.howTo)),
+    );
+    if (isProtectedByJson) {
+      return new Promise((resolve) => {
+        setTrophyBypassPrompt({
+          label: `Trofeo «${trophy.name}» protegido por JSON`,
+          detail:
+            "La explicación actual de este trofeo se cargó desde un archivo JSON. Si confirmas el salto puntual, la IA añadirá una ampliación complementaria sin borrar el texto de la guía.",
+          onConfirm: async () => {
+            try {
+              await runSingleTrophyAiLookupNow(trophy, { expandExistingGuide, bypassJson: true });
+            } finally {
+              resolve();
+            }
+          },
+          onCancel: () => resolve(),
+        });
+      });
+    }
+    await runSingleTrophyAiLookupNow(trophy, { expandExistingGuide, bypassJson: false });
   };
 
   const currentReviewItem = iconReviewQueue[iconReviewStep] || null;
@@ -2644,6 +2693,22 @@ export default function TrophiesSection({
           </div>
         </DialogContent>
       </Dialog>
+
+      <JsonBypassConfirmDialog
+        open={!fichaLocked && Boolean(trophyBypassPrompt)}
+        titleLabel={trophyBypassPrompt?.label || "Dato protegido por JSON"}
+        detailText={trophyBypassPrompt?.detail || ""}
+        onCancel={() => {
+          const cancelCb = trophyBypassPrompt?.onCancel;
+          setTrophyBypassPrompt(null);
+          cancelCb?.();
+        }}
+        onConfirmBypass={() => {
+          const confirmCb = trophyBypassPrompt?.onConfirm;
+          setTrophyBypassPrompt(null);
+          confirmCb?.();
+        }}
+      />
 
       <JsonImportPreviewModal
         open={!fichaLocked && Boolean(option1PreviewDrafts?.length)}

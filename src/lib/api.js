@@ -740,7 +740,7 @@ export async function getGame(url, refresh = false, fallbackName = "") {
  *  - Si `sections` es un array explícito (ej. `["screenshots"]`, `["video"]`, `["metadata"]`, `["scores"]`, `["all"]`) lanzado
  *    por clic manual del usuario: ejecuta ÚNICAMENTE esos apartados solicitados sin tocar los demás!
  */
-export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = null, manualAi = false } = {}) {
+export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = null, manualAi = false, bypassJsonProtection = false } = {}) {
   if (!baseGame || !baseGame.url || baseGame.ficha_locked) return baseGame;
   const title = baseGame.title || baseGame.slug.replace(/-/g, " ");
   const releaseText = baseGame.release || "";
@@ -752,7 +752,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
   const jp = current.json_protected_fields || {};
   const isLegacyFullJson = Boolean(current.manual_json_override && Object.keys(jp).length === 0);
   const isJsonLockedField = (fieldKey, hasNonEmptyVal) =>
-    Boolean(jp[fieldKey] || (isLegacyFullJson && hasNonEmptyVal));
+    !bypassJsonProtection && Boolean(jp[fieldKey] || (isLegacyFullJson && hasNonEmptyVal));
 
   const isExplicitManual = Array.isArray(sections) && sections.length > 0;
   const wantAllExplicit = isExplicitManual && sections.includes("all");
@@ -855,9 +855,15 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
           }
           await Promise.allSettled([
             runMetadata
-              ? resolveMissingGameMetadata(current, wdInfo, {
-                  allowAi: allowAiForMetadata && (!current.attempted_sections?.metadata_ai || manualAi || wantAllExplicit),
-                })
+              ? resolveMissingGameMetadata(
+                  bypassJsonProtection && isExplicitManual
+                    ? { ...current, platform: "", developer: "", publisher: "", release: "" }
+                    : current,
+                  wdInfo,
+                  {
+                    allowAi: allowAiForMetadata && (!current.attempted_sections?.metadata_ai || manualAi || wantAllExplicit || bypassJsonProtection),
+                  },
+                )
                   .then((metaFields) => {
                     markAttempted("metadata", "done");
                     if (allowAiForMetadata) markAttempted("metadata_ai", "done");
@@ -1210,7 +1216,7 @@ async function persistTrophyAttemptLockOnGame(gameUrl, statusValue) {
 export async function getOrFetchGameTrophies(
   game,
   modeOrBool = "cached",
-  { onPartialData = null, manualAi = false } = {},
+  { onPartialData = null, manualAi = false, bypassJsonProtection = false } = {},
 ) {
   if (!game?.url) return null;
   if (!shouldCheckTrophiesForGame(game) && !game.custom_trophies_query) return null;
@@ -1224,7 +1230,7 @@ export async function getOrFetchGameTrophies(
   if (game?.ficha_locked) {
     return cachedData;
   }
-  const isManualTrophyList = Boolean(cachedData?.manual_override || cachedData?.auto_locked || game?.manual_json_override);
+  const isManualTrophyList = !bypassJsonProtection && Boolean(cachedData?.manual_override || cachedData?.auto_locked || game?.manual_json_override);
   if (mode === "cached" && cachedData && hasIncompletePlatinumSpecs(cachedData.specs)) {
     try {
       const healedSpecs = await resolveMissingPlatinumSpecs(game, cachedData, {
@@ -1370,7 +1376,7 @@ export async function fetchAndSaveSingleTrophyHowTo(
   game,
   currentTrophiesData,
   trophy,
-  { expandExistingGuide = false } = {},
+  { expandExistingGuide = false, bypassJsonProtection = false } = {},
 ) {
   if (!game?.url || !trophy?.id || game?.ficha_locked) return null;
   const freshRec = await getCachedTrophies(game.url).catch(() => null);
@@ -1378,7 +1384,7 @@ export async function fetchAndSaveSingleTrophyHowTo(
   if (!baseData?.trophies?.length) return null;
 
   const currentTr = baseData.trophies.find((t) => t.id === trophy.id) || trophy;
-  const res = await resolveSingleTrophyHowToOnDemand(game, currentTr, { expandExistingGuide });
+  const res = await resolveSingleTrophyHowToOnDemand(game, currentTr, { expandExistingGuide, bypassJsonProtection });
   if (!res || (!res.howTo && !res.aiHowTo)) return null;
 
   const nextTrophies = baseData.trophies.map((t) => {
@@ -1430,6 +1436,7 @@ export async function completeAndExpandTrophiesWithAi(
   {
     onPartialData = null,
     onProgress = null,
+    bypassJsonProtection = false,
     tasks = {
       platinumSpecs: true,
       missingTrophies: true,
@@ -1443,10 +1450,17 @@ export async function completeAndExpandTrophiesWithAi(
     return { updatedData: currentTrophiesData, addedCount: 0, expandedCount: 0, specsFilled: false, iconsAddedCount: 0, nameSuggestions: [] };
   }
 
+  const bpObj = typeof bypassJsonProtection === "object" && bypassJsonProtection !== null ? bypassJsonProtection : null;
+  const bpList = bpObj ? Boolean(bpObj.missingTrophies) : Boolean(bypassJsonProtection);
+  const bpSpecs = bpObj ? Boolean(bpObj.platinumSpecs) : Boolean(bypassJsonProtection);
+  const bpHowTo = bpObj ? Boolean(bpObj.expandHowTo) : Boolean(bypassJsonProtection);
+  const bpIcons = bpObj ? Boolean(bpObj.icons) : Boolean(bypassJsonProtection);
+  const bpNames = bpObj ? Boolean(bpObj.verifyNames) : Boolean(bypassJsonProtection);
+
   const freshRec = await getCachedTrophies(game.url).catch(() => null);
   let baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
   const initialCount = baseData?.trophies?.length || 0;
-  const isJsonTrophyList = Boolean(baseData?.manual_override || game?.manual_json_override);
+  const rawIsJsonTrophyList = Boolean(baseData?.manual_override || game?.manual_json_override);
   const isAutoLockedList = Boolean(baseData?.auto_locked);
 
   let specsUpdatedNow = false;
@@ -1455,12 +1469,13 @@ export async function completeAndExpandTrophiesWithAi(
   let nameSuggestions = [];
 
   // 1) Buscar / completar lista de trofeos faltantes (SOLO si el usuario lo marcó Y la lista NO procede de un JSON manual ni está auto-bloqueada)
-  if (tasks.missingTrophies && (!baseData?.trophies?.length || (!isJsonTrophyList && !isAutoLockedList))) {
+  if (tasks.missingTrophies && (!baseData?.trophies?.length || ((!rawIsJsonTrophyList || bpList) && !isAutoLockedList))) {
     const expectedCount = Number(baseData?.expectedTotalTrophies) || 0;
     const needsMoreTrophies = !baseData?.trophies?.length || expectedCount > baseData.trophies.length;
     if (needsMoreTrophies) {
       const fetched = await getOrFetchGameTrophies(game, "missing_only", {
         manualAi: true,
+        bypassJsonProtection: bpList,
         onPartialData: (partial) => {
           if (partial?.trophies?.length) {
             onPartialData?.(partial);
@@ -1483,12 +1498,13 @@ export async function completeAndExpandTrophiesWithAi(
   if (tasks.platinumSpecs) {
     const jsonSpecsProt = baseData.json_protected_specs || {};
     const allSpecsFromJson =
-      isJsonTrophyList &&
+      !bpSpecs &&
+      rawIsJsonTrophyList &&
       !hasIncompletePlatinumSpecs(baseData.specs) &&
       Object.keys(jsonSpecsProt).length >= 6;
 
     if (!allSpecsFromJson) {
-      const completedSpecs = await resolveMissingPlatinumSpecs(game, baseData, { allowAi: true });
+      const completedSpecs = await resolveMissingPlatinumSpecs(game, baseData, { allowAi: true, bypassJsonProtection: bpSpecs });
       baseData = { ...baseData, specs: completedSpecs };
       specsUpdatedNow = true;
       await saveCachedTrophies(game.url, baseData);
@@ -1500,6 +1516,7 @@ export async function completeAndExpandTrophiesWithAi(
   if (tasks.expandHowTo) {
     const expRes = await expandAllTrophiesHowToWithAi(game, baseData, {
       skipSpecs: true,
+      bypassJsonProtection: bpHowTo,
       onProgress,
       onPartialData: (partialExpanded) => {
         if (partialExpanded?.trophies?.length) {
@@ -1515,11 +1532,14 @@ export async function completeAndExpandTrophiesWithAi(
     }
   }
 
-  // 4) Buscar iconos oficiales pendientes (respeta intactos todos los iconos puestos manualmente o por JSON!)
+  // 4) Buscar iconos oficiales pendientes (o re-buscar los de JSON si el usuario autorizó salto puntual)
   if (tasks.icons) {
     const iconsBefore = baseData.trophies.filter((t) => Boolean(t.iconUrl)).length;
-    if (baseData.trophies.some((t) => !t.iconUrl && !t.iconLocked && !t.jsonProtectedFields?.iconUrl)) {
-      const withIcons = await enrichCachedTrophiesIconsInBackground(game, baseData);
+    if (
+      bpIcons ||
+      baseData.trophies.some((t) => !t.iconUrl && !t.iconLocked && !t.jsonProtectedFields?.iconUrl)
+    ) {
+      const withIcons = await enrichCachedTrophiesIconsInBackground(game, baseData, { bypassJsonProtection: bpIcons });
       if (withIcons) {
         baseData = withIcons;
         const iconsAfter = baseData.trophies.filter((t) => Boolean(t.iconUrl)).length;
@@ -1528,10 +1548,10 @@ export async function completeAndExpandTrophiesWithAi(
     }
   }
 
-  // 5) Comprobar nombres oficiales de trofeos frente a PSN España (salta automáticamente nombres editados a mano o cargados por JSON!)
-  if (tasks.verifyNames && !isJsonTrophyList) {
+  // 5) Comprobar nombres oficiales de trofeos frente a PSN España (salta automáticamente nombres editados a mano o cargados por JSON salvo salto puntual!)
+  if (tasks.verifyNames && (!rawIsJsonTrophyList || bpNames)) {
     try {
-      nameSuggestions = await detectMismatchedTrophyNamesWithAi(game, baseData);
+      nameSuggestions = await detectMismatchedTrophyNamesWithAi(game, baseData, { bypassJsonProtection: bpNames });
     } catch {
       nameSuggestions = [];
     }
@@ -1605,14 +1625,18 @@ export async function bakeManualIconToPermanentDataUrl(rawUrl, targetSize = 112)
   return clean;
 }
 
-export async function enrichCachedTrophiesIconsInBackground(game, currentTrophiesData) {
+export async function enrichCachedTrophiesIconsInBackground(
+  game,
+  currentTrophiesData,
+  { bypassJsonProtection = false } = {},
+) {
   if (!game?.url || game?.ficha_locked) return null;
   const freshRec = await getCachedTrophies(game.url).catch(() => null);
   const baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
-  if (!baseData?.trophies?.length || baseData.iconsResolved) return null;
+  if (!baseData?.trophies?.length || (!bypassJsonProtection && baseData.iconsResolved)) return null;
 
   try {
-    const resolved = await resolvePlayStationTrophyIconsInBackground(game, baseData);
+    const resolved = await resolvePlayStationTrophyIconsInBackground(game, baseData, { bypassJsonProtection });
     if (!resolved) return null;
 
     const latestRec = await getCachedTrophies(game.url).catch(() => null);
@@ -1621,9 +1645,10 @@ export async function enrichCachedTrophiesIconsInBackground(game, currentTrophie
 
     let changed = false;
     const safeMerged = latestBase.trophies.map((lt) => {
-      if (lt.iconLocked || lt.iconUrl) return lt;
+      const isHumanManualOnly = Boolean(lt.iconLocked && !lt.jsonProtectedFields?.iconUrl && !latestBase?.manual_override);
+      if (isHumanManualOnly || (!bypassJsonProtection && (lt.iconLocked || lt.iconUrl))) return lt;
       const cand = resolvedById.get(lt.id);
-      if (cand?.iconUrl) {
+      if (cand?.iconUrl && cand.iconUrl !== lt.iconUrl) {
         changed = true;
         return { ...lt, iconUrl: cand.iconUrl };
       }
@@ -1637,7 +1662,7 @@ export async function enrichCachedTrophiesIconsInBackground(game, currentTrophie
       trophies: safeMerged,
       iconsResolved: safeMerged.every((t) => Boolean(t.iconUrl)),
     };
-    await saveCachedTrophies(game.url, finalData);
+    await saveCachedTrophies(game.url, finalData, { allowPreviewBulkOverride: bypassJsonProtection });
     return finalData;
   } catch {
     // silencioso en segundo plano
@@ -1645,7 +1670,7 @@ export async function enrichCachedTrophiesIconsInBackground(game, currentTrophie
   return null;
 }
 
-export async function reviewMissingTrophyIconsInteractive(game, currentTrophiesData, { customSourceUrl = "" } = {}) {
+export async function reviewMissingTrophyIconsInteractive(game, currentTrophiesData, { customSourceUrl = "", bypassJsonProtection = false } = {}) {
   if (!game?.url) {
     return { updatedData: currentTrophiesData, autoMatchedCount: 0, ambiguousQueue: [], allPoolIcons: [] };
   }
@@ -1658,9 +1683,10 @@ export async function reviewMissingTrophyIconsInteractive(game, currentTrophiesD
   const res = await resolvePlayStationTrophyIconsWithReview(game, baseData, {
     interactiveReview: true,
     customSourceUrl,
+    bypassJsonProtection,
   });
   if (res.autoMatchedCount > 0 && res.updatedData) {
-    await saveCachedTrophies(game.url, res.updatedData);
+    await saveCachedTrophies(game.url, res.updatedData, { allowPreviewBulkOverride: bypassJsonProtection });
     const savedRec = await getCachedTrophies(game.url).catch(() => null);
     if (savedRec?.data) res.updatedData = savedRec.data;
     scheduleAutoCloudSync();

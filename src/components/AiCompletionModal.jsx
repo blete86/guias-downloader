@@ -85,7 +85,6 @@ export default function AiCompletionModal({
       allIconsLockedOrPresent,
       allIconsFromJson,
       anyHowToFromJson,
-      expandableHowToCount,
       howToLockedByJson,
       anyNameFromJson,
       namesLockedByJson,

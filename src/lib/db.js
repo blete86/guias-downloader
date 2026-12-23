@@ -404,11 +404,35 @@ export async function saveSectionText(record) {
 }
 
 // ------------------------------------------------------------ JUGANDO (Guías PDF offline + Trofeos en local + Retención 7 días)
+function mergeLibraryCardWithCachedGame(item, gameMap) {
+  if (!item?.url) return item;
+  const g = gameMap.get(item.url);
+  if (!g) return item;
+  const bestCover = g.custom_cover_art || g.cover_art || item.cover || g.cover || g.banner || null;
+  return {
+    ...item,
+    name: g.custom_title || g.title || item.name || "Juego",
+    cover: bestCover,
+    platform: g.platform || item.platform || null,
+    release: g.release || item.release || null,
+    metacritic_score: g.metacritic_score ?? item.metacritic_score ?? null,
+    hltb_main: g.hltb?.main ?? item.hltb_main ?? null,
+    hltb_extra: g.hltb?.main_extra ?? item.hltb_extra ?? null,
+    hltb_completionist: g.hltb?.completionist ?? item.hltb_completionist ?? null,
+  };
+}
+
 export async function getAllPlaying() {
   const db = await openDb();
-  const tx = db.transaction("playing", "readonly");
-  const list = (await reqPromise(tx.objectStore("playing").getAll())) || [];
-  return list.sort((a, b) => (b.added_at || "").localeCompare(a.added_at || ""));
+  const tx = db.transaction(["playing", "games"], "readonly");
+  const [list, allGames] = await Promise.all([
+    reqPromise(tx.objectStore("playing").getAll()),
+    reqPromise(tx.objectStore("games").getAll()),
+  ]);
+  const gameMap = new Map((allGames || []).filter((g) => g?.url).map((g) => [g.url, g]));
+  return (list || [])
+    .map((item) => mergeLibraryCardWithCachedGame(item, gameMap))
+    .sort((a, b) => (b.added_at || "").localeCompare(a.added_at || ""));
 }
 
 export async function getPlaying(url) {
@@ -573,9 +597,15 @@ export async function purgeExpiredPlayingCaches(maxAgeMs = PLAYING_PDF_RETENTION
 // ------------------------------------------------------------ FAVORITOS (Sin descargar PDFs)
 export async function getAllFavorites() {
   const db = await openDb();
-  const tx = db.transaction("favorites", "readonly");
-  const list = (await reqPromise(tx.objectStore("favorites").getAll())) || [];
-  return list.sort((a, b) => (b.added_at || "").localeCompare(a.added_at || ""));
+  const tx = db.transaction(["favorites", "games"], "readonly");
+  const [list, allGames] = await Promise.all([
+    reqPromise(tx.objectStore("favorites").getAll()),
+    reqPromise(tx.objectStore("games").getAll()),
+  ]);
+  const gameMap = new Map((allGames || []).filter((g) => g?.url).map((g) => [g.url, g]));
+  return (list || [])
+    .map((item) => mergeLibraryCardWithCachedGame(item, gameMap))
+    .sort((a, b) => (b.added_at || "").localeCompare(a.added_at || ""));
 }
 
 export async function getFavorite(url) {
@@ -611,9 +641,16 @@ export async function removeFavorite(url) {
 // ------------------------------------------------------------ RECIENTES
 export async function getAllRecentGames(limit = 12) {
   const db = await openDb();
-  const tx = db.transaction("recent_games", "readonly");
-  const list = (await reqPromise(tx.objectStore("recent_games").getAll())) || [];
-  return list.sort((a, b) => (b.visited_at || "").localeCompare(a.visited_at || "")).slice(0, limit);
+  const tx = db.transaction(["recent_games", "games"], "readonly");
+  const [list, allGames] = await Promise.all([
+    reqPromise(tx.objectStore("recent_games").getAll()),
+    reqPromise(tx.objectStore("games").getAll()),
+  ]);
+  const gameMap = new Map((allGames || []).filter((g) => g?.url).map((g) => [g.url, g]));
+  return (list || [])
+    .sort((a, b) => (b.visited_at || "").localeCompare(a.visited_at || ""))
+    .slice(0, limit)
+    .map((item) => mergeLibraryCardWithCachedGame(item, gameMap));
 }
 
 export async function recordRecentGame(game) {
@@ -628,7 +665,9 @@ export async function recordRecentGame(game) {
     slug: game.slug || "",
     cover: game.custom_cover_art || game.cover_art || game.cover || game.banner || null,
     platform: game.platform || null,
+    release: game.release || null,
     metacritic_score: game.metacritic_score ?? null,
+    hltb_main: game.hltb?.main ?? game.hltb_main ?? null,
     has_guide: game.is_catalog_only ? false : game.has_text_guide !== false,
     visited_at: new Date().toISOString(),
     visited_ts: Date.now(),

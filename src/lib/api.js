@@ -946,6 +946,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
           name: current.title || fav.name,
           cover: bestCover || fav.cover,
           platform: current.platform || fav.platform,
+          release: current.release || fav.release || null,
           metacritic_score: current.metacritic_score ?? fav.metacritic_score,
           hltb_main: current.hltb?.main ?? fav.hltb_main,
         });
@@ -961,6 +962,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
           name: current.title || play.name,
           cover: bestCover || play.cover,
           platform: current.platform || play.platform,
+          release: current.release || play.release || null,
           metacritic_score: current.metacritic_score ?? play.metacritic_score,
           hltb_main: current.hltb?.main ?? play.hltb_main,
         });
@@ -1880,6 +1882,7 @@ export async function saveGameAsFavorite(game) {
     slug: game.slug || "",
     cover: game.custom_cover_art || game.cover_art || game.cover || game.banner || null,
     platform: game.platform || null,
+    release: game.release || null,
     metacritic_score: game.metacritic_score ?? null,
     hltb_main: game.hltb?.main ?? null,
     has_guide: !game.is_catalog_only && textSections.length > 0,
@@ -1907,6 +1910,7 @@ export async function pinGameToPlaying(game, onProgress) {
     slug: game.slug || "",
     cover: game.custom_cover_art || game.cover_art || game.cover || game.banner || null,
     platform: game.platform || null,
+    release: game.release || null,
     metacritic_score: game.metacritic_score ?? null,
     hltb_main: game.hltb?.main ?? null,
     has_guide: !game.is_catalog_only && textSections.length > 0,
@@ -2060,6 +2064,7 @@ async function persistUpdatedGameEverywhere(updatedGame) {
       name: updatedGame.title || fav.name,
       cover: bestCover || fav.cover,
       platform: updatedGame.platform || fav.platform,
+      release: updatedGame.release || fav.release || null,
       metacritic_score: updatedGame.metacritic_score ?? fav.metacritic_score,
       hltb_main: updatedGame.hltb?.main ?? fav.hltb_main,
     }).catch(() => {});
@@ -2071,6 +2076,7 @@ async function persistUpdatedGameEverywhere(updatedGame) {
       name: updatedGame.title || play.name,
       cover: bestCover || play.cover,
       platform: updatedGame.platform || play.platform,
+      release: updatedGame.release || play.release || null,
       metacritic_score: updatedGame.metacritic_score ?? play.metacritic_score,
       hltb_main: updatedGame.hltb?.main ?? play.hltb_main,
     }).catch(() => {});

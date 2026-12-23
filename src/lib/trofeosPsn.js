@@ -12,6 +12,7 @@ import { computeLearnedIconAffinityBonus, loadLearnedIconBrain } from "./appLogg
 import {
   buildFlexibleTitleAliases,
   expandTrophiesHowToBatchViaAi,
+  fetchPlatinumSpecsViaAi,
   fetchSingleTrophyHowToViaAi,
   fetchTrophiesProgressiveMultiAi,
   getManualAiOnlyMode,
@@ -96,7 +97,77 @@ function normalizeGrade(rawGrade = "", fallback = "bronze") {
   return fallback;
 }
 
-function normalizeSpecsObject(rawSpecs = {}, trophies = [], hltbData = null) {
+export function extractSpecsFromText(rawInput = "") {
+  const text = cleanText(String(rawInput || "").replace(/<[^>]+>/g, " "));
+  const rawSpecs = {};
+  if (!text) return rawSpecs;
+
+  // Español (TrofeosPSN / Eliteguías / Vandal / LaPS4) + Inglés (PowerPyx / PSNProfiles)
+  const diffM =
+    text.match(/(?:Dificultad(?:\s+del\s+Platino)?|Estimated\s+trophy\s+difficulty|Trophy\s+Difficulty)\s*[:\-–]?\s*(\d+(?:[.,]\d+)?\s*\/\s*10)/i) ||
+    text.match(/\b(\d+(?:[.,]\d+)?)\s*\/\s*10\s*(?:de\s+dificultad|difficulty)/i);
+  if (diffM) rawSpecs.difficulty = `${diffM[1].replace(/\s+/g, "").replace(",", ".").replace(/\/10$/i, "")}/10`;
+
+  const hoursM =
+    text.match(/(?:Horas\s+del\s+Platino|Duraci[óo]n(?:\s+estimada)?|Tiempo\s+estimado|Approximate\s+amount\s+of\s+time\s+to\s+platinum|Time\s+to\s+Platinum)\s*[:\-–]?\s*(\d+(?:\s*[-–]\s*\d+)?\s*(?:horas?|hours?|hrs?|h\b))/i);
+  if (hoursM) {
+    rawSpecs.hours = hoursM[1]
+      .replace(/\s*(?:horas?|hours?|hrs?)\b/gi, "h")
+      .replace(/\s+/g, "")
+      .trim();
+  }
+
+  const playM =
+    text.match(/(?:M[íi]nimo\s+de\s+partidas|Minimum\s+number\s+of\s+playthroughs|Number\s+of\s+playthroughs)[^:\d]{0,28}[:\-–]?\s*(\d+)/i);
+  if (playM) rawSpecs.minPlaythroughs = playM[1];
+
+  const onlineM =
+    text.match(/(?:Trofeos\s+Online|Online\s+Trophies)\s*[:\-–]?\s*(\d+|No|Ninguno|None)/i);
+  if (onlineM) rawSpecs.onlineTrophies = /^\d+$/.test(onlineM[1]) ? onlineM[1] : "0";
+
+  const missM =
+    text.match(/(?:Trofeos\s+Perdibles|Number\s+of\s+missable\s+trophies|Missable\s+Trophies)\s*[:\-–]?\s*(\d+|No|Ninguno|None)/i);
+  if (missM) rawSpecs.missableTrophies = /^\d+$/.test(missM[1]) ? missM[1] : "0";
+
+  const diffAffM =
+    text.match(/(?:Influye\s+la\s+dificultad|Does\s+difficulty\s+affect\s+trophies)\??\s*[:\-–]?\s*(S[íi]|No|Yes)/i);
+  if (diffAffM) rawSpecs.difficultyAffects = /^(?:s[íi]|yes)$/i.test(diffAffM[1]) ? "SI" : "NO";
+
+  const cheatsM =
+    text.match(/(?:Activar\s+los\s+trucos\s+afecta|Do\s+cheats\s+disable\s+trophies)\??\s*[:\-–]?\s*(S[íi]|No|Yes)/i);
+  if (cheatsM) rawSpecs.cheatsAffect = /^(?:s[íi]|yes)$/i.test(cheatsM[1]) ? "SI" : "NO";
+
+  const plusM =
+    text.match(/(?:Requiere\s+PS\s*Plus|PS\s*Plus\s+required)\??\s*[:\-–]?\s*(S[íi]|No|Yes)/i);
+  if (plusM) rawSpecs.requiresPsPlus = /^(?:s[íi]|yes)$/i.test(plusM[1]) ? "SI" : "NO";
+
+  if (/sin\s+online\s+ni\s+perdibles/i.test(text)) {
+    if (!rawSpecs.onlineTrophies) rawSpecs.onlineTrophies = "0";
+    if (!rawSpecs.missableTrophies) rawSpecs.missableTrophies = "0";
+    if (!rawSpecs.requiresPsPlus) rawSpecs.requiresPsPlus = "NO";
+  }
+  if (/los\s+trucos\s+desactivan\s+los\s+trofeos/i.test(text)) {
+    rawSpecs.cheatsAffect = "SI";
+  }
+  return rawSpecs;
+}
+
+export function hasIncompletePlatinumSpecs(specs) {
+  if (!specs || typeof specs !== "object") return true;
+  const keys = [
+    "hours",
+    "difficulty",
+    "minPlaythroughs",
+    "onlineTrophies",
+    "missableTrophies",
+    "difficultyAffects",
+    "cheatsAffect",
+    "requiresPsPlus",
+  ];
+  return keys.some((k) => !specs[k] || String(specs[k]).trim() === "--");
+}
+
+export function normalizeSpecsObject(rawSpecs = {}, trophies = [], hltbData = null) {
   const specs = createEmptySpecs();
 
   const cleanField = (val, type = "") => {
@@ -259,6 +330,7 @@ function finalizeTrophyArray(rawList = [], eliteHowToMap = new Map()) {
           (howTo && (howToSource === "guide" || eliteEntry?.howTo) ? howTo : ""),
       ),
       aiHowTo: cleanText(raw.aiHowTo || eliteEntry?.aiHowTo || ""),
+      aiExpandedExplicitly: Boolean(raw.aiExpandedExplicitly || eliteEntry?.aiExpandedExplicitly),
       howToSource:
         cleanText(raw.aiHowTo || eliteEntry?.aiHowTo || "") &&
         (howToSource === "guide" || Boolean(eliteEntry?.howTo || raw.guideHowTo))
@@ -463,27 +535,7 @@ function parseOfficialSpanishWebTrophyDocument(rawPayload, pageUrl, targetVarian
 
   const trophies = [];
   const seenKeys = new Set();
-  const rawSpecs = {};
-
-  // Extraer Datos del Platino reales de la cabecera de TrofeosPSN si están presentes
-  const diffM = text.match(/(?:Dificultad(?:\s+del\s+Platino)?|platino)\s*[:\-–]?\s*(\d+(?:[.,]\d+)?\s*\/\s*10)/i);
-  if (diffM) rawSpecs.difficulty = diffM[1].replace(/\s+/g, "");
-  const hoursM = text.match(/(?:Horas\s+del\s+Platino|Duraci[óo]n|Tiempo\s+estimado|en\s+unas)\s*[:\-–]?\s*(\d+(?:\s*[-–]\s*\d+)?\s*(?:horas|h))/i);
-  if (hoursM) rawSpecs.hours = hoursM[1].replace(/\s*horas?/i, "h").trim();
-  const playM = text.match(/M[íi]nimo\s+de\s+partidas[^:\d]{0,20}[:\-–]?\s*(\d+)/i);
-  if (playM) rawSpecs.minPlaythroughs = playM[1];
-  const onlineM = text.match(/Trofeos\s+Online\s*[:\-–]?\s*(\d+|No|Ninguno)/i);
-  if (onlineM) rawSpecs.onlineTrophies = /^\d+$/.test(onlineM[1]) ? onlineM[1] : "0";
-  const missM = text.match(/Trofeos\s+Perdibles\s*[:\-–]?\s*(\d+|No|Ninguno)/i);
-  if (missM) rawSpecs.missableTrophies = /^\d+$/.test(missM[1]) ? missM[1] : "0";
-  if (/sin\s+online\s+ni\s+perdibles/i.test(text)) {
-    rawSpecs.onlineTrophies = "0";
-    rawSpecs.missableTrophies = "0";
-    rawSpecs.requiresPsPlus = "NO";
-  }
-  if (/los\s+trucos\s+desactivan\s+los\s+trofeos/i.test(text)) {
-    rawSpecs.cheatsAffect = "SI";
-  }
+  const rawSpecs = extractSpecsFromText(text);
 
   const pushValidTrophy = (entry) => {
     if (!entry?.name || isRoadmapOrNavSentence(entry.name, entry.requirement)) return;
@@ -767,6 +819,8 @@ async function fetchOfficialPsnSpanishWebSpine(titleVariants = []) {
     // Priorizar Exophase ES (sincronización directa con los servidores oficiales de Sony PSN España: nombres + iconos PNG 100% reales)
     // y TrofeosPSN (que además aporta Datos del Platino y explicaciones en español)
     candidates.push(
+      { url: `https://www.laps4.com/trofeos/${s}/`, jina: false },
+      { url: `https://www.laps4.com/trofeos/${s}-ps5/`, jina: false },
       { url: `https://www.exophase.com/game/${s}-psn/trophies/es/`, jina: true },
       { url: `https://www.exophase.com/game/${s}-ps5/trophies/es/`, jina: true },
       { url: `https://www.exophase.com/game/${s}-ps4/trophies/es/`, jina: true },
@@ -775,7 +829,7 @@ async function fetchOfficialPsnSpanishWebSpine(titleVariants = []) {
   }
 
   const settled = await Promise.allSettled(
-    candidates.slice(0, 6).map(async (c) => {
+    candidates.slice(0, 8).map(async (c) => {
       const targetUrl = c.jina ? `https://r.jina.ai/${c.url}` : c.url;
       const raw = await fetchExternalResource(targetUrl, {
         timeoutMs: 8000,
@@ -1046,17 +1100,27 @@ export async function resolveSingleTrophyHowToOnDemand(game, trophy, { expandExi
   );
   const releaseYear = extractYearFromText(game.release || game.title || "");
 
+  const isLegacyPureAi = trophy.howToSource === "ai" && !trophy.guideHowTo && !trophy.detailUrl;
   let existingGuideTxt = cleanText(
-    trophy.guideHowTo || (trophy.howToSource === "guide" || trophy.howToSource === "both" ? trophy.howTo : ""),
+    trophy.guideHowTo || (!isLegacyPureAi ? trophy.howTo : "") || "",
+  );
+  const existingAiTxt = cleanText(
+    trophy.aiHowTo || (isLegacyPureAi ? trophy.howTo : "") || "",
   );
 
   if (!existingGuideTxt && trophy.detailUrl) {
     try {
       const guideTxt = await fetchSingleTrophyHowTo(trophy.detailUrl, trophy.name);
       if (guideTxt) {
-        existingGuideTxt = guideTxt;
+        existingGuideTxt = cleanText(guideTxt);
         if (!expandExistingGuide) {
-          return { howTo: guideTxt, guideHowTo: guideTxt, aiHowTo: trophy.aiHowTo || "", howToSource: trophy.aiHowTo ? "both" : "guide" };
+          return {
+            howTo: existingGuideTxt,
+            guideHowTo: existingGuideTxt,
+            aiHowTo: existingAiTxt,
+            aiExpandedExplicitly: Boolean(trophy.aiExpandedExplicitly),
+            howToSource: existingAiTxt ? "both" : "guide",
+          };
         }
       }
     } catch {
@@ -1064,12 +1128,20 @@ export async function resolveSingleTrophyHowToOnDemand(game, trophy, { expandExi
     }
   }
 
-  const enSnippets = !existingGuideTxt ? await fetchVerifiedEnglishGuideSnippets(titleVariants) : "";
+  // Intentar traer contexto verificado adicional sin bloquear si tarda o falla
   let relevantExcerpt = "";
-  if (enSnippets) {
-    const searchName = (trophy.enName || trophy.name || "").trim();
-    const pos = enSnippets.toLowerCase().indexOf(searchName.toLowerCase());
-    relevantExcerpt = pos !== -1 ? enSnippets.slice(Math.max(0, pos - 120), pos + 1400) : "";
+  try {
+    const enSnippets = await Promise.race([
+      fetchVerifiedEnglishGuideSnippets(titleVariants),
+      new Promise((resolve) => setTimeout(() => resolve(""), 5500)),
+    ]);
+    if (enSnippets) {
+      const searchName = (trophy.enName || trophy.name || "").trim();
+      const pos = enSnippets.toLowerCase().indexOf(searchName.toLowerCase());
+      relevantExcerpt = pos !== -1 ? enSnippets.slice(Math.max(0, pos - 120), pos + 1400) : "";
+    }
+  } catch {
+    relevantExcerpt = "";
   }
 
   const aiRes = await fetchSingleTrophyHowToViaAi(
@@ -1080,60 +1152,187 @@ export async function resolveSingleTrophyHowToOnDemand(game, trophy, { expandExi
       releaseYear,
       englishGuideExcerpt: relevantExcerpt,
       existingGuideText: existingGuideTxt,
+      existingAiText: expandExistingGuide ? existingAiTxt : "",
     },
   );
 
-  if (!aiRes?.howTo) {
-    return existingGuideTxt
-      ? { howTo: existingGuideTxt, guideHowTo: existingGuideTxt, aiHowTo: trophy.aiHowTo || "", howToSource: trophy.aiHowTo ? "both" : "guide" }
-      : null;
+  const newAiText = cleanText(aiRes?.howTo || "");
+  if (!newAiText) {
+    if (existingGuideTxt || existingAiTxt) {
+      return {
+        howTo: existingGuideTxt || existingAiTxt,
+        guideHowTo: existingGuideTxt,
+        aiHowTo: existingAiTxt,
+        aiExpandedExplicitly: Boolean(trophy.aiExpandedExplicitly),
+        howToSource: existingGuideTxt && existingAiTxt ? "both" : existingGuideTxt ? "guide" : "ai",
+      };
+    }
+    return null;
   }
 
   if (existingGuideTxt) {
     return {
       howTo: existingGuideTxt,
       guideHowTo: existingGuideTxt,
-      aiHowTo: aiRes.howTo,
+      aiHowTo: newAiText,
+      aiExpandedExplicitly: true,
       howToSource: "both",
     };
   }
 
-  const isFromVerifiedGuide = aiRes.howToSource === "guide";
+  // Si ya tenía un texto corto solo de IA y pidió "Ampliar más con IA", combinar o actualizar con la versión ampliada
+  const combinedAi =
+    expandExistingGuide && existingAiTxt && !newAiText.toLowerCase().includes(existingAiTxt.slice(0, 32).toLowerCase())
+      ? `${existingAiTxt}
+
+${newAiText}`
+      : newAiText;
+
   return {
-    howTo: aiRes.howTo,
-    guideHowTo: isFromVerifiedGuide ? aiRes.howTo : "",
-    aiHowTo: isFromVerifiedGuide ? "" : aiRes.howTo,
-    howToSource: aiRes.howToSource || "ai",
+    howTo: combinedAi,
+    guideHowTo: "",
+    aiHowTo: combinedAi,
+    aiExpandedExplicitly: true,
+    howToSource: "ai",
   };
 }
 
 /**
  * Revisa en lotes todos los trofeos del juego para ampliar su sección "Cómo lograrlo" con IA:
- *  - Si un trofeo ya tenía texto de guía (o enlace `detailUrl`), lo conserva INTACTO en `guideHowTo` y añade la ampliación en `aiHowTo` (`howToSource: "both"`).
- *  - Si un trofeo no tenía explicación todavía, rellena `aiHowTo` / `howTo` (`howToSource: "ai"`).
- *  - Nunca borra ni sustituye explicaciones de guía previas.
+ *  - Conserva SIEMPRE intacto `guideHowTo` ("Parte de Guía") y guarda la ampliación complementaria en `aiHowTo` ("Ampliación IA").
+ *  - Informa del progreso en vivo lote a lote y propaga errores reales de red/API si ningún proveedor responde.
  */
-export async function expandAllTrophiesHowToWithAi(game, trophiesData, { onPartialData = null } = {}) {
+export async function resolveMissingPlatinumSpecs(game, trophiesData, { allowAi = true } = {}) {
+  const list = trophiesData?.trophies || [];
+  const baseList = list.filter((t) => !t.dlcGroup);
+  const currentSpecs = trophiesData?.specs || {};
+  const keptSpecs = Object.fromEntries(
+    Object.entries(currentSpecs).filter(([, v]) => v && String(v).trim() !== "--"),
+  );
+
+  const lookupTitle = cleanGameNameForTrophyLookup(game?.title || "") || game?.title || "";
+  const titleVariants = Array.from(
+    new Set([game?.english_title, trophiesData?.psnEnglishTitle, lookupTitle, game?.title].filter(Boolean)),
+  );
+  const releaseYear = extractYearFromText(game?.release || game?.title || "");
+
+  // 1) Intentar extraer Datos del Platino reales desde guías web (TrofeosPSN / PowerPyx roadmap, 0 tokens IA)
+  let webSpecs = {};
+  let verifiedSnippets = "";
+  const slugs = buildFlexibleSlugs(titleVariants).slice(0, 2);
+
+  try {
+    const webTasks = [];
+    for (const s of slugs) {
+      webTasks.push(
+        fetchExternalResource(`https://trofeospsn.com/guia-platino/${s}/`, {
+          timeoutMs: 6000,
+          allowShort: false,
+        }).then((html) => extractSpecsFromText(html)),
+      );
+    }
+    webTasks.push(
+      Promise.race([
+        fetchVerifiedEnglishGuideSnippets(titleVariants),
+        new Promise((resolve) => setTimeout(() => resolve(""), 5500)),
+      ]).then((md) => {
+        verifiedSnippets = md || "";
+        return extractSpecsFromText(verifiedSnippets);
+      }),
+    );
+
+    const settledWeb = await Promise.allSettled(webTasks);
+    for (const sw of settledWeb) {
+      if (sw.status === "fulfilled" && sw.value) {
+        webSpecs = { ...sw.value, ...webSpecs };
+      }
+    }
+  } catch {
+    // continuar
+  }
+
+  let combinedRaw = { ...webSpecs, ...keptSpecs };
+
+  // 2) Si el usuario permite IA y aún faltan campos clave reales (ej. horas, dificultad o perdibles), consultarlos a la IA
+  const missingKeyFields = !combinedRaw.hours || !combinedRaw.difficulty || !combinedRaw.missableTrophies;
+  if (allowAi && hasGeminiApiKey() && missingKeyFields && lookupTitle) {
+    try {
+      const onlineHint = baseList.filter((t) =>
+        t.tags?.some((tg) => /online|multijugador/i.test(tg)),
+      ).length;
+      const missableHint = baseList.filter((t) =>
+        t.tags?.some((tg) => /perdible|missable/i.test(tg)),
+      ).length;
+
+      const aiSpecs = await fetchPlatinumSpecsViaAi(lookupTitle, {
+        gameKey: game?.url || lookupTitle.toLowerCase(),
+        releaseYear,
+        verifiedGuideSnippets: verifiedSnippets,
+        onlineCountHint: onlineHint,
+        missableCountHint: missableHint > 0 ? missableHint : null,
+      });
+      if (aiSpecs && typeof aiSpecs === "object") {
+        // Los datos verificados en web o ya existentes tienen prioridad; la IA rellena todo lo que seguía vacío
+        combinedRaw = { ...aiSpecs, ...webSpecs, ...keptSpecs };
+      }
+    } catch {
+      // Si la IA falla, normalizeSpecsObject completará con HLTB y análisis de trofeos
+    }
+  }
+
+  return normalizeSpecsObject(combinedRaw, baseList.length ? baseList : list, game?.hltb || null);
+}
+
+export async function expandAllTrophiesHowToWithAi(
+  game,
+  trophiesData,
+  { onPartialData = null, onProgress = null } = {},
+) {
   if (!game || !trophiesData?.trophies?.length || !hasGeminiApiKey()) {
     return { updatedData: trophiesData, expandedCount: 0 };
   }
 
   const lookupTitle = cleanGameNameForTrophyLookup(game.title || "") || game.title;
+  const titleVariants = Array.from(
+    new Set([game.english_title, lookupTitle, game.title].filter(Boolean)),
+  );
   const releaseYear = extractYearFromText(game.release || game.title || "");
 
-  // 1) Preparar lista normalizando qué parte actual pertenece a Guía vs IA (y descargando detailUrl si alguno solo tenía enlace)
+  // 1) Si algunos trofeos aún no tenían texto de guía local, comprobar rápido si Eliteguías tiene guía de trofeos para este juego
+  let eliteMap = new Map();
+  if (trophiesData.trophies.some((t) => !t.guideHowTo && (t.howToSource === "ai" || !t.howTo))) {
+    try {
+      const eliteRes = await Promise.race([
+        fetchEliteguiasTrophiesForGame(game, lookupTitle),
+        new Promise((resolve) => setTimeout(() => resolve({ mapByKey: new Map() }), 4500)),
+      ]);
+      if (eliteRes?.mapByKey?.size) eliteMap = eliteRes.mapByKey;
+    } catch {
+      // continuar
+    }
+  }
+
+  // 2) Normalizar qué parte actual pertenece a Guía vs IA sin perder jamás una sola línea de guía
   let workingList = trophiesData.trophies.map((t) => {
     const isCurrentAiOnly = t.howToSource === "ai" && !t.guideHowTo && !t.detailUrl;
-    const guidePart = cleanText(t.guideHowTo || (!isCurrentAiOnly ? t.howTo : "") || "");
-    const aiPart = cleanText(t.aiHowTo || (isCurrentAiOnly ? t.howTo : "") || "");
+    const eliteHit = eliteMap.get(trophyKey(t.name));
+    const guidePart = cleanText(
+      t.guideHowTo || (!isCurrentAiOnly ? t.howTo : "") || eliteHit?.howTo || "",
+    );
+    const aiPart = cleanText(
+      t.aiHowTo || (isCurrentAiOnly ? t.howTo : "") || "",
+    );
     return {
       ...t,
       guideHowTo: guidePart,
       aiHowTo: aiPart,
+      detailUrl: t.detailUrl || eliteHit?.detailUrl || null,
+      howTo: guidePart || aiPart || t.howTo || "",
+      howToSource: guidePart && aiPart ? "both" : guidePart ? "guide" : aiPart ? "ai" : t.howToSource || null,
     };
   });
 
-  // Si hay trofeos con `detailUrl` de guía cuyo texto aún no se había descargado, traerlo rápido en lotes de 5 antes de pedir ampliación a la IA
+  // 3) Si hay trofeos con `detailUrl` de guía cuyo texto aún no se había descargado, traerlo antes de pedir ampliación a la IA
   const needDetailFetch = workingList.filter((t) => !t.guideHowTo && t.detailUrl);
   for (let i = 0; i < needDetailFetch.length; i += 5) {
     await Promise.all(
@@ -1142,7 +1341,8 @@ export async function expandAllTrophiesHowToWithAi(game, trophiesData, { onParti
           const fetchedGuide = await fetchSingleTrophyHowTo(item.detailUrl, item.name);
           if (fetchedGuide) {
             item.guideHowTo = cleanText(fetchedGuide);
-            if (!item.howTo) item.howTo = item.guideHowTo;
+            item.howTo = item.guideHowTo;
+            item.howToSource = item.aiHowTo ? "both" : "guide";
           }
         } catch {
           // continuar
@@ -1151,18 +1351,51 @@ export async function expandAllTrophiesHowToWithAi(game, trophiesData, { onParti
     );
   }
 
-  // Seleccionar todos los trofeos (excepto el Platino genérico si ya dice "Consigue todos los demás trofeos") que aún no tengan ampliación `aiHowTo`
+  // 4) Seleccionar todos los trofeos (salvo el Platino #1) que aún no tengan su ampliación explícita de IA:
+  //    - Si tiene `guideHowTo` pero no tiene `aiHowTo` -> ampliar con IA para tener Guía + IA!
+  //    - Si aún no fue ampliado expresamente (`!t.aiExpandedExplicitly`) -> ampliar con IA!
   const candidatesToExpand = workingList.filter((t, idx) => {
-    if (t.grade === "platinum" && idx === 0 && t.guideHowTo) return false;
-    return !t.aiHowTo || t.aiHowTo.length < 25;
+    if (t.grade === "platinum" && idx === 0 && (t.guideHowTo || t.aiHowTo || t.requirement)) return false;
+    if (t.guideHowTo && !t.aiHowTo) return true;
+    if (!t.aiHowTo) return true;
+    if (!t.aiExpandedExplicitly) return true;
+    return false;
   });
 
+  let updatedSpecs = trophiesData.specs;
+  let specsWereFilled = false;
+  if (hasIncompletePlatinumSpecs(trophiesData.specs)) {
+    updatedSpecs = await resolveMissingPlatinumSpecs(
+      game,
+      { ...trophiesData, trophies: workingList },
+      { allowAi: true },
+    );
+    specsWereFilled = true;
+  }
+
   if (candidatesToExpand.length === 0) {
-    return { updatedData: { ...trophiesData, trophies: workingList }, expandedCount: 0 };
+    return {
+      updatedData: { ...trophiesData, specs: updatedSpecs, trophies: workingList },
+      expandedCount: 0,
+      specsFilled: specsWereFilled,
+    };
+  }
+
+  // Intentar obtener extractos verificados de guías externas una sola vez (máx 5s) para enriquecer todos los lotes
+  let verifiedSnippets = "";
+  try {
+    verifiedSnippets = await Promise.race([
+      fetchVerifiedEnglishGuideSnippets(titleVariants),
+      new Promise((resolve) => setTimeout(() => resolve(""), 5000)),
+    ]);
+  } catch {
+    verifiedSnippets = "";
   }
 
   let expandedCount = 0;
-  const BATCH_SZ = 10;
+  let lastBatchError = null;
+  const BATCH_SZ = 8;
+  onProgress?.({ done: 0, total: candidatesToExpand.length });
 
   for (let b = 0; b < candidatesToExpand.length; b += BATCH_SZ) {
     const slice = candidatesToExpand.slice(b, b + BATCH_SZ);
@@ -1170,29 +1403,43 @@ export async function expandAllTrophiesHowToWithAi(game, trophiesData, { onParti
       const expansions = await expandTrophiesHowToBatchViaAi(lookupTitle, slice, {
         gameKey: game.url || lookupTitle.toLowerCase(),
         releaseYear,
+        verifiedGuideSnippets: verifiedSnippets,
       });
 
       if (expansions.length > 0) {
         const expById = new Map();
         const expByKey = new Map();
-        for (const ex of expansions) {
+        expansions.forEach((ex, exIdx) => {
           if (ex?.id) expById.set(String(ex.id), ex);
           if (ex?.name) expByKey.set(trophyKey(ex.name), ex);
-        }
+          // Fallback posicional si el modelo devolvió exactamente el mismo número de elementos en el lote
+          if (!ex?.id && !ex?.name && expansions.length === slice.length && slice[exIdx]) {
+            expById.set(String(slice[exIdx].id), ex);
+          }
+        });
 
         workingList = workingList.map((wt) => {
           const hit = expById.get(String(wt.id)) || expByKey.get(trophyKey(wt.name));
           if (!hit) return wt;
-          const cleanAi = cleanText(hit.aiHowTo || "");
+          const cleanAi = cleanText(hit.aiHowTo || hit.howTo || "");
           if (!cleanAi) return wt;
 
-          // Evitar duplicar si la IA devolvió exactamente la misma frase que ya estaba en la guía
           if (wt.guideHowTo && normalize(cleanAi) === normalize(wt.guideHowTo)) {
             return wt;
           }
 
           expandedCount += 1;
           const hasGuide = Boolean(wt.guideHowTo);
+          const finalAi =
+            !hasGuide &&
+            wt.aiHowTo &&
+            wt.aiHowTo.length < 140 &&
+            !cleanAi.toLowerCase().includes(wt.aiHowTo.slice(0, 28).toLowerCase())
+              ? `${wt.aiHowTo}
+
+${cleanAi}`
+              : cleanAi;
+
           const mergedTags = Array.from(
             new Set([
               ...(wt.tags || []),
@@ -1202,33 +1449,49 @@ export async function expandAllTrophiesHowToWithAi(game, trophiesData, { onParti
 
           return {
             ...wt,
-            howTo: hasGuide ? wt.guideHowTo : cleanAi,
+            howTo: hasGuide ? wt.guideHowTo : finalAi,
             guideHowTo: wt.guideHowTo || "",
-            aiHowTo: cleanAi,
+            aiHowTo: finalAi,
+            aiExpandedExplicitly: true,
             howToSource: hasGuide ? "both" : "ai",
             tags: mergedTags,
           };
         });
 
+        const doneNow = Math.min(candidatesToExpand.length, b + slice.length);
+        onProgress?.({ done: doneNow, total: candidatesToExpand.length });
+
         const partialPayload = {
           ...trophiesData,
+          specs: updatedSpecs,
           trophies: workingList,
           partialLoading: b + BATCH_SZ < candidatesToExpand.length,
         };
         onPartialData?.(partialPayload);
+      } else {
+        onProgress?.({ done: Math.min(candidatesToExpand.length, b + slice.length), total: candidatesToExpand.length });
       }
-    } catch {
-      // continuar con el siguiente lote si uno falla
+    } catch (err) {
+      lastBatchError = err;
+      onProgress?.({ done: Math.min(candidatesToExpand.length, b + slice.length), total: candidatesToExpand.length });
     }
   }
 
+  // Si fallaron todos los lotes por error de API/red/cuota, lanzar el error real para que el usuario lo vea claro
+  if (expandedCount === 0 && lastBatchError) {
+    throw lastBatchError;
+  }
+
+  // Re-sincronizar conteo de perdibles/online en specs por si la IA etiquetó nuevos trofeos como "Perdible" durante los lotes
+  const finalSpecs = normalizeSpecsObject(updatedSpecs, workingList.filter((t) => !t.dlcGroup), game?.hltb || null);
   const finalData = {
     ...trophiesData,
+    specs: finalSpecs,
     trophies: workingList,
     partialLoading: false,
   };
   onPartialData?.(finalData);
-  return { updatedData: finalData, expandedCount };
+  return { updatedData: finalData, expandedCount, specsFilled: specsWereFilled };
 }
 
 export async function fetchTrofeosPsnByCustomInput(

@@ -431,10 +431,10 @@ function extractOrRepairJson(rawText = "") {
     }
 
     const sub = candidate.slice(first);
-    const trophiesIdx = sub.indexOf('"trophies"');
-    if (trophiesIdx !== -1) {
+    const arrIdx = Math.max(sub.indexOf('"trophies"'), sub.indexOf('"expansions"'));
+    if (arrIdx !== -1) {
       const lastCompleteObj = sub.lastIndexOf("}");
-      if (lastCompleteObj > trophiesIdx) {
+      if (lastCompleteObj > arrIdx) {
         try {
           return JSON.parse(`${sub.slice(0, lastCompleteObj + 1)}]}`);
         } catch {
@@ -919,17 +919,28 @@ async function runPromptWithSmartFailover(
   for (const providerId of order) {
     try {
       if (providerId === "gemini") {
-        const res = await callGeminiProvider(promptText, {
-          useSearchGrounding: needsWebSearch,
-          timeoutMs: needsWebSearch ? Math.max(timeoutMs, 38000) : timeoutMs,
-        });
-        if (!needsWebSearch && res?.parsed?.needsWebSearch) {
-          return await callGeminiProvider(promptText, {
-            useSearchGrounding: true,
-            timeoutMs: 40000,
+        try {
+          const res = await callGeminiProvider(promptText, {
+            useSearchGrounding: needsWebSearch,
+            timeoutMs: needsWebSearch ? Math.max(timeoutMs, 36000) : timeoutMs,
           });
+          if (!needsWebSearch && res?.parsed?.needsWebSearch) {
+            return await callGeminiProvider(promptText, {
+              useSearchGrounding: true,
+              timeoutMs: 38000,
+            });
+          }
+          return res;
+        } catch (gemErr) {
+          // Si falló únicamente la herramienta google_search (cuota de búsqueda o modelo sin grounding) y no es obligatorio grounding estricto, reintentar en modo JSON directo
+          if (needsWebSearch && !requireGroundedWebOnly && !/inválida/i.test(gemErr?.message || "")) {
+            return await callGeminiProvider(promptText, {
+              useSearchGrounding: false,
+              timeoutMs,
+            });
+          }
+          throw gemErr;
         }
-        return res;
       }
 
       const res = await callOpenAiCompatibleProvider(providerId, promptText, {
@@ -1310,53 +1321,66 @@ export async function fetchSingleTrophyHowToViaAi(
   gameTitle,
   trophyName,
   trophyRequirement = "",
-  { releaseYear = null, englishGuideExcerpt = "", existingGuideText = "" } = {},
+  { releaseYear = null, englishGuideExcerpt = "", existingGuideText = "", existingAiText = "" } = {},
 ) {
   if (!hasGeminiApiKey() || !gameTitle || !trophyName) return null;
   const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
-  const cleanExisting = String(existingGuideText || "").trim();
+  const cleanExistingGuide = String(existingGuideText || "").trim();
+  const cleanExistingAi = String(existingAiText || "").trim();
+  const contextBlock = englishGuideExcerpt
+    ? `\n\nContexto adicional de guía externa verificada:\n${englishGuideExcerpt.slice(0, 3500)}`
+    : "";
 
-  const prompt = cleanExisting
-    ? `Para el trofeo oficial "${trophyName}" (requisito: "${trophyRequirement}") del videojuego "${gameTitle}", la guía actual ya indica esto:
+  let prompt;
+  if (cleanExistingGuide || cleanExistingAi) {
+    const currentCombined = [
+      cleanExistingGuide ? `[Texto actual de Guía]: ${cleanExistingGuide.slice(0, 1400)}` : "",
+      cleanExistingAi ? `[Nota previa]: ${cleanExistingAi.slice(0, 800)}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    prompt = `El usuario ha pulsado "Ampliar con IA" en el trofeo oficial "${trophyName}" (requisito PSN: "${trophyRequirement}") del videojuego "${gameTitle}".
+Actualmente la ficha muestra esto:
 ---
-${cleanExisting.slice(0, 1800)}
----
-Tu tarea es AMPLIAR y COMPLEMENTAR esa explicación en ESPAÑOL (2 a 4 frases prácticas adicionales: ubicación exacta, capítulo/momento ideal, truco rápido, aviso si es perdible o consejo estratégico) SIN repetir lo que ya dice la guía.
-PROHIBIDO INVENTAR DATOS FALSOS: si la explicación actual ya es totalmente completa o no tienes datos reales verificados adicionales sobre este trofeo, devuelve {"howTo": ""}.
-Devuelve exactamente este JSON:
-{"howTo": "Ampliación práctica adicional en español (o cadena vacía si no hay nada real que añadir)"}`
-    : englishGuideExcerpt
-      ? `Traduce y resume al ESPAÑOL de forma clara y directa (2 a 4 frases prácticas) cómo conseguir el trofeo "${trophyName}" (${trophyRequirement}) del juego "${gameTitle}", basándote EXCLUSIVAMENTE en este fragmento real de guía verificada (no inventes datos fuera del texto):
+${currentCombined}
+---${contextBlock}
+
+Escribe SIEMPRE una AMPLIACIÓN PRÁCTICA EN ESPAÑOL (de 2 a 4 frases claras y útiles) que complemente la información anterior sin copiar las mismas frases: añade consejos tácticos, mejor zona/capítulo o momento para hacerlo rápido, equipamiento/habilidades recomendadas, puntos a vigilar si es perdible o pasos detallados para desbloquearlo sin complicaciones. No inventes nombres de misiones falsos si no estás seguro; céntrate en consejos reales y verificables sobre la mecánica del trofeo.
+Devuelve OBLIGATORIAMENTE este JSON exacto (nunca devuelvas "howTo" vacío):
+{"howTo": "Ampliación práctica detallada en español de 2 a 4 frases."}`;
+  } else if (englishGuideExcerpt) {
+    prompt = `Traduce y explica en ESPAÑOL de forma clara, completa y práctica (2 a 4 frases) cómo conseguir el trofeo "${trophyName}" (${trophyRequirement}) del juego "${gameTitle}", apoyándote en este fragmento de guía verificada:
 ---
 ${englishGuideExcerpt.slice(0, 4500)}
 ---
 Devuelve exactamente este JSON:
-{"howTo": "Explicación clara en español"}`
-      : `Busca cómo conseguir realmente el trofeo oficial "${trophyName}" (requisito: "${trophyRequirement}") del videojuego "${gameTitle}" en PlayStation.
-PROHIBIDO INVENTAR: si no encuentras datos reales verificados sobre cómo lograr este trofeo concreto, devuelve {"howTo": ""}.
+{"howTo": "Explicación práctica en español"}`;
+  } else {
+    prompt = `Explica en ESPAÑOL de forma práctica y detallada (2 a 4 frases) cómo conseguir el trofeo oficial "${trophyName}" (requisito: "${trophyRequirement}") del videojuego "${gameTitle}" en PlayStation (mejor método, consejos útiles y si conviene vigilar algún detalle perdible).
 Devuelve exactamente este JSON:
-{"howTo": "Explicación práctica y real en español de 2 a 4 frases"}`;
+{"howTo": "Explicación práctica en español de 2 a 4 frases"}`;
+  }
 
   const { parsed } = await runPromptWithSmartFailover(
-    `single-trophy:${gameTitle.toLowerCase()}:${trophyName.toLowerCase()}`,
+    `single-trophy:${gameTitle.toLowerCase()}:${trophyName.toLowerCase()}:${Date.now()}`,
     prompt,
     {
       releaseYear,
       expectedTotalTrophies: 1,
-      needsWebSearch: !englishGuideExcerpt,
-      requireGroundedWebOnly: isNewYear && !englishGuideExcerpt,
-      timeoutMs: 25000,
+      needsWebSearch: isNewYear && !englishGuideExcerpt,
+      requireGroundedWebOnly: false,
+      timeoutMs: 28000,
     },
   );
 
-  const text = String(parsed?.howTo || "").trim();
+  const text = String(parsed?.howTo || parsed?.aiHowTo || "").trim();
   if (!text) return null;
   return {
     howTo: text,
-    howToSource: cleanExisting ? "ai" : (englishGuideExcerpt ? "guide" : "ai"),
+    howToSource: cleanExistingGuide ? "ai" : englishGuideExcerpt ? "guide" : "ai",
   };
 }
-
 
 /**
  * Revisa en lotes los trofeos existentes de un juego para rellenar los que no tienen "Cómo lograrlo"
@@ -1365,25 +1389,30 @@ Devuelve exactamente este JSON:
 export async function expandTrophiesHowToBatchViaAi(
   gameTitle,
   trophiesBatch = [],
-  { gameKey = "", releaseYear = null } = {},
+  { gameKey = "", releaseYear = null, verifiedGuideSnippets = "" } = {},
 ) {
   if (!hasGeminiApiKey() || !gameTitle || !Array.isArray(trophiesBatch) || trophiesBatch.length === 0) {
     return [];
   }
   const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
   const compactItems = trophiesBatch.map((t) => ({
-    id: t.id,
+    id: String(t.id),
     name: t.name,
     requirement: t.requirement || "",
-    currentGuide: (t.guideHowTo || t.howTo || "").slice(0, 420),
+    currentGuide: (t.guideHowTo || t.howTo || "").slice(0, 380),
   }));
 
-  const prompt = `Revisa estos ${compactItems.length} trofeos oficiales del videojuego "${gameTitle}" en PlayStation y genera en ESPAÑOL una explicación práctica ("aiHowTo") de cómo lograr cada uno:
-- Si "currentGuide" está vacío: explica de forma clara y verificada (2 a 4 frases) cómo conseguir el trofeo (capítulo/zona, método rápido y si es perdible).
-- Si "currentGuide" YA tiene texto: NO repitas ni resumas lo que ya dice "currentGuide"; escribe ÚNICAMENTE información adicional útil que lo AMPLÍE (consejos prácticos, localización exacta, estrategia, sinergia o advertencia si es perdible). Si "currentGuide" ya es suficientemente completo o es el trofeo de Platino y no aporta nada nuevo real, deja "aiHowTo": "".
-- PROHIBIDO INVENTAR: si no conoces con certeza datos reales de algún trofeo, pon "aiHowTo": "" en ese trofeo. Si alguno es perdible, incluye "Perdible" en "tags".
+  const extContext = verifiedGuideSnippets
+    ? `\n\nNotas de referencia verificadas del juego (úsalas como apoyo si mencionan alguno de estos trofeos):\n${verifiedGuideSnippets.slice(0, 6000)}`
+    : "";
 
-Trofeos a revisar:
+  const prompt = `El usuario ha pulsado "Completar y Ampliar con IA" para estos ${compactItems.length} trofeos oficiales del videojuego "${gameTitle}" en PlayStation.
+Para CADA trofeo de la lista debes generar en ESPAÑOL el campo "aiHowTo" (de 2 a 3 frases prácticas):
+1) Si "currentGuide" está vacío: explica paso a paso cómo conseguir el trofeo de forma clara.
+2) Si "currentGuide" YA tiene texto de guía: NO repitas las mismas palabras de "currentGuide"; redacta una AMPLIACIÓN COMPLEMENTARIA útil (consejo práctico para hacerlo más fácil/rápido, momento ideal de la partida, estrategia recomendada o advertencia si es perdible o acumulable).
+3) Devuelve TODOS los ${compactItems.length} objetos con el mismo "id" exacto recibido y con "aiHowTo" relleno en español (no dejes "aiHowTo" vacío). Si el trofeo es perdible, añade "Perdible" en "tags".${extContext}
+
+Trofeos a ampliar:
 ${JSON.stringify(compactItems)}
 
 Devuelve OBLIGATORIAMENTE este JSON exacto:
@@ -1391,23 +1420,96 @@ Devuelve OBLIGATORIAMENTE este JSON exacto:
   "expansions": [
     {
       "id": "id_exacto_del_trofeo",
-      "aiHowTo": "Explicación o ampliación práctica en español (o vacío si no aplica)",
+      "name": "Nombre del trofeo",
+      "aiHowTo": "Ampliación o explicación práctica en español de 2 a 3 frases.",
       "tags": []
     }
   ]
 }`;
 
   const { parsed } = await runPromptWithSmartFailover(
-    `${gameKey || gameTitle.toLowerCase()}:expand-howto:${compactItems[0]?.id || "0"}`,
+    `${gameKey || gameTitle.toLowerCase()}:expand-howto`,
     prompt,
     {
       releaseYear,
       expectedTotalTrophies: 0,
-      needsWebSearch: isNewYear,
-      requireGroundedWebOnly: isNewYear,
-      timeoutMs: 32000,
+      needsWebSearch: isNewYear && !verifiedGuideSnippets,
+      requireGroundedWebOnly: false,
+      timeoutMs: 34000,
     },
   );
 
-  return Array.isArray(parsed?.expansions) ? parsed.expansions : [];
+  if (Array.isArray(parsed?.expansions)) return parsed.expansions;
+  if (Array.isArray(parsed?.trophies)) return parsed.trophies;
+  if (Array.isArray(parsed)) return parsed;
+  return [];
+}
+
+
+/**
+ * Completa con IA (y contexto de guía si está disponible) los 8 campos de "Datos del Platino" (specs)
+ * cuando faltan ("--"), incluso en fichas importadas por JSON, LaPS4 o bloqueadas, sin tocar la lista de trofeos.
+ */
+export async function fetchPlatinumSpecsViaAi(
+  gameTitle,
+  { gameKey = "", releaseYear = null, verifiedGuideSnippets = "", onlineCountHint = null, missableCountHint = null } = {},
+) {
+  if (!hasGeminiApiKey() || !gameTitle) return null;
+  const cleanTitle = String(gameTitle || "").trim();
+  if (!cleanTitle) return null;
+  const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
+
+  const snippetBlock = verifiedGuideSnippets
+    ? `\n\nFragmento de guía verificada de referencia:\n${verifiedGuideSnippets.slice(0, 5000)}`
+    : "";
+
+  const hintsLine = [
+    onlineCountHint !== null ? `Trofeos online detectados en la lista: ${onlineCountHint}.` : "",
+    missableCountHint !== null ? `Trofeos perdibles etiquetados hasta ahora: ${missableCountHint}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const prompt = `Completa los "Datos del Platino" reales y verificados en ESPAÑOL para el videojuego "${cleanTitle}" en PlayStation (PS5/PS4).
+${hintsLine}${snippetBlock}
+
+Reglas obligatorias de formato para cada campo (USA SIEMPRE TEXTO CORTO, NUNCA "--", NUNCA null, NUNCA booleanos):
+- "hours": duración estimada para sacar el Platino con "h" al final (ej. "45h" o "60-70h").
+- "difficulty": nota numérica sobre 10 (ej. "3/10", "5/10", "7/10").
+- "minPlaythroughs": número mínimo de partidas necesarias (ej. "1" o "2").
+- "onlineTrophies": número entero en texto (ej. "0", "2", "5").
+- "missableTrophies": número entero en texto de trofeos perdibles del juego base (ej. "0", "1", "4").
+- "difficultyAffects": "SI" si hay que jugar en cierta dificultad para algún trofeo, o "NO" si se puede en cualquiera.
+- "cheatsAffect": "SI" si los trucos bloquean trofeos, o "NO" si no hay trucos / no afectan.
+- "requiresPsPlus": "SI" si algún trofeo del Platino exige multijugador online con PS Plus, o "NO" en caso contrario.
+
+Devuelve OBLIGATORIAMENTE este JSON exacto:
+{
+  "specs": {
+    "hours": "50h",
+    "difficulty": "4/10",
+    "minPlaythroughs": "1",
+    "onlineTrophies": "0",
+    "missableTrophies": "0",
+    "difficultyAffects": "NO",
+    "cheatsAffect": "NO",
+    "requiresPsPlus": "NO"
+  }
+}`;
+
+  const { parsed } = await runPromptWithSmartFailover(
+    `${gameKey || cleanTitle.toLowerCase()}:platinum-specs`,
+    prompt,
+    {
+      releaseYear,
+      expectedTotalTrophies: 0,
+      needsWebSearch: isNewYear && !verifiedGuideSnippets,
+      requireGroundedWebOnly: false,
+      timeoutMs: 26000,
+    },
+  );
+
+  const sp = parsed?.specs && typeof parsed.specs === "object" ? parsed.specs : parsed;
+  if (!sp || typeof sp !== "object") return null;
+  return sp;
 }

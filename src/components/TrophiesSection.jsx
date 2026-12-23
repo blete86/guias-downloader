@@ -352,6 +352,8 @@ function TrophyItemCard({
     setExpanded(true);
     try {
       await onRequestSingleAiHowTo(trophy, { expandExistingGuide: expandGuide });
+    } catch (err) {
+      notifyAppEvent(err?.message || "No se pudo ampliar la explicación con IA.", "err");
     } finally {
       setAskingSingleAi(false);
     }
@@ -580,7 +582,7 @@ function TrophyItemCard({
               Cómo conseguir este trofeo
             </p>
             <div className="flex items-center gap-2">
-              {guideExplanation && !aiExplanation && aiAvailable && onRequestSingleAiHowTo && !askingSingleAi && (
+              {aiAvailable && onRequestSingleAiHowTo && !askingSingleAi && trophy.grade !== "platinum" && (
                 <button
                   type="button"
                   data-testid="expand-single-guide-with-ai-btn"
@@ -588,7 +590,7 @@ function TrophyItemCard({
                   className="inline-flex items-center gap-1 rounded-full border border-fuchsia-400/40 bg-fuchsia-500/12 px-2.5 py-0.5 text-[10px] font-semibold text-fuchsia-200 hover:bg-fuchsia-500/25 transition-colors"
                 >
                   <GeminiStarGlyph className="h-3 w-3" />
-                  <span>Ampliar con IA</span>
+                  <span>{aiExplanation ? "Ampliar más con IA" : "Ampliar con IA"}</span>
                 </button>
               )}
               {provenanceType && <ProvenanceSymbolBadge sourceType={provenanceType} />}
@@ -696,6 +698,7 @@ export default function TrophiesSection({
   const [loadError, setLoadError] = useState(null);
   const [loading, setLoading] = useState(true);
   const [updatingMissing, setUpdatingMissing] = useState(false);
+  const [aiExpandProgress, setAiExpandProgress] = useState(null);
   const [searchingIcons, setSearchingIcons] = useState(false);
   const [query, setQuery] = useState("");
   const [gradeFilter, setGradeFilter] = useState("all");
@@ -1063,10 +1066,12 @@ export default function TrophiesSection({
     }
 
     setUpdatingMissing(true);
+    setAiExpandProgress(null);
     setLoadError(null);
 
     try {
-      const { updatedData, addedCount, expandedCount } = await completeAndExpandTrophiesWithAi(game, data, {
+      const { updatedData, addedCount, expandedCount, specsFilled } = await completeAndExpandTrophiesWithAi(game, data, {
+        onProgress: (prog) => setAiExpandProgress(prog),
         onPartialData: (partial) => {
           if (partial?.trophies?.length) {
             setData(partial);
@@ -1088,8 +1093,10 @@ export default function TrophiesSection({
           );
         } else if (addedCount > 0) {
           notifyAppEvent(`Completados +${addedCount} trofeos (${updatedData.trophies.length} en total).`, "ok");
+        } else if (specsFilled) {
+          notifyAppEvent("Datos del Platino completados correctamente con IA.", "ok");
         } else {
-          notifyAppEvent("Todos los trofeos cuentan ya con su explicación completa.", "info");
+          notifyAppEvent("Datos del Platino y explicaciones de trofeos ya estaban completos.", "info");
         }
       } else {
         notifyAppEvent("No se encontraron trofeos oficiales publicados para este título todavía.", "warn");
@@ -1100,6 +1107,7 @@ export default function TrophiesSection({
       notifyAppEvent(msg, "err");
     } finally {
       setUpdatingMissing(false);
+      setAiExpandProgress(null);
     }
   };
 
@@ -1308,9 +1316,16 @@ export default function TrophiesSection({
   const isAutoLocked = Boolean(data?.auto_locked);
   const missingIconsCount = allTrophiesList.filter((t) => !t.iconUrl && !t.iconLocked).length;
 
+  const effectivePlatHours =
+    data?.specs?.hours && data.specs.hours !== "--"
+      ? data.specs.hours
+      : game?.hltb?.completionist || game?.hltb?.main_extra || game?.hltb?.main
+        ? `~${Math.round(game.hltb.completionist || game.hltb.main_extra || game.hltb.main)}h`
+        : "--";
+
   const platinumRows = data
     ? [
-        { label: "Horas del Platino", value: data.specs.hours },
+        { label: "Horas del Platino", value: effectivePlatHours },
         { label: "Dificultad", value: data.specs.difficulty },
         { label: "Mínimo de Partidas para el Platino", value: data.specs.minPlaythroughs },
         { label: "Trofeos Online", value: data.specs.onlineTrophies },
@@ -1359,7 +1374,11 @@ export default function TrophiesSection({
               <Loader2 className="h-3 w-3 animate-spin text-cyan-300" />
               {searchingIcons
                 ? "Buscando iconos en Exophase / LaPS4…"
-                : `Cargando lote (${totalTrophies}/${expectedTotal > totalTrophies ? expectedTotal : "…"})`}
+                : aiExpandProgress
+                  ? `Ampliando «Cómo lograrlo» con IA (${aiExpandProgress.done}/${aiExpandProgress.total})…`
+                  : updatingMissing
+                    ? "Analizando y ampliando trofeos con IA…"
+                    : `Cargando lote (${totalTrophies}/${expectedTotal > totalTrophies ? expectedTotal : "…"})`}
             </span>
           )}
         </div>

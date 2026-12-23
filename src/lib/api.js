@@ -83,6 +83,9 @@ import {
   shouldCheckTrophiesForGame,
   expandAllTrophiesHowToWithAi,
   extractStructuredTrophiesFromUrlOrHtml,
+  hasIncompletePlatinumSpecs,
+  normalizeSpecsObject,
+  resolveMissingPlatinumSpecs,
 } from "./trofeosPsn";
 export { detectPlayStationPlatform, fetchSingleTrophyHowTo, shouldCheckTrophiesForGame };
 import {
@@ -1139,6 +1142,21 @@ export async function getOrFetchGameTrophies(
     return cachedData;
   }
   const isManualTrophyList = Boolean(cachedData?.manual_override || cachedData?.auto_locked || game?.manual_json_override);
+  if (mode === "cached" && cachedData && hasIncompletePlatinumSpecs(cachedData.specs)) {
+    try {
+      const healedSpecs = await resolveMissingPlatinumSpecs(game, cachedData, {
+        allowAi: !getManualAiOnlyMode(),
+      });
+      cachedData.specs = healedSpecs;
+      await saveCachedTrophies(game.url, cachedData);
+    } catch {
+      cachedData.specs = normalizeSpecsObject(
+        cachedData.specs || {},
+        cachedData.trophies.filter((t) => !t.dlcGroup),
+        game?.hltb || null,
+      );
+    }
+  }
   if (mode === "cached" && isManualTrophyList) {
     return cachedData;
   }
@@ -1297,6 +1315,7 @@ export async function fetchAndSaveSingleTrophyHowTo(
       howTo: nextPrimaryHowTo,
       guideHowTo: preservedGuide,
       aiHowTo: nextAi,
+      aiExpandedExplicitly: Boolean(res.aiExpandedExplicitly || t.aiExpandedExplicitly || nextAi),
       howToSource: nextSource,
     };
   });
@@ -1322,7 +1341,11 @@ export async function fetchAndSaveSingleTrophyHowTo(
  *  2) Revisa el "Cómo lograrlo" de TODOS los trofeos de la ficha y los AMPLÍA con consejos verificados de IA sin borrar jamás la parte de Guía,
  *     guardando por separado `guideHowTo` (Guía) y `aiHowTo` (IA).
  */
-export async function completeAndExpandTrophiesWithAi(game, currentTrophiesData, { onPartialData = null } = {}) {
+export async function completeAndExpandTrophiesWithAi(
+  game,
+  currentTrophiesData,
+  { onPartialData = null, onProgress = null } = {},
+) {
   if (!game?.url || game?.ficha_locked) return { updatedData: currentTrophiesData, addedCount: 0, expandedCount: 0 };
 
   const freshRec = await getCachedTrophies(game.url).catch(() => null);
@@ -1330,8 +1353,13 @@ export async function completeAndExpandTrophiesWithAi(game, currentTrophiesData,
   const initialCount = baseData?.trophies?.length || 0;
   const isListLocked = Boolean(baseData?.manual_override || baseData?.auto_locked || game?.manual_json_override);
 
-  // Paso 1: Si no hay lista aún, o si no está bloqueada y faltan trofeos/specs del Platino, completar la estructura base
-  if (!baseData?.trophies?.length || !isListLocked) {
+  const expectedCount = Number(baseData?.expectedTotalTrophies) || 0;
+  const needsMoreTrophies = !baseData?.trophies?.length || (expectedCount > baseData.trophies.length);
+  const needsSpecsBefore = hasIncompletePlatinumSpecs(baseData?.specs);
+  let specsUpdatedNow = false;
+
+  // Paso 1.A: Pedir trofeos faltantes si aún no hay trofeos o si faltan trofeos en una lista no bloqueada
+  if (!baseData?.trophies?.length || (!isListLocked && needsMoreTrophies)) {
     const fetched = await getOrFetchGameTrophies(game, "missing_only", {
       manualAi: true,
       onPartialData: (partial) => {
@@ -1346,13 +1374,23 @@ export async function completeAndExpandTrophiesWithAi(game, currentTrophiesData,
   }
 
   if (!baseData?.trophies?.length) {
-    return { updatedData: null, addedCount: 0, expandedCount: 0 };
+    return { updatedData: null, addedCount: 0, expandedCount: 0, specsFilled: false };
+  }
+
+  // Paso 1.B: Rellenar SIEMPRE "Datos del Platino" (con web + IA + HLTB) si tenía algún "--", incluso en listas de LaPS4 / JSON Manual!
+  if (needsSpecsBefore || hasIncompletePlatinumSpecs(baseData.specs)) {
+    const completedSpecs = await resolveMissingPlatinumSpecs(game, baseData, { allowAi: true });
+    baseData = { ...baseData, specs: completedSpecs };
+    specsUpdatedNow = true;
+    await saveCachedTrophies(game.url, baseData);
+    onPartialData?.(baseData);
   }
 
   const addedCount = Math.max(0, baseData.trophies.length - initialCount);
 
   // Paso 2: Revisar el "Cómo lograrlo" de cada trofeo y ampliarlo con IA conservando intacta la parte de Guía
-  const { updatedData: expandedData, expandedCount } = await expandAllTrophiesHowToWithAi(game, baseData, {
+  const { updatedData: expandedData, expandedCount, specsFilled } = await expandAllTrophiesHowToWithAi(game, baseData, {
+    onProgress,
     onPartialData: (partialExpanded) => {
       if (partialExpanded?.trophies?.length) {
         saveCachedTrophies(game.url, partialExpanded).catch(() => {});
@@ -1376,6 +1414,7 @@ export async function completeAndExpandTrophiesWithAi(game, currentTrophiesData,
     updatedData: savedRec?.data || finalData,
     addedCount,
     expandedCount,
+    specsFilled: Boolean(specsUpdatedNow || specsFilled),
   };
 }
 
@@ -2136,21 +2175,45 @@ export async function applyImportedTrophyIconsPayload(game, currentTrophiesData,
   }
 
   const baseForCounts = finalTrophies.filter((t) => !t.dlcGroup);
+  const incomingRawSpecs =
+    (rawJson && typeof rawJson === "object" && (rawJson.specs || rawJson.game?.trophiesData?.specs || rawJson.trophiesData?.specs)) ||
+    {};
+  const mergedInputSpecs = {
+    ...(existingData?.specs || {}),
+    ...Object.fromEntries(
+      Object.entries(incomingRawSpecs).filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "--"),
+    ),
+  };
+
+  let resolvedSpecs = mergedInputSpecs;
+  if (hasIncompletePlatinumSpecs(mergedInputSpecs)) {
+    try {
+      resolvedSpecs = await resolveMissingPlatinumSpecs(
+        game,
+        { ...(existingData || {}), specs: mergedInputSpecs, trophies: finalTrophies },
+        { allowAi: !getManualAiOnlyMode() },
+      );
+    } catch {
+      resolvedSpecs = normalizeSpecsObject(
+        mergedInputSpecs,
+        baseForCounts.length ? baseForCounts : finalTrophies,
+        game?.hltb || null,
+      );
+    }
+  } else {
+    resolvedSpecs = normalizeSpecsObject(
+      mergedInputSpecs,
+      baseForCounts.length ? baseForCounts : finalTrophies,
+      game?.hltb || null,
+    );
+  }
+
   const nextData = {
     ...(existingData || {}),
     consoleBadge: consoleBadge || existingData?.consoleBadge || "PS5",
     sourceUrl: sourceUrl || existingData?.sourceUrl || null,
     counts: tallyGradeCountsSimple(baseForCounts.length ? baseForCounts : finalTrophies),
-    specs: existingData?.specs || {
-      hours: "--",
-      difficulty: "--",
-      minPlaythroughs: "--",
-      onlineTrophies: "--",
-      missableTrophies: String(baseForCounts.filter((t) => t.tags?.includes("Perdible")).length || "--"),
-      difficultyAffects: "--",
-      cheatsAffect: "--",
-      requiresPsPlus: "--",
-    },
+    specs: resolvedSpecs,
     trophies: finalTrophies,
     iconsResolved: finalTrophies.length > 0 && finalTrophies.every((t) => Boolean(t.iconUrl)),
   };

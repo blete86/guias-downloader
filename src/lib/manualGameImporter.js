@@ -1,3 +1,4 @@
+import { normalizeSpecsObject } from "./trofeosPsn";
 /**
  * Gestor de Actualización e Importación Manual de Fichas mediante Plantilla JSON (Modo Individual + Modo Listado Múltiple).
  *
@@ -415,22 +416,28 @@ export async function applyManualGamesJsonPayload(
 
       if (formattedList.length > 0) {
         const rawSpecs = rawTrBlock.specs || {};
-        const specs = {
-          hours: String(rawSpecs.hours || prevTr?.data?.specs?.hours || "--"),
-          difficulty: String(rawSpecs.difficulty || prevTr?.data?.specs?.difficulty || "--"),
-          minPlaythroughs: String(rawSpecs.minPlaythroughs || prevTr?.data?.specs?.minPlaythroughs || "--"),
-          onlineTrophies: String(rawSpecs.onlineTrophies ?? prevTr?.data?.specs?.onlineTrophies ?? "--"),
-          missableTrophies: String(
-            rawSpecs.missableTrophies && rawSpecs.missableTrophies !== "--"
-              ? rawSpecs.missableTrophies
-              : prevTr?.data?.specs?.missableTrophies && prevTr.data.specs.missableTrophies !== "--"
-                ? prevTr.data.specs.missableTrophies
-                : String(formattedList.filter((t) => !t.dlcGroup && t.tags?.includes("Perdible")).length),
-          ),
-          difficultyAffects: String(rawSpecs.difficultyAffects || prevTr?.data?.specs?.difficultyAffects || "--"),
-          cheatsAffect: String(rawSpecs.cheatsAffect || prevTr?.data?.specs?.cheatsAffect || "--"),
-          requiresPsPlus: String(rawSpecs.requiresPsPlus || prevTr?.data?.specs?.requiresPsPlus || "--"),
-        };
+        const prevSpecs = prevTr?.data?.specs || {};
+        const mergedRawSpecs = {};
+        for (const k of [
+          "hours",
+          "difficulty",
+          "minPlaythroughs",
+          "onlineTrophies",
+          "missableTrophies",
+          "difficultyAffects",
+          "cheatsAffect",
+          "requiresPsPlus",
+        ]) {
+          const rv = rawSpecs[k] !== undefined && rawSpecs[k] !== null && String(rawSpecs[k]).trim() !== "--" ? rawSpecs[k] : null;
+          const pv = prevSpecs[k] !== undefined && prevSpecs[k] !== null && String(prevSpecs[k]).trim() !== "--" ? prevSpecs[k] : null;
+          mergedRawSpecs[k] = rv ?? pv ?? "--";
+        }
+        const baseFormatted = formattedList.filter((t) => !t.dlcGroup);
+        const specs = normalizeSpecsObject(
+          mergedRawSpecs,
+          baseFormatted.length ? baseFormatted : formattedList,
+          updatedGame.hltb || null,
+        );
 
         const trPayload = {
           sourceId: "manual_json",

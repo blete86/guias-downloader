@@ -1224,16 +1224,45 @@ export async function getOrFetchGameTrophies(
   const mode =
     typeof modeOrBool === "boolean" ? (modeOrBool ? "full_reset" : "cached") : modeOrBool || "cached";
 
-  const cached = mode === "full_reset" ? null : await getCachedTrophies(game.url);
+  const storedGameForLock = await getCachedGame(game.url).catch(() => null);
+  const effectiveGame = storedGameForLock ? { ...storedGameForLock, ...game } : game;
+
+  const cached = mode === "full_reset" ? null : await getCachedTrophies(game.url, effectiveGame);
   const cachedData = cached?.data?.trophies?.length ? cached.data : null;
 
-  if (game?.ficha_locked) {
+  // Mostrar SIEMPRE al instante (0 ms) los trofeos guardados en local sin dejar jamás la sección vacía buscando!
+  if (cachedData) {
+    onPartialData?.(cachedData);
+  }
+
+  if (effectiveGame?.ficha_locked) {
     return cachedData;
   }
-  const isManualTrophyList = !bypassJsonProtection && Boolean(cachedData?.manual_override || cachedData?.auto_locked || game?.manual_json_override);
+
+  const hasAnyLockedManualTrophy = Boolean(
+    cachedData?.trophies?.some(
+      (t) => t?.iconLocked || t?.nameLocked || (t?.jsonProtectedFields && Object.keys(t.jsonProtectedFields).length > 0),
+    ),
+  );
+  const isManualTrophyList =
+    !bypassJsonProtection &&
+    Boolean(
+      cachedData?.manual_override ||
+        cachedData?.auto_locked ||
+        effectiveGame?.manual_json_override ||
+        (effectiveGame?.json_protected_fields && Object.keys(effectiveGame.json_protected_fields).length > 0) ||
+        hasAnyLockedManualTrophy,
+    );
+
+  // REGLA SAGRADA: Si los trofeos o la ficha proceden de JSON o tienen iconos/nombres manuales bloqueados,
+  // devolver `cachedData` DE INMEDIATO al entrar en la ficha SIN lanzar ninguna búsqueda web ni de IA!
+  if (mode === "cached" && isManualTrophyList) {
+    return cachedData;
+  }
+
   if (mode === "cached" && cachedData && hasIncompletePlatinumSpecs(cachedData.specs)) {
     try {
-      const healedSpecs = await resolveMissingPlatinumSpecs(game, cachedData, {
+      const healedSpecs = await resolveMissingPlatinumSpecs(effectiveGame, cachedData, {
         allowAi: !getManualAiOnlyMode(),
       });
       cachedData.specs = healedSpecs;
@@ -1242,12 +1271,9 @@ export async function getOrFetchGameTrophies(
       cachedData.specs = normalizeSpecsObject(
         cachedData.specs || {},
         cachedData.trophies.filter((t) => !t.dlcGroup),
-        game?.hltb || null,
+        effectiveGame?.hltb || null,
       );
     }
-  }
-  if (mode === "cached" && isManualTrophyList) {
-    return cachedData;
   }
 
   const wasInterruptedPartial =
@@ -1270,7 +1296,7 @@ export async function getOrFetchGameTrophies(
     if (cachedData && (!wasInterruptedPartial || getManualAiOnlyMode())) {
       return cachedData;
     }
-    if (!cachedData && alreadyAttemptedOnce) {
+    if (!cachedData && (alreadyAttemptedOnce || isManualTrophyList)) {
       return null;
     }
   }

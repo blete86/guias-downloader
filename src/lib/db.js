@@ -720,10 +720,82 @@ export async function getAllProgressMap() {
 }
 
 // ------------------------------------------------------------ Caché Local Persistente de Trofeos PlayStation
-export async function getCachedTrophies(gameUrl) {
+export async function getCachedTrophies(gameUrl, fallbackGameMeta = null) {
+  if (!gameUrl) return null;
   const db = await openDb();
-  const tx = db.transaction("trophies", "readonly");
-  return reqPromise(tx.objectStore("trophies").get(gameUrl));
+  const tx = db.transaction(["trophies", "games"], "readonly");
+  const direct = await reqPromise(tx.objectStore("trophies").get(gameUrl));
+  if (direct?.data?.trophies?.length) return direct;
+
+  if (!fallbackGameMeta) return direct || null;
+
+  const candNorms = new Set(
+    [
+      fallbackGameMeta.title,
+      fallbackGameMeta.original_title,
+      fallbackGameMeta.custom_title,
+      fallbackGameMeta.english_title,
+      fallbackGameMeta.name,
+      fallbackGameMeta.slug,
+    ]
+      .map((s) => normTrKeyDb(s || ""))
+      .filter((s) => s.length >= 3),
+  );
+  if (candNorms.size === 0) return direct || null;
+
+  const [allTrophies, allGames] = await Promise.all([
+    reqPromise(tx.objectStore("trophies").getAll()),
+    reqPromise(tx.objectStore("games").getAll()),
+  ]);
+
+  const gameByUrl = new Map((allGames || []).filter((g) => g?.url).map((g) => [g.url, g]));
+  let bestMatch = null;
+  let bestRank = -1;
+
+  for (const tr of allTrophies || []) {
+    if (!tr?.url || !tr?.data?.trophies?.length) continue;
+    const g = gameByUrl.get(tr.url);
+    const trNorms = [
+      tr.data?.psnEnglishTitle,
+      g?.title,
+      g?.original_title,
+      g?.custom_title,
+      g?.english_title,
+      g?.slug,
+    ]
+      .map((s) => normTrKeyDb(s || ""))
+      .filter((s) => s.length >= 3);
+
+    const isSameGame = trNorms.some((tn) => candNorms.has(tn));
+    if (!isSameGame) continue;
+
+    const lockedIconsCount = tr.data.trophies.filter((t) => Boolean(t?.iconLocked)).length;
+    const rank =
+      (tr.data.manual_override ? 10000 : 0) +
+      lockedIconsCount * 100 +
+      tr.data.trophies.length;
+    if (rank > bestRank) {
+      bestRank = rank;
+      bestMatch = tr;
+    }
+  }
+
+  if (bestMatch) {
+    // Espejar también bajo la URL actual para que en próximas lecturas sea directo en O(1)
+    try {
+      const wtx = db.transaction("trophies", "readwrite");
+      wtx.objectStore("trophies").put({
+        ...bestMatch,
+        url: gameUrl,
+      });
+      await txDone(wtx);
+    } catch {
+      // ignore
+    }
+    return { ...bestMatch, url: gameUrl };
+  }
+
+  return direct || null;
 }
 
 function normTrKeyDb(s = "") {

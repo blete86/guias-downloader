@@ -1,7 +1,7 @@
 {
   "name": "guias-downloader",
   "private": true,
-  "version": "1.51.0",
+  "version": "1.52.0",
   "description": "Guías Downloader — Buscador y descargador de guías de videojuegos en PDF (PWA serverless para GitHub Pages con IndexedDB y unión inteligente de PDFs)",
   "type": "module",
   "scripts": {

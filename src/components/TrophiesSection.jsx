@@ -812,6 +812,8 @@ export default function TrophiesSection({
           res &&
           !fichaLocked &&
           !res.auto_locked &&
+          !res.manual_override &&
+          !game?.manual_json_override &&
           !res.iconsResolved &&
           res.trophies?.some((t) => !t.iconUrl && !t.iconLocked)
         ) {

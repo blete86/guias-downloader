@@ -734,7 +734,7 @@ function normTrKeyDb(s = "") {
     .replace(/[^a-z0-9]+/g, "");
 }
 
-export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId = null } = {}) {
+export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId = null, allowPreviewBulkOverride = false } = {}) {
   const db = await openDb();
   const tx = db.transaction("trophies", "readwrite");
   const store = tx.objectStore("trophies");
@@ -747,7 +747,7 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
     const prevRec = await reqPromise(store.get(gameUrl));
     let safeData = data;
 
-    if (Array.isArray(prevRec?.data?.trophies) && Array.isArray(data?.trophies)) {
+    if (!allowPreviewBulkOverride && Array.isArray(prevRec?.data?.trophies) && Array.isArray(data?.trophies)) {
       const lockedByIdOrName = new Map();
       for (const pt of prevRec.data.trophies) {
         if (pt?.iconLocked && pt?.iconUrl) {

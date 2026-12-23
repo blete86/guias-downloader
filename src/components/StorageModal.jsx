@@ -78,11 +78,12 @@ import {
   scheduleAutoCloudSync,
 } from "../lib/cloudSync";
 import {
-  applyManualGamesJsonPayload,
   buildBatchGamesRequestTemplate,
   buildSingleGameRequestTemplate,
   getPlayingAndFavoritesDropdownList,
+  prepareManualGamesJsonPreview,
 } from "../lib/manualGameImporter";
+import JsonImportPreviewModal from "./JsonImportPreviewModal";
 import {
   APP_VERSION,
   clearEventLogsHistory,
@@ -705,6 +706,7 @@ export default function StorageModal({
 
   const [recentLogs, setRecentLogs] = useState(() => loadLastTwoEventLogs());
   const [manualDropActive, setManualDropActive] = useState(false);
+  const [jsonPreviewDrafts, setJsonPreviewDrafts] = useState(null);
   const [backupDropActive, setBackupDropActive] = useState(false);
 
   useEffect(() => {
@@ -1377,8 +1379,20 @@ export default function StorageModal({
     if (file) await processManualGameJsonFile(file);
   };
 
+  const selectedTargetPinned =
+    manualMode === "single" && manualTargetUrl && manualTargetUrl !== "__NEW__"
+      ? pinnedGames.find((p) => p.url === manualTargetUrl) || null
+      : null;
+  const isManualTargetLocked = Boolean(selectedTargetPinned?.fichaLocked);
+
   const processManualGameJsonFile = async (file) => {
     if (!file || busy) return;
+    if (isManualTargetLocked) {
+      const lockWarn = `La ficha de «${selectedTargetPinned?.title || "este juego"}» está bloqueada con el candado. Desbloquéala primero para subir un JSON.`;
+      notifyAppEvent(lockWarn, "err");
+      setManualLogs([{ time: new Date().toLocaleTimeString("es-ES"), level: "ERR", msg: lockWarn }]);
+      return;
+    }
 
     setBusy(true);
     setCopiedManualLog(false);
@@ -1386,7 +1400,7 @@ export default function StorageModal({
       {
         time: new Date().toLocaleTimeString("es-ES"),
         level: "INFO",
-        msg: `Leyendo archivo «${file.name}» (${Math.round(file.size / 1024) || 1} KB)…`,
+        msg: `Analizando vista previa de «${file.name}» (${Math.round(file.size / 1024) || 1} KB)…`,
       },
     ]);
 
@@ -1394,14 +1408,18 @@ export default function StorageModal({
       const rawText = await file.text();
       const effectiveTarget =
         manualMode === "single" && manualTargetUrl && manualTargetUrl !== "__NEW__" ? manualTargetUrl : "";
-      const res = await applyManualGamesJsonPayload(rawText, {
+      const prep = await prepareManualGamesJsonPreview(rawText, {
         mode: manualMode,
         targetGameUrl: effectiveTarget,
       });
-      setManualLogs(res.logs);
-      scheduleAutoCloudSync(900, { urgent: true });
-      await loadAll();
-      onMemoryChanged?.();
+      setManualLogs(prep.logs);
+      if (prep.blockedByLock) {
+        notifyAppEvent(prep.lockMessage || "La ficha destino está bloqueada con el candado.", "err");
+        return;
+      }
+      if (prep.ok && prep.draftGames?.length > 0) {
+        setJsonPreviewDrafts(prep.draftGames);
+      }
     } catch (err) {
       setManualLogs((prev) => [
         ...prev,
@@ -1882,7 +1900,7 @@ export default function StorageModal({
                         : "Favorito";
                   return (
                     <option key={pg.url} value={pg.url}>
-                      {pg.title} ({badge})
+                      {pg.fichaLocked ? "🔒 " : ""}{pg.title} ({pg.fichaLocked ? "BLOQUEADA" : badge})
                     </option>
                   );
                 })}
@@ -1915,12 +1933,19 @@ export default function StorageModal({
             <button
               type="button"
               data-testid="upload-manual-game-json-button"
-              disabled={busy}
-              onClick={() => manualJsonFileRef.current?.click()}
+              disabled={busy || isManualTargetLocked}
+              title={
+                isManualTargetLocked
+                  ? "Ficha bloqueada con el candado: desbloquéala en su página para poder subir un JSON"
+                  : "Subir o arrastrar archivo JSON para revisar su vista previa antes de aplicar"
+              }
+              onClick={() => {
+                if (!isManualTargetLocked) manualJsonFileRef.current?.click();
+              }}
               onDragOver={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                if (!busy) setManualDropActive(true);
+                if (!busy && !isManualTargetLocked) setManualDropActive(true);
               }}
               onDragLeave={() => setManualDropActive(false)}
               onDrop={handleManualGameJsonDrop}
@@ -1933,11 +1958,13 @@ export default function StorageModal({
             >
               <span className="inline-flex items-center gap-1.5">
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-                {manualDropActive
-                  ? "Suelta aquí el archivo .JSON"
-                  : manualMode === "single"
-                    ? "2. Subir o arrastrar JSON del Juego"
-                    : "2. Subir o arrastrar JSON Múltiple"}
+                {isManualTargetLocked
+                  ? "🔒 Ficha bloqueada (desbloquéala para subir JSON)"
+                  : manualDropActive
+                    ? "Suelta aquí el archivo .JSON"
+                    : manualMode === "single"
+                      ? "2. Subir JSON (Vista previa)"
+                      : "2. Subir JSON Múltiple (Vista previa)"}
               </span>
             </button>
           </div>
@@ -2835,6 +2862,24 @@ export default function StorageModal({
           )}
         </div>
       </DialogContent>
+
+      <JsonImportPreviewModal
+        open={Boolean(jsonPreviewDrafts?.length)}
+        initialDraftGames={jsonPreviewDrafts || []}
+        onClose={() => setJsonPreviewDrafts(null)}
+        onCommitted={async (res) => {
+          setJsonPreviewDrafts(null);
+          setManualLogs(res.logs || []);
+          await loadAll();
+          onMemoryChanged?.();
+          if (res.ok) {
+            notifyAppEvent(
+              `Importación JSON aplicada (${res.updatedCount} ${res.updatedCount === 1 ? "ficha actualizada" : "fichas actualizadas"}).`,
+              "ok",
+            );
+          }
+        }}
+      />
     </Dialog>
   );
 }

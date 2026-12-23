@@ -113,6 +113,71 @@ function tallyManualTrophies(list = []) {
 /**
  * Devuelve la lista combinada de juegos en Jugando y Favoritos para el desplegable de Modo Individual.
  */
+function normTrophyMatchKey(str = "") {
+  return String(str || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+function parseSingleRawTrophyEntry(tr, tIdx) {
+  const name = String(tr?.name || tr?.title || tr?.nombre || "").trim();
+  if (!name) return null;
+
+  const rawIcon = String(tr?.iconUrl || tr?.icon || tr?.icono || "").trim();
+  const icon = /^https?:\/\/|^data:image\//i.test(rawIcon) ? rawIcon : null;
+  const reqStr = String(tr?.requirement || tr?.description || tr?.descripcion || "").trim();
+  const howToStr = String(tr?.howTo || tr?.guide || "").trim();
+
+  const rawTags = Array.isArray(tr?.tags) ? tr.tags.map((x) => String(x || "").trim()).filter(Boolean) : [];
+  const normTags = [];
+  const isMissable =
+    Boolean(tr?.missable || tr?.perdible || tr?.isMissable) ||
+    rawTags.some((tg) => /perdible|missable/i.test(tg)) ||
+    (/\b(?:trofeo\s+perdible|perdible|missable)\b/i.test(`${reqStr} ${howToStr}`) &&
+      !/\b(?:no\s+es\s+perdible|imposible\s+de\s+perder|sin\s+trofeos?\s+perdibles?|not\s+missable|unmissable)\b/i.test(
+        `${reqStr} ${howToStr}`,
+      ));
+  if (isMissable) normTags.push("Perdible");
+  if (rawTags.some((tg) => /online|multijugador|multiplayer/i.test(tg))) normTags.push("Online");
+  if (!isMissable && rawTags.some((tg) => /historia|story/i.test(tg))) normTags.push("Historia");
+
+  let cleanReq = reqStr;
+  let cleanHowTo = howToStr;
+  let inlineDlc = null;
+  const inlineM =
+    cleanReq.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i) ||
+    cleanHowTo.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i);
+  if (inlineM) {
+    inlineDlc = (inlineM[1] || "Contenido descargable").trim();
+    cleanReq = cleanReq.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+    cleanHowTo = cleanHowTo.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+  }
+  const rawDlc = tr?.dlcGroup ?? tr?.dlc ?? tr?.expansion ?? inlineDlc ?? null;
+  const cleanDlc =
+    rawDlc &&
+    typeof rawDlc === "string" &&
+    rawDlc.trim() &&
+    !/^(?:base|juego\s+base|base\s+game|main\s+game|principal|none|null)$/i.test(rawDlc.trim())
+      ? rawDlc.trim()
+      : null;
+
+  return {
+    id: `${toCleanSlug(name).slice(0, 44)}-${tIdx + 1}`,
+    name,
+    enName: String(tr?.enName || "").trim(),
+    grade: normalizeManualGrade(tr?.grade || tr?.type, cleanDlc ? tIdx + 1 : tIdx),
+    iconUrl: icon,
+    requirement: cleanReq,
+    howTo: cleanHowTo,
+    howToSource: tr?.howToSource || (cleanHowTo ? "guide" : null),
+    detailUrl: tr?.detailUrl || null,
+    tags: normTags,
+    dlcGroup: cleanDlc,
+  };
+}
+
 export async function getPlayingAndFavoritesDropdownList() {
   const [playing, favorites] = await Promise.all([getAllPlaying(), getAllFavorites()]);
   const map = new Map();
@@ -124,6 +189,7 @@ export async function getPlayingAndFavoritesDropdownList() {
       title: p.name || p.title || p.url,
       inPlaying: true,
       inFavorites: false,
+      fichaLocked: false,
     });
   }
   for (const f of favorites || []) {
@@ -136,27 +202,153 @@ export async function getPlayingAndFavoritesDropdownList() {
         title: f.name || f.title || f.url,
         inPlaying: false,
         inFavorites: true,
+        fichaLocked: false,
       });
     }
   }
 
-  return Array.from(map.values()).sort((a, b) =>
-    (a.title || "").localeCompare(b.title || "", "es", { sensitivity: "base" }),
+  const list = Array.from(map.values());
+  await Promise.all(
+    list.map(async (entry) => {
+      const g = await getCachedGame(entry.url).catch(() => null);
+      if (g?.ficha_locked) entry.fichaLocked = true;
+    }),
   );
+
+  return list.sort((a, b) => (a.title || "").localeCompare(b.title || "", "es", { sensitivity: "base" }));
 }
 
+function buildTrophyComparisonRows(existingTrophies = [], incomingTrophies = []) {
+  const usedExistingIndices = new Set();
+  const existingByKey = new Map();
+
+  existingTrophies.forEach((et, eIdx) => {
+    const k = normTrophyMatchKey(et?.name);
+    if (k && !existingByKey.has(k)) existingByKey.set(k, { et, eIdx });
+    const ek = normTrophyMatchKey(et?.enName);
+    if (ek && !existingByKey.has(ek)) existingByKey.set(ek, { et, eIdx });
+  });
+
+  const rows = [];
+
+  // 1) Emparejar cada trofeo del JSON entrante contra los actuales de la app
+  incomingTrophies.forEach((inc, incIdx) => {
+    const ik = normTrophyMatchKey(inc.name);
+    const ienk = normTrophyMatchKey(inc.enName);
+    let hit = null;
+
+    const direct = (ik && existingByKey.get(ik)) || (ienk && existingByKey.get(ienk)) || null;
+    if (direct && !usedExistingIndices.has(direct.eIdx)) {
+      hit = direct;
+    }
+
+    if (!hit && ik.length >= 5) {
+      for (let eIdx = 0; eIdx < existingTrophies.length; eIdx += 1) {
+        if (usedExistingIndices.has(eIdx)) continue;
+        const ek = normTrophyMatchKey(existingTrophies[eIdx]?.name);
+        if (ek.length >= 5 && (ek.includes(ik) || ik.includes(ek))) {
+          hit = { et: existingTrophies[eIdx], eIdx };
+          break;
+        }
+      }
+    }
+
+    if (hit) {
+      usedExistingIndices.add(hit.eIdx);
+      const cur = hit.et;
+      rows.push({
+        rowId: `matched-${hit.eIdx}-${incIdx}`,
+        status: "matched", // Existe en la app y en el JSON
+        included: true, // Si el usuario lo elimina con la papelera -> excluded/deleted!
+        current: cur,
+        incoming: inc,
+        fields: {
+          name: Boolean(inc.name && inc.name !== cur.name),
+          enName: Boolean(inc.enName && inc.enName !== (cur.enName || "")),
+          grade: Boolean(inc.grade && inc.grade !== cur.grade),
+          iconUrl: Boolean(inc.iconUrl && !cur.iconLocked),
+          requirement: Boolean(inc.requirement && (!cur.requirement || inc.requirement !== cur.requirement)),
+          howTo: Boolean(inc.howTo && (!cur.howTo || inc.howTo.length >= (cur.howTo || "").length)),
+          tags: Boolean(inc.tags?.length),
+          dlcGroup: Boolean(inc.dlcGroup !== undefined && inc.dlcGroup !== (cur.dlcGroup || null)),
+        },
+      });
+    } else {
+      rows.push({
+        rowId: `new-${incIdx}`,
+        status: "new_in_json", // Solo viene en el JSON (podría ser nuevo/DLC o inventado por una IA -> se puede eliminar con 1 clic!)
+        included: true,
+        current: null,
+        incoming: inc,
+        fields: {
+          name: true,
+          enName: Boolean(inc.enName),
+          grade: true,
+          iconUrl: Boolean(inc.iconUrl),
+          requirement: Boolean(inc.requirement),
+          howTo: Boolean(inc.howTo),
+          tags: Boolean(inc.tags?.length),
+          dlcGroup: Boolean(inc.dlcGroup),
+        },
+      });
+    }
+  });
+
+  // 2) Trofeos que YA existen en la app pero NO venían en el JSON subido (para avisar de diferencia de conteo y elegir si conservarlos o borrarlos)
+  existingTrophies.forEach((et, eIdx) => {
+    if (usedExistingIndices.has(eIdx)) return;
+    rows.push({
+      rowId: `onlyapp-${eIdx}`,
+      status: "only_in_app",
+      included: true, // Por defecto conservamos los que ya tenía la app, pero el usuario puede eliminarlos si eran erróneos
+      current: et,
+      incoming: null,
+      fields: {
+        name: false,
+        enName: false,
+        grade: false,
+        iconUrl: false,
+        requirement: false,
+        howTo: false,
+        tags: false,
+        dlcGroup: false,
+      },
+    });
+  });
+
+  return rows;
+}
+
+function formatHltbDisplay(h) {
+  if (!h || (h.main == null && h.main_extra == null && h.completionist == null)) return "";
+  return `Historia: ${h.main ?? "--"}h · +Extras: ${h.main_extra ?? "--"}h · 100%: ${h.completionist ?? "--"}h`;
+}
+
+const SPEC_LABELS = {
+  hours: "Horas del Platino",
+  difficulty: "Dificultad",
+  minPlaythroughs: "Mínimo de Partidas",
+  onlineTrophies: "Trofeos Online",
+  missableTrophies: "Trofeos Perdibles",
+  difficultyAffects: "¿Influye la dificultad?",
+  cheatsAffect: "¿Activar trucos afecta?",
+  requiresPsPlus: "Requiere PS Plus",
+};
+
 /**
- * Procesa e importa un JSON manual (Modo Individual o Modo Listado Múltiple) con registro detallado de diagnóstico.
+ * Lee y analiza un archivo JSON (de 1 o varios juegos, o un JSON puro de trofeos/iconos para un juego concreto)
+ * SIN escribir nada todavía en IndexedDB, devolviendo el borrador comparativo completo (Actual en App vs Nuevo en JSON)
+ * para mostrarlo en la ventana emergente de Vista Previa y Selección Granular.
  */
-export async function applyManualGamesJsonPayload(
+export async function prepareManualGamesJsonPreview(
   rawJsonText,
-  { mode = "single", targetGameUrl = "" } = {},
+  { mode = "single", targetGameUrl = "", forcedSingleGame = null } = {},
 ) {
   const logs = [];
   const pushLog = (level, msg) => {
     logs.push({
       time: new Date().toLocaleTimeString("es-ES"),
-      level, // "OK" | "WARN" | "ERR" | "INFO"
+      level,
       msg,
     });
   };
@@ -166,73 +358,130 @@ export async function applyManualGamesJsonPayload(
     parsed = typeof rawJsonText === "string" ? JSON.parse(rawJsonText) : rawJsonText;
   } catch (err) {
     pushLog("ERR", `Error de sintaxis JSON: ${err?.message || "archivo mal formado"}. Verifica comas y comillas.`);
-    return { ok: false, updatedCount: 0, logs };
+    return { ok: false, blockedByLock: false, draftGames: [], logs };
   }
 
   if (!parsed || typeof parsed !== "object") {
     pushLog("ERR", "El archivo JSON está vacío o no contiene un objeto válido.");
-    return { ok: false, updatedCount: 0, logs };
+    return { ok: false, blockedByLock: false, draftGames: [], logs };
   }
 
-  // Detectar si el usuario subió por error la plantilla de solicitud vacía en vez del JSON de respuesta
-  if (parsed.schema === "guias-downloader-solicitud-ia-v1" && !parsed.games && !parsed.game && !parsed.title) {
+  if (
+    /^guias-downloader-solicitud-/i.test(String(parsed.schema || "")) &&
+    !parsed.games &&
+    !parsed.game &&
+    !parsed.title &&
+    !parsed.trophies
+  ) {
     pushLog(
       "WARN",
-      "Has subido la Plantilla de Solicitud. Esa plantilla es para enviársela primero al asistente en el chat y que te devuelva el JSON relleno con los datos del juego.",
+      "Has subido la Plantilla de Solicitud vacía. Envíasela primero a una IA para que te devuelva el JSON con los datos reales.",
     );
-    return { ok: false, updatedCount: 0, logs };
+    return { ok: false, blockedByLock: false, draftGames: [], logs };
   }
 
-  // Extraer lista de entradas de juego según formato (array directo, { games: [...] }, { game: {...} } o ficha raíz {...})
+  // Bloqueo inmediato si nos están subiendo un JSON directamente dentro de una ficha concreta y esa ficha tiene el candado cerrado
+  if (forcedSingleGame?.url) {
+    const freshForced = (await getCachedGame(forcedSingleGame.url).catch(() => null)) || forcedSingleGame;
+    if (freshForced?.ficha_locked) {
+      const lockMsg = `🔒 La ficha de «${freshForced.title || "este juego"}» está bloqueada con el candado. Desbloquéala primero si deseas subir un JSON.`;
+      pushLog("ERR", lockMsg);
+      return { ok: false, blockedByLock: true, lockMessage: lockMsg, draftGames: [], logs };
+    }
+  }
+
+  // Detectar entradas de juegos o lista pura de trofeos/iconos
   let entries = [];
-  if (Array.isArray(parsed)) {
-    entries = parsed;
+  if (forcedSingleGame?.url) {
+    // Subido desde dentro de la ficha de un juego concreto (p. ej. Opción 1 de Trofeos o ficha completa)
+    if (parsed.game && typeof parsed.game === "object") {
+      entries = [{ ...parsed.game, url: forcedSingleGame.url }];
+    } else if (Array.isArray(parsed)) {
+      entries = [{ title: forcedSingleGame.title, url: forcedSingleGame.url, trophies: parsed }];
+    } else if (Array.isArray(parsed.trophies)) {
+      entries = [
+        {
+          ...parsed,
+          title: parsed.title || parsed.gameTitle || forcedSingleGame.title,
+          url: forcedSingleGame.url,
+          trophiesData: {
+            consoleBadge: parsed.console || parsed.consoleBadge || "PS5",
+            sourceUrl: parsed.sourceUrl || null,
+            specs: parsed.specs || {},
+            trophies: parsed.trophies,
+          },
+        },
+      ];
+    } else if (Array.isArray(parsed.games) && parsed.games.length > 0) {
+      entries = [{ ...parsed.games[0], url: forcedSingleGame.url }];
+    } else {
+      // Diccionario simple { "Nombre trofeo": "https://...png" } o ficha raíz
+      const dictPairs = Object.entries(parsed).filter(
+        ([k, v]) => !k.startsWith("_") && typeof v === "string" && /^https?:\/\//i.test(v.trim()),
+      );
+      if (dictPairs.length > 0 && !parsed.title && !parsed.trophiesData) {
+        entries = [
+          {
+            title: forcedSingleGame.title,
+            url: forcedSingleGame.url,
+            trophies: dictPairs.map(([name, iconUrl]) => ({ name, iconUrl })),
+          },
+        ];
+      } else {
+        entries = [{ ...parsed, url: forcedSingleGame.url }];
+      }
+    }
+  } else if (Array.isArray(parsed)) {
+    // Distinguir si es un array de juegos o un array de trofeos
+    const looksLikeTrophiesArray =
+      parsed.length > 0 &&
+      parsed[0] &&
+      !parsed[0].trophiesData &&
+      !parsed[0].screenshots &&
+      (parsed[0].grade || parsed[0].requirement || parsed[0].iconUrl || parsed[0].howTo);
+    if (looksLikeTrophiesArray && targetGameUrl) {
+      entries = [{ url: targetGameUrl, trophies: parsed }];
+    } else {
+      entries = parsed;
+    }
   } else if (Array.isArray(parsed.games)) {
     entries = parsed.games;
   } else if (parsed.game && typeof parsed.game === "object") {
     entries = [parsed.game];
-  } else if (parsed.title || parsed.name || parsed.trophiesData || parsed.trophies || parsed.screenshots) {
+  } else if (parsed.title || parsed.name || parsed.gameTitle || parsed.trophiesData || parsed.trophies || parsed.screenshots) {
     entries = [parsed];
   }
 
   if (entries.length === 0) {
-    pushLog(
-      "ERR",
-      "No se encontraron datos de juegos en el JSON. Se esperaba un objeto con 'title'/'games' o una lista de fichas.",
-    );
-    return { ok: false, updatedCount: 0, logs };
-  }
-
-  if (mode === "single" && entries.length > 1) {
-    pushLog(
-      "INFO",
-      `Se detectaron ${entries.length} juegos en el archivo: cambiando automáticamente a importación de listado múltiple.`,
-    );
+    pushLog("ERR", "No se encontraron datos válidos de juegos ni de trofeos en el JSON seleccionado.");
+    return { ok: false, blockedByLock: false, draftGames: [], logs };
   }
 
   const guidesIndex = await getAllGuidesIndex().catch(() => []);
   const allFavs = await getAllFavorites().catch(() => []);
   const allPlay = await getAllPlaying().catch(() => []);
 
-  let updatedCount = 0;
+  const draftGames = [];
+  let lockedSkippedCount = 0;
 
   for (let idx = 0; idx < entries.length; idx += 1) {
     const item = entries[idx];
-    if (!item || typeof item !== "object") {
-      pushLog("WARN", `Entrada #${idx + 1} ignorada: no es un objeto válido.`);
-      continue;
-    }
+    if (!item || typeof item !== "object") continue;
 
-    const rawTitle = String(item.title || item.name || "").trim();
-    const useExplicitTarget = mode === "single" && entries.length === 1 && Boolean(targetGameUrl);
+    const rawTitle = String(item.title || item.name || item.gameTitle || "").trim();
+    const useExplicitTarget = Boolean(forcedSingleGame?.url) || (mode === "single" && entries.length === 1 && Boolean(targetGameUrl));
 
-    let resolvedUrl = useExplicitTarget ? targetGameUrl : String(item.url || "").trim();
+    let resolvedUrl = forcedSingleGame?.url
+      ? forcedSingleGame.url
+      : useExplicitTarget
+        ? targetGameUrl
+        : String(item.url || "").trim();
+
     let existingFicha = resolvedUrl ? await getCachedGame(resolvedUrl).catch(() => null) : null;
 
-    // Si no viene URL fija (ej. Modo Listado Múltiple con 5 juegos nuevos), buscar si coincide con Jugando, Favoritos o con una guía existente de Eliteguías!
     if (!resolvedUrl) {
       if (!rawTitle) {
-        pushLog("ERR", `Juego #${idx + 1}: falta el campo obligatorio 'title' (nombre del juego).`);
+        pushLog("WARN", `Entrada #${idx + 1} omitida: no incluye título ni juego destino.`);
         continue;
       }
       const normT = normalize(rawTitle);
@@ -255,218 +504,528 @@ export async function applyManualGamesJsonPayload(
       existingFicha = await getCachedGame(resolvedUrl).catch(() => null);
     }
 
-    const finalTitle = rawTitle || existingFicha?.title || "Juego importado";
-    const slug = existingFicha?.slug || toCleanSlug(finalTitle);
-    const isCatalog =
-      existingFicha?.is_catalog_only ??
-      (resolvedUrl.startsWith("catalog://") && !(existingFicha?.sections?.length > 0));
-
-    // Portada
-    const incomingCover = String(item.cover_art || item.custom_cover_art || item.cover || "").trim() || null;
-    if (incomingCover && !/^https?:\/\//i.test(incomingCover)) {
-      pushLog("WARN", `[${finalTitle}] La URL de portada ('cover_art') no empieza por http(s):// y fue omitida.`);
-    }
-    const validCover = incomingCover && /^https?:\/\//i.test(incomingCover) ? incomingCover : null;
-
-    // Capturas de Gameplay
-    let validScreenshots = existingFicha?.screenshots || [];
-    if (Array.isArray(item.screenshots)) {
-      const filteredShots = item.screenshots
-        .map((u) => String(u || "").trim())
-        .filter((u) => /^https?:\/\//i.test(u));
-      if (filteredShots.length < item.screenshots.length) {
-        pushLog(
-          "WARN",
-          `[${finalTitle}] Se descartaron ${item.screenshots.length - filteredShots.length} URLs de imágenes mal formadas.`,
-        );
+    // REGLA ESTRICTA: Si el juego destino está bloqueado con el candado (`ficha_locked`), NO permitir subirle JSON!
+    if (existingFicha?.ficha_locked) {
+      lockedSkippedCount += 1;
+      const lockMsg = `🔒 [${existingFicha.title || rawTitle}] Ficha bloqueada con el candado: no se puede modificar por JSON mientras esté bloqueada.`;
+      pushLog("ERR", lockMsg);
+      if (entries.length === 1) {
+        return { ok: false, blockedByLock: true, lockMessage: lockMsg, draftGames: [], logs };
       }
-      if (filteredShots.length > 0) {
-        validScreenshots = filteredShots.slice(0, 9);
-      }
+      continue;
     }
 
-    // Vídeo Gameplay YouTube
+    const displayTitle = rawTitle || existingFicha?.title || forcedSingleGame?.title || "Juego importado";
+    const prevTrRec = await getCachedTrophies(resolvedUrl).catch(() => null);
+    const existingTrophiesData = prevTrRec?.data || null;
+    const existingTrophies = Array.isArray(existingTrophiesData?.trophies) ? existingTrophiesData.trophies : [];
+
+    // Evaluar campos de Ficha General disponibles en el JSON vs actuales en la App
+    const incomingCover = String(item.cover_art || item.custom_cover_art || item.cover || "").trim();
+    const validCover = /^https?:\/\//i.test(incomingCover) ? incomingCover : null;
+
+    const validShots = Array.isArray(item.screenshots)
+      ? item.screenshots.map((u) => String(u || "").trim()).filter((u) => /^https?:\/\//i.test(u)).slice(0, 9)
+      : null;
+
     const rawYt = item.youtube_embed || item.youtube_url || "";
-    let ytEmbed = existingFicha?.youtube_embed || null;
-    if (rawYt) {
-      const parsedEmbed = resolveYoutubeEmbedUrl(rawYt);
-      if (parsedEmbed) {
-        ytEmbed = parsedEmbed;
-      } else {
-        pushLog("WARN", `[${finalTitle}] No se pudo extraer un ID válido de YouTube desde '${rawYt}'.`);
+    const validYtEmbed = rawYt ? resolveYoutubeEmbedUrl(rawYt) : null;
+
+    const toNum = (v) => (v !== null && v !== undefined && v !== "" && !Number.isNaN(Number(v)) ? Number(v) : null);
+    const incomingHltb =
+      item.hltb && typeof item.hltb === "object"
+        ? {
+            main: toNum(item.hltb.main),
+            main_extra: toNum(item.hltb.main_extra ?? item.hltb.mainExtra),
+            completionist: toNum(item.hltb.completionist),
+            hltbId: item.hltb_id || item.hltb.hltbId || null,
+          }
+        : null;
+    const hasIncomingHltb = Boolean(
+      incomingHltb && (incomingHltb.main != null || incomingHltb.main_extra != null || incomingHltb.completionist != null),
+    );
+
+    const incomingMcScore =
+      item.metacritic_score !== undefined && item.metacritic_score !== null && !Number.isNaN(Number(item.metacritic_score))
+        ? Math.round(Number(item.metacritic_score))
+        : null;
+    const incomingMcLink = item.metacritic_link ? String(item.metacritic_link).trim() : null;
+
+    const metadataFields = [
+      {
+        key: "title",
+        label: "Título",
+        currentVal: existingFicha?.title || "",
+        incomingVal: rawTitle || "",
+        hasIncoming: Boolean(rawTitle),
+        selected: Boolean(rawTitle && (!existingFicha?.title || rawTitle !== existingFicha.title)),
+      },
+      {
+        key: "english_title",
+        label: "Título internacional (EN)",
+        currentVal: existingFicha?.english_title || "",
+        incomingVal: String(item.english_title || "").trim(),
+        hasIncoming: Boolean(item.english_title && String(item.english_title).trim()),
+        selected: Boolean(item.english_title && String(item.english_title).trim() !== (existingFicha?.english_title || "")),
+      },
+      {
+        key: "platform",
+        label: "Plataformas",
+        currentVal: existingFicha?.platform || "",
+        incomingVal: String(item.platform || "").trim(),
+        hasIncoming: Boolean(item.platform && String(item.platform).trim()),
+        selected: Boolean(item.platform && String(item.platform).trim() !== (existingFicha?.platform || "")),
+      },
+      {
+        key: "developer",
+        label: "Desarrollador",
+        currentVal: existingFicha?.developer || "",
+        incomingVal: item.developer != null ? String(item.developer).trim() : "",
+        hasIncoming: Boolean(item.developer && String(item.developer).trim()),
+        selected: Boolean(item.developer && String(item.developer).trim() !== (existingFicha?.developer || "")),
+      },
+      {
+        key: "publisher",
+        label: "Editora / Distribuidora",
+        currentVal: existingFicha?.publisher || "",
+        incomingVal: item.publisher != null ? String(item.publisher).trim() : "",
+        hasIncoming: Boolean(item.publisher && String(item.publisher).trim()),
+        selected: Boolean(item.publisher && String(item.publisher).trim() !== (existingFicha?.publisher || "")),
+      },
+      {
+        key: "release",
+        label: "Fecha de lanzamiento",
+        currentVal: existingFicha?.release || "",
+        incomingVal: item.release != null ? String(item.release).trim() : "",
+        hasIncoming: Boolean(item.release && String(item.release).trim()),
+        selected: Boolean(item.release && String(item.release).trim() !== (existingFicha?.release || "")),
+      },
+      {
+        key: "cover_art",
+        label: "Portada (URL HD)",
+        currentVal: existingFicha?.custom_cover_art || existingFicha?.cover_art || existingFicha?.cover || "",
+        incomingVal: validCover || "",
+        hasIncoming: Boolean(validCover),
+        selected: Boolean(validCover),
+        isImage: true,
+      },
+      {
+        key: "metacritic_score",
+        label: "Nota Metacritic",
+        currentVal: existingFicha?.metacritic_score != null ? String(existingFicha.metacritic_score) : "",
+        incomingVal: incomingMcScore != null ? String(incomingMcScore) : "",
+        hasIncoming: incomingMcScore != null,
+        selected: incomingMcScore != null,
+      },
+      {
+        key: "metacritic_link",
+        label: "Enlace Metacritic",
+        currentVal: existingFicha?.metacritic_link || "",
+        incomingVal: incomingMcLink || "",
+        hasIncoming: Boolean(incomingMcLink),
+        selected: Boolean(incomingMcLink),
+      },
+      {
+        key: "hltb",
+        label: "Duración HowLongToBeat",
+        currentVal: formatHltbDisplay(existingFicha?.hltb),
+        incomingVal: formatHltbDisplay(incomingHltb),
+        rawIncomingHltb: incomingHltb,
+        hasIncoming: hasIncomingHltb,
+        selected: hasIncomingHltb,
+      },
+      {
+        key: "youtube_embed",
+        label: "Vídeo Gameplay (YouTube)",
+        currentVal: existingFicha?.youtube_embed || "",
+        incomingVal: validYtEmbed || "",
+        hasIncoming: Boolean(validYtEmbed),
+        selected: Boolean(validYtEmbed),
+      },
+      {
+        key: "screenshots",
+        label: "Imágenes Gameplay",
+        currentVal: existingFicha?.screenshots?.length ? `${existingFicha.screenshots.length} imágenes actuales` : "",
+        incomingVal: validShots?.length ? `${validShots.length} imágenes en JSON` : "",
+        rawIncomingScreenshots: validShots || [],
+        hasIncoming: Boolean(validShots && validShots.length > 0),
+        selected: Boolean(validShots && validShots.length > 0),
+      },
+    ];
+
+    // Si es un juego completamente nuevo que aún no existe en la app, activar por defecto el título y campos con valor
+    if (!existingFicha) {
+      for (const mf of metadataFields) {
+        if (mf.hasIncoming) mf.selected = true;
       }
     }
 
-    // HowLongToBeat
-    let hltbObj = existingFicha?.hltb || null;
-    if (item.hltb && typeof item.hltb === "object") {
-      const toNum = (v) => (v !== null && v !== undefined && v !== "" && !Number.isNaN(Number(v)) ? Number(v) : null);
-      hltbObj = {
-        main: toNum(item.hltb.main) ?? existingFicha?.hltb?.main ?? null,
-        main_extra: toNum(item.hltb.main_extra ?? item.hltb.mainExtra) ?? existingFicha?.hltb?.main_extra ?? null,
-        completionist: toNum(item.hltb.completionist) ?? existingFicha?.hltb?.completionist ?? null,
-        name: finalTitle,
+    // Evaluar Datos del Platino (`specs`) y lista de Trofeos
+    const rawTrBlock =
+      item.trophiesData ||
+      (Array.isArray(item.trophies)
+        ? { trophies: item.trophies, specs: item.specs, consoleBadge: item.console || item.consoleBadge, sourceUrl: item.sourceUrl }
+        : null);
+
+    const parsedIncomingTrophies = Array.isArray(rawTrBlock?.trophies)
+      ? rawTrBlock.trophies.map((tr, tIdx) => parseSingleRawTrophyEntry(tr, tIdx)).filter(Boolean)
+      : [];
+
+    const specFields = Object.entries(SPEC_LABELS).map(([sKey, sLabel]) => {
+      const curVal = existingTrophiesData?.specs?.[sKey] && existingTrophiesData.specs[sKey] !== "--"
+        ? String(existingTrophiesData.specs[sKey])
+        : "";
+      const incRaw = rawTrBlock?.specs?.[sKey];
+      const incVal = incRaw !== undefined && incRaw !== null && String(incRaw).trim() !== "--" ? String(incRaw).trim() : "";
+      return {
+        key: sKey,
+        label: sLabel,
+        currentVal: curVal,
+        incomingVal: incVal,
+        hasIncoming: Boolean(incVal),
+        selected: Boolean(incVal && incVal !== curVal),
+      };
+    });
+
+    const trophyRows =
+      parsedIncomingTrophies.length > 0 || existingTrophies.length > 0
+        ? buildTrophyComparisonRows(existingTrophies, parsedIncomingTrophies)
+        : [];
+
+    draftGames.push({
+      draftId: `draft-${idx}-${resolvedUrl}`,
+      included: true,
+      resolvedUrl,
+      displayTitle,
+      isExistingGame: Boolean(existingFicha),
+      existingFicha,
+      existingTrophiesData,
+      consoleBadge: rawTrBlock?.consoleBadge === "PS4" ? "PS4" : (existingTrophiesData?.consoleBadge || "PS5"),
+      sourceUrl: rawTrBlock?.sourceUrl || existingTrophiesData?.sourceUrl || null,
+      appTrophyCount: existingTrophies.length,
+      jsonTrophyCount: parsedIncomingTrophies.length,
+      hasTrophyCountMismatch:
+        existingTrophies.length > 0 &&
+        parsedIncomingTrophies.length > 0 &&
+        existingTrophies.length !== parsedIncomingTrophies.length,
+      metadataFields,
+      specFields,
+      trophyRows: parsedIncomingTrophies.length > 0 ? trophyRows : [],
+    });
+  }
+
+  if (draftGames.length === 0) {
+    return {
+      ok: false,
+      blockedByLock: lockedSkippedCount > 0,
+      lockMessage: lockedSkippedCount > 0 ? "Todos los juegos del JSON están bloqueados con el candado." : "",
+      draftGames: [],
+      logs,
+    };
+  }
+
+  return {
+    ok: true,
+    blockedByLock: false,
+    draftGames,
+    logs,
+  };
+}
+
+/**
+ * Aplica definitivamente a IndexedDB (y sincroniza con KV) ÚNICAMENTE los juegos, campos y trofeos
+ * que el usuario haya dejado marcados en la ventana emergente de Vista Previa (excluyendo cualquier trofeo eliminado).
+ */
+export async function commitManualGamesPreviewSelection(draftGames = [], { bakeIconFn = null } = {}) {
+  const logs = [];
+  const pushLog = (level, msg) => {
+    logs.push({
+      time: new Date().toLocaleTimeString("es-ES"),
+      level,
+      msg,
+    });
+  };
+
+  let updatedCount = 0;
+  let lastUpdatedGame = null;
+  let lastUpdatedTrophies = null;
+
+  for (const draft of draftGames) {
+    if (!draft?.included) {
+      pushLog("INFO", `[${draft?.displayTitle || "Juego"}] Omitido por selección del usuario.`);
+      continue;
+    }
+
+    // Verificar candado una vez más antes de escribir
+    const latestStoredGame = (await getCachedGame(draft.resolvedUrl).catch(() => null)) || draft.existingFicha;
+    if (latestStoredGame?.ficha_locked) {
+      pushLog("ERR", `🔒 [${draft.displayTitle}] No aplicado: la ficha está bloqueada con el candado.`);
+      continue;
+    }
+
+    const fieldMap = new Map((draft.metadataFields || []).map((f) => [f.key, f]));
+    const pickMeta = (key, fallbackVal) => {
+      const f = fieldMap.get(key);
+      if (f && f.selected && f.hasIncoming) return f.incomingVal;
+      return fallbackVal;
+    };
+
+    const chosenTitle = pickMeta("title", latestStoredGame?.title || draft.displayTitle || "Juego");
+    const slug = latestStoredGame?.slug || toCleanSlug(chosenTitle);
+    const isCatalog =
+      latestStoredGame?.is_catalog_only ??
+      (draft.resolvedUrl.startsWith("catalog://") && !(latestStoredGame?.sections?.length > 0));
+
+    const coverField = fieldMap.get("cover_art");
+    const chosenCover =
+      coverField?.selected && coverField?.hasIncoming
+        ? coverField.incomingVal
+        : (latestStoredGame?.custom_cover_art || latestStoredGame?.cover_art || latestStoredGame?.cover || null);
+
+    const shotsField = fieldMap.get("screenshots");
+    const chosenScreenshots =
+      shotsField?.selected && shotsField?.hasIncoming
+        ? shotsField.rawIncomingScreenshots
+        : (latestStoredGame?.screenshots || []);
+
+    const ytField = fieldMap.get("youtube_embed");
+    const chosenYoutube =
+      ytField?.selected && ytField?.hasIncoming
+        ? ytField.incomingVal
+        : (latestStoredGame?.youtube_embed || null);
+
+    const hltbField = fieldMap.get("hltb");
+    let chosenHltb = latestStoredGame?.hltb || null;
+    if (hltbField?.selected && hltbField?.hasIncoming && hltbField.rawIncomingHltb) {
+      const incH = hltbField.rawIncomingHltb;
+      chosenHltb = {
+        main: incH.main ?? latestStoredGame?.hltb?.main ?? null,
+        main_extra: incH.main_extra ?? latestStoredGame?.hltb?.main_extra ?? null,
+        completionist: incH.completionist ?? latestStoredGame?.hltb?.completionist ?? null,
+        hltbId: incH.hltbId || latestStoredGame?.hltb_id || latestStoredGame?.hltb?.hltbId || null,
+        name: chosenTitle,
       };
     }
 
-    // Metacritic
-    const mcScore =
-      item.metacritic_score !== undefined && item.metacritic_score !== null && !Number.isNaN(Number(item.metacritic_score))
-        ? Math.round(Number(item.metacritic_score))
-        : (existingFicha?.metacritic_score ?? null);
-    const mcLink = String(item.metacritic_link || existingFicha?.metacritic_link || "").trim() || null;
+    const mcScoreField = fieldMap.get("metacritic_score");
+    const chosenMcScore =
+      mcScoreField?.selected && mcScoreField?.hasIncoming
+        ? Number(mcScoreField.incomingVal)
+        : (latestStoredGame?.metacritic_score ?? null);
 
+    const mcLinkField = fieldMap.get("metacritic_link");
+    const chosenMcLink =
+      mcLinkField?.selected && mcLinkField?.hasIncoming
+        ? mcLinkField.incomingVal
+        : (latestStoredGame?.metacritic_link || null);
+
+    const nowTs = Date.now();
     const updatedGame = {
-      ...(existingFicha || {}),
-      url: resolvedUrl,
+      ...(latestStoredGame || {}),
+      url: draft.resolvedUrl,
       slug,
-      title: finalTitle,
-      original_title: existingFicha?.original_title || finalTitle,
-      custom_title: rawTitle || existingFicha?.custom_title || null,
-      english_title: String(item.english_title || existingFicha?.english_title || finalTitle).trim(),
-      platform: String(item.platform || existingFicha?.platform || "PS5").trim(),
-      developer: item.developer !== undefined ? String(item.developer || "").trim() || null : (existingFicha?.developer ?? null),
-      publisher: item.publisher !== undefined ? String(item.publisher || "").trim() || null : (existingFicha?.publisher ?? null),
-      release: item.release !== undefined ? String(item.release || "").trim() || null : (existingFicha?.release ?? null),
-      cover: validCover || existingFicha?.cover || null,
-      cover_art: validCover || existingFicha?.cover_art || null,
-      custom_cover_art: validCover || existingFicha?.custom_cover_art || null,
-      banner: existingFicha?.banner || validCover || null,
-      sections: existingFicha?.sections || [],
-      has_text_guide: Boolean(existingFicha?.sections?.length) && !isCatalog,
+      title: chosenTitle,
+      original_title: latestStoredGame?.original_title || chosenTitle,
+      custom_title:
+        fieldMap.get("title")?.selected && fieldMap.get("title")?.hasIncoming
+          ? chosenTitle
+          : (latestStoredGame?.custom_title ?? null),
+      english_title: pickMeta("english_title", latestStoredGame?.english_title || chosenTitle),
+      platform: pickMeta("platform", latestStoredGame?.platform || "PS5"),
+      developer: pickMeta("developer", latestStoredGame?.developer ?? null) || null,
+      publisher: pickMeta("publisher", latestStoredGame?.publisher ?? null) || null,
+      release: pickMeta("release", latestStoredGame?.release ?? null) || null,
+      cover: chosenCover,
+      cover_art: chosenCover,
+      custom_cover_art:
+        coverField?.selected && coverField?.hasIncoming ? chosenCover : (latestStoredGame?.custom_cover_art ?? null),
+      banner: latestStoredGame?.banner || chosenCover,
+      sections: latestStoredGame?.sections || [],
+      has_text_guide: Boolean(latestStoredGame?.sections?.length) && !isCatalog,
       is_catalog_only: isCatalog,
-      metacritic_score: mcScore,
-      metacritic_link: mcLink,
-      hltb: hltbObj,
-      youtube_embed: ytEmbed,
+      metacritic_score: chosenMcScore,
+      metacritic_link: chosenMcLink,
+      hltb_id: chosenHltb?.hltbId || latestStoredGame?.hltb_id || null,
+      hltb: chosenHltb,
+      youtube_embed: chosenYoutube,
       youtube_link:
-        existingFicha?.youtube_link ||
-        `https://www.youtube.com/results?search_query=${encodeURIComponent(`${finalTitle} gameplay español`)}`,
-      screenshots: validScreenshots,
-      extras_loaded: true,
-      extras_version: 10,
-      manual_json_override: true,
-      cached_at: new Date().toISOString(),
-      updated_ts: Date.now(),
+        latestStoredGame?.youtube_link ||
+        `https://www.youtube.com/results?search_query=${encodeURIComponent(`${chosenTitle} gameplay español`)}`,
+      screenshots: chosenScreenshots,
+      extras_loaded: Boolean(latestStoredGame?.extras_loaded || true),
+      extras_version: Math.max(Number(latestStoredGame?.extras_version) || 0, 11),
+      cached_at: new Date(nowTs).toISOString(),
+      updated_ts: nowTs,
     };
 
     await saveCachedGame(updatedGame);
+    lastUpdatedGame = updatedGame;
 
-    // Trofeos PlayStation (si vienen en trophiesData o trophies)
-    const rawTrBlock = item.trophiesData || (Array.isArray(item.trophies) ? { trophies: item.trophies, specs: item.specs } : null);
+    // Procesar Trofeos si este borrador incluía filas de trofeos o cambios en specs
     let savedTrophiesCount = 0;
+    const hasTrophyRows = Array.isArray(draft.trophyRows) && draft.trophyRows.length > 0;
+    const hasSelectedSpecs = Array.isArray(draft.specFields) && draft.specFields.some((sf) => sf.selected && sf.hasIncoming);
 
-    if (rawTrBlock && Array.isArray(rawTrBlock.trophies) && rawTrBlock.trophies.length > 0) {
-      const prevTr = await getCachedTrophies(resolvedUrl).catch(() => null);
-      const formattedList = rawTrBlock.trophies
-        .map((tr, tIdx) => {
-          const name = String(tr?.name || "").trim();
-          if (!name) return null;
-          const icon = tr?.iconUrl && /^https?:\/\//i.test(String(tr.iconUrl).trim()) ? String(tr.iconUrl).trim() : null;
-          const reqStr = String(tr?.requirement || tr?.description || "").trim();
-          const howToStr = String(tr?.howTo || tr?.guide || "").trim();
-          const rawTags = Array.isArray(tr?.tags) ? tr.tags.map((x) => String(x || "").trim()).filter(Boolean) : [];
-          const normTags = [];
-          const isMissable =
-            Boolean(tr?.missable || tr?.perdible || tr?.isMissable) ||
-            rawTags.some((tg) => /perdible|missable/i.test(tg)) ||
-            (/\b(?:trofeo\s+perdible|perdible|missable)\b/i.test(`${reqStr} ${howToStr}`) &&
-              !/\b(?:no\s+es\s+perdible|imposible\s+de\s+perder|sin\s+trofeos?\s+perdibles?|not\s+missable|unmissable)\b/i.test(
-                `${reqStr} ${howToStr}`,
-              ));
-          if (isMissable) normTags.push("Perdible");
-          if (rawTags.some((tg) => /online|multijugador|multiplayer/i.test(tg))) normTags.push("Online");
-          if (!isMissable && rawTags.some((tg) => /historia|story/i.test(tg))) normTags.push("Historia");
+    if (hasTrophyRows || hasSelectedSpecs) {
+      const latestTrRec = await getCachedTrophies(draft.resolvedUrl).catch(() => null);
+      const prevTrData = latestTrRec?.data || draft.existingTrophiesData || null;
 
-          let cleanReq = reqStr;
-          let cleanHowTo = howToStr;
-          let inlineDlc = null;
-          const inlineM = cleanReq.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i) ||
-            cleanHowTo.match(/^\[\s*DLC\s*(?:[:\-–]\s*([^\]]+))?\]\s*/i);
-          if (inlineM) {
-            inlineDlc = (inlineM[1] || "Contenido descargable").trim();
-            cleanReq = cleanReq.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
-            cleanHowTo = cleanHowTo.replace(/^\[\s*DLC[^\]]*\]\s*/i, "").trim();
+      let finalTrophies = Array.isArray(prevTrData?.trophies) ? [...prevTrData.trophies] : [];
+
+      if (hasTrophyRows) {
+        const activeRows = draft.trophyRows.filter((r) => r.included);
+
+        // Pre-hornear iconos nuevos seleccionados si disponemos de `bakeIconFn`
+        const iconsToBake = Array.from(
+          new Set(
+            activeRows
+              .filter((r) => r.fields?.iconUrl && r.incoming?.iconUrl && !r.incoming.iconUrl.startsWith("data:image/"))
+              .map((r) => r.incoming.iconUrl),
+          ),
+        );
+        const bakedMap = new Map();
+        if (bakeIconFn && iconsToBake.length > 0) {
+          for (let i = 0; i < iconsToBake.length; i += 8) {
+            await Promise.all(
+              iconsToBake.slice(i, i + 8).map(async (u) => {
+                try {
+                  const b = await bakeIconFn(u, 112);
+                  bakedMap.set(u, b || u);
+                } catch {
+                  bakedMap.set(u, u);
+                }
+              }),
+            );
           }
-          const rawDlc = tr?.dlcGroup ?? tr?.dlc ?? tr?.expansion ?? inlineDlc ?? null;
-          const cleanDlc =
-            rawDlc &&
-            typeof rawDlc === "string" &&
-            rawDlc.trim() &&
-            !/^(?:base|juego\s+base|base\s+game|main\s+game|principal|none|null)$/i.test(rawDlc.trim())
-              ? rawDlc.trim()
-              : null;
+        }
+
+        finalTrophies = activeRows.map((row, rIdx) => {
+          const cur = row.current;
+          const inc = row.incoming;
+          const f = row.fields || {};
+
+          if (row.status === "only_in_app" && cur) {
+            return cur;
+          }
+
+          if (row.status === "new_in_json" && inc) {
+            const rawIcon = f.iconUrl && inc.iconUrl ? inc.iconUrl : null;
+            const finalIcon = rawIcon ? (bakedMap.get(rawIcon) || rawIcon) : null;
+            const chosenHowTo = f.howTo ? (inc.howTo || "") : "";
+            return {
+              id: inc.id || `${toCleanSlug(inc.name).slice(0, 42)}-${rIdx + 1}`,
+              name: inc.name,
+              enName: f.enName ? (inc.enName || "") : "",
+              grade: f.grade ? inc.grade : "bronze",
+              iconUrl: finalIcon,
+              iconSourceUrl: rawIcon,
+              iconLocked: Boolean(finalIcon),
+              iconUpdatedTs: finalIcon ? nowTs : null,
+              requirement: f.requirement ? (inc.requirement || "") : "",
+              howTo: chosenHowTo,
+              guideHowTo: chosenHowTo,
+              aiHowTo: "",
+              howToSource: chosenHowTo ? "guide" : null,
+              detailUrl: inc.detailUrl || null,
+              tags: f.tags ? (inc.tags || []) : [],
+              dlcGroup: f.dlcGroup ? (inc.dlcGroup || null) : null,
+            };
+          }
+
+          // row.status === "matched" (fusión campo por campo según lo que el usuario marcó!)
+          const chosenName = f.name && inc?.name ? inc.name : cur.name;
+          const chosenEnName = f.enName && inc?.enName ? inc.enName : (cur.enName || "");
+          const chosenGrade = f.grade && inc?.grade ? inc.grade : cur.grade;
+
+          let chosenIcon = cur.iconUrl || null;
+          let chosenIconSource = cur.iconSourceUrl || null;
+          let chosenIconLocked = Boolean(cur.iconLocked);
+          let chosenIconTs = cur.iconUpdatedTs || null;
+          if (f.iconUrl && inc?.iconUrl) {
+            chosenIcon = bakedMap.get(inc.iconUrl) || inc.iconUrl;
+            chosenIconSource = inc.iconUrl;
+            chosenIconLocked = true;
+            chosenIconTs = nowTs;
+          }
+
+          const chosenReq = f.requirement && inc?.requirement ? inc.requirement : (cur.requirement || "");
+
+          let chosenHowTo = cur.howTo || "";
+          let chosenGuideHowTo = cur.guideHowTo || (cur.howToSource !== "ai" ? cur.howTo || "" : "");
+          let chosenAiHowTo = cur.aiHowTo || (cur.howToSource === "ai" ? cur.howTo || "" : "");
+          let chosenHowToSource = cur.howToSource || null;
+          if (f.howTo && inc?.howTo) {
+            chosenHowTo = inc.howTo;
+            chosenGuideHowTo = inc.howTo;
+            chosenHowToSource = chosenAiHowTo ? "both" : "guide";
+          }
+
+          const chosenTags = f.tags && inc?.tags ? inc.tags : (cur.tags || []);
+          const chosenDlc = f.dlcGroup ? (inc?.dlcGroup ?? null) : (cur.dlcGroup ?? null);
 
           return {
-            id: `${toCleanSlug(name).slice(0, 44)}-${tIdx + 1}`,
-            name,
-            enName: String(tr?.enName || "").trim(),
-            grade: normalizeManualGrade(tr?.grade, tIdx),
-            iconUrl: icon,
-            iconLocked: Boolean(icon),
-            requirement: cleanReq,
-            howTo: cleanHowTo,
-            howToSource: tr?.howToSource || (howToStr ? "guide" : null),
-            detailUrl: tr?.detailUrl || null,
-            tags: normTags,
-            dlcGroup: cleanDlc,
+            ...cur,
+            name: chosenName,
+            enName: chosenEnName,
+            grade: chosenGrade,
+            iconUrl: chosenIcon,
+            iconSourceUrl: chosenIconSource,
+            iconLocked: chosenIconLocked,
+            iconUpdatedTs: chosenIconTs,
+            requirement: chosenReq,
+            howTo: chosenHowTo,
+            guideHowTo: chosenGuideHowTo,
+            aiHowTo: chosenAiHowTo,
+            howToSource: chosenHowToSource,
+            tags: chosenTags,
+            dlcGroup: chosenDlc,
           };
-        })
-        .filter(Boolean);
-
-      if (formattedList.length > 0) {
-        const rawSpecs = rawTrBlock.specs || {};
-        const prevSpecs = prevTr?.data?.specs || {};
-        const mergedRawSpecs = {};
-        for (const k of [
-          "hours",
-          "difficulty",
-          "minPlaythroughs",
-          "onlineTrophies",
-          "missableTrophies",
-          "difficultyAffects",
-          "cheatsAffect",
-          "requiresPsPlus",
-        ]) {
-          const rv = rawSpecs[k] !== undefined && rawSpecs[k] !== null && String(rawSpecs[k]).trim() !== "--" ? rawSpecs[k] : null;
-          const pv = prevSpecs[k] !== undefined && prevSpecs[k] !== null && String(prevSpecs[k]).trim() !== "--" ? prevSpecs[k] : null;
-          mergedRawSpecs[k] = rv ?? pv ?? "--";
-        }
-        const baseFormatted = formattedList.filter((t) => !t.dlcGroup);
-        const specs = normalizeSpecsObject(
-          mergedRawSpecs,
-          baseFormatted.length ? baseFormatted : formattedList,
-          updatedGame.hltb || null,
-        );
-
-        const trPayload = {
-          sourceId: "manual_json",
-          psnEnglishTitle: updatedGame.english_title || finalTitle,
-          sourceUrl: rawTrBlock.sourceUrl || null,
-          consoleBadge: rawTrBlock.consoleBadge === "PS4" ? "PS4" : "PS5",
-          expectedTotalTrophies: formattedList.length,
-          partialLoading: false,
-          completedAllBatches: true,
-          manual_override: true,
-          specs,
-          counts: tallyManualTrophies(formattedList),
-          trophies: formattedList,
-          iconsResolved: formattedList.every((t) => Boolean(t.iconUrl)),
-          roadmap: [],
-        };
-
-        await saveCachedTrophies(resolvedUrl, trPayload);
-        savedTrophiesCount = formattedList.length;
+        });
       }
+
+      const mergedRawSpecs = { ...(prevTrData?.specs || {}) };
+      for (const sf of draft.specFields || []) {
+        if (sf.selected && sf.hasIncoming) {
+          mergedRawSpecs[sf.key] = sf.incomingVal;
+        }
+      }
+      const baseForSpecs = finalTrophies.filter((t) => !t.dlcGroup);
+      const finalSpecs = normalizeSpecsObject(
+        mergedRawSpecs,
+        baseForSpecs.length ? baseForSpecs : finalTrophies,
+        updatedGame.hltb || null,
+      );
+
+      const trPayload = {
+        ...(prevTrData || {}),
+        sourceId: prevTrData?.sourceId || "manual_json",
+        psnEnglishTitle: updatedGame.english_title || chosenTitle,
+        sourceUrl: draft.sourceUrl || prevTrData?.sourceUrl || null,
+        consoleBadge: draft.consoleBadge || prevTrData?.consoleBadge || "PS5",
+        expectedTotalTrophies: finalTrophies.length,
+        partialLoading: false,
+        completedAllBatches: true,
+        specs: finalSpecs,
+        counts: tallyManualTrophies(baseForSpecs.length ? baseForSpecs : finalTrophies),
+        trophies: finalTrophies,
+        iconsResolved: finalTrophies.length > 0 && finalTrophies.every((t) => Boolean(t.iconUrl)),
+        roadmap: prevTrData?.roadmap || [],
+      };
+
+      // Usar explicitManualTrophyId="__BULK_PREVIEW__" o guardar respetando exactamente la decisión de cada campo en la vista previa
+      await saveCachedTrophies(draft.resolvedUrl, trPayload, { allowPreviewBulkOverride: true });
+      const verifiedRec = await getCachedTrophies(draft.resolvedUrl).catch(() => null);
+      lastUpdatedTrophies = verifiedRec?.data || trPayload;
+      savedTrophiesCount = finalTrophies.length;
     }
 
-    // REGLA OBLIGATORIA: Todo juego subido manualmente por plantilla queda marcado automáticamente en FAVORITOS
+    // Marcar/actualizar en Favoritos y Jugando
     const textSectionsCount = (updatedGame.sections || [])
       .flatMap((g) => g.items || [])
       .filter((i) => i.kind !== "video" && i.kind !== "external_web").length;
 
     await saveFavorite({
-      url: resolvedUrl,
+      url: draft.resolvedUrl,
       name: updatedGame.title,
       slug: updatedGame.slug,
       cover: updatedGame.custom_cover_art || updatedGame.cover_art || updatedGame.cover || null,
@@ -478,8 +1037,7 @@ export async function applyManualGamesJsonPayload(
       offline_ready: false,
     });
 
-    // Si además estaba en Jugando, actualizar también su tarjeta en Jugando
-    const existingPlay = await getPlaying(resolvedUrl).catch(() => null);
+    const existingPlay = await getPlaying(draft.resolvedUrl).catch(() => null);
     if (existingPlay) {
       await savePlaying({
         ...existingPlay,
@@ -493,27 +1051,39 @@ export async function applyManualGamesJsonPayload(
     }
 
     updatedCount += 1;
-    const summaryParts = [
-      validCover ? "portada OK" : "sin portada nueva",
-      `${validScreenshots.length} imágenes`,
-      ytEmbed ? "vídeo OK" : "sin vídeo",
-      mcScore != null ? `MC ${mcScore}` : null,
-      hltbObj?.main ? `HLTB ${hltbObj.main}h` : null,
-      savedTrophiesCount > 0 ? `${savedTrophiesCount} trofeos` : "sin trofeos en JSON",
-      "marcado en Favoritos ♥",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-
-    pushLog("OK", `[${finalTitle}] Actualizado y protegido sin caducidad (${summaryParts}).`);
+    pushLog(
+      "OK",
+      `[${updatedGame.title}] Cambios seleccionados aplicados (${savedTrophiesCount > 0 ? `${savedTrophiesCount} trofeos finales` : "ficha actualizada"}).`,
+    );
   }
 
   queryClient.invalidateQueries();
-  scheduleAutoCloudSync();
+  scheduleAutoCloudSync(800, { urgent: true });
 
   return {
     ok: updatedCount > 0,
     updatedCount,
+    lastUpdatedGame,
+    lastUpdatedTrophies,
     logs,
+  };
+}
+
+/**
+ * Compatibilidad directa en caso de llamada programática sin UI.
+ */
+export async function applyManualGamesJsonPayload(
+  rawJsonText,
+  { mode = "single", targetGameUrl = "" } = {},
+) {
+  const prep = await prepareManualGamesJsonPreview(rawJsonText, { mode, targetGameUrl });
+  if (!prep.ok) {
+    return { ok: false, updatedCount: 0, logs: prep.logs };
+  }
+  const res = await commitManualGamesPreviewSelection(prep.draftGames);
+  return {
+    ok: res.ok,
+    updatedCount: res.updatedCount,
+    logs: [...prep.logs, ...res.logs],
   };
 }

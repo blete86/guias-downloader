@@ -36,7 +36,8 @@ import {
   toggleLockDetectedGameTrophies,
   triggerDownload,
 } from "../lib/api";
-import { buildIconExtractionAiTemplate } from "../lib/manualGameImporter";
+import { buildIconExtractionAiTemplate, prepareManualGamesJsonPreview } from "../lib/manualGameImporter";
+import JsonImportPreviewModal from "./JsonImportPreviewModal";
 import { getManualAiOnlyMode, hasGeminiApiKey } from "../lib/geminiAi";
 import { notifyAppEvent } from "../lib/appLogger";
 import SafeCoverImage from "./SafeCoverImage";
@@ -686,6 +687,7 @@ function parseEffectiveDlcAndCleanTrophy(t) {
 export default function TrophiesSection({
   game,
   fichaLocked = false,
+  onGameFichaUpdated = null,
   explicitPsConsole,
   fullRefreshRev = 0,
   manualTrophiesAiRev = 0,
@@ -714,6 +716,7 @@ export default function TrophiesSection({
   const [option1Open, setOption1Open] = useState(false);
   const [option1DropActive, setOption1DropActive] = useState(false);
   const [importingJsonBusy, setImportingJsonBusy] = useState(false);
+  const [option1PreviewDrafts, setOption1PreviewDrafts] = useState(null);
 
   const [option2Open, setOption2Open] = useState(false);
   const [extractorInput, setExtractorInput] = useState("");
@@ -740,6 +743,7 @@ export default function TrophiesSection({
     if (fichaLocked) {
       setIconsMenuOpen(false);
       setOption1Open(false);
+      setOption1PreviewDrafts(null);
       setOption2Open(false);
       setIconReviewOpen(false);
     }
@@ -976,22 +980,33 @@ export default function TrophiesSection({
   };
 
   const processOption1JsonFile = async (file) => {
-    if (!file || importingJsonBusy || fichaLocked) return;
+    if (!file || importingJsonBusy) return;
+    if (fichaLocked || game?.ficha_locked) {
+      notifyAppEvent("La ficha está bloqueada con el candado: desbloquéala para subir un JSON.", "err");
+      return;
+    }
 
     setImportingJsonBusy(true);
     try {
       const rawText = await file.text();
-      const parsed = JSON.parse(rawText);
-      const res = await applyImportedTrophyIconsPayload(game, data, parsed);
-      setData(res.updatedData);
+      const prep = await prepareManualGamesJsonPreview(rawText, {
+        mode: "single",
+        targetGameUrl: game.url,
+        forcedSingleGame: game,
+      });
+      if (prep.blockedByLock) {
+        notifyAppEvent(prep.lockMessage || "La ficha está bloqueada con el candado.", "err");
+        return;
+      }
+      if (!prep.ok || !prep.draftGames?.length) {
+        const firstErr = prep.logs?.find((l) => l.level === "ERR" || l.level === "WARN")?.msg;
+        throw new Error(firstErr || "El JSON no contiene datos válidos.");
+      }
       setOption1Open(false);
       setIconsMenuOpen(false);
-      notifyAppEvent(
-        `JSON aplicado con éxito: ${res.matchedCount} iconos vinculados y bloqueados (${res.totalCount} trofeos en la ficha).`,
-        "ok",
-      );
+      setOption1PreviewDrafts(prep.draftGames);
     } catch (err) {
-      notifyAppEvent(`Error al importar JSON de trofeos/iconos: ${err?.message || "Formato inválido"}`, "err");
+      notifyAppEvent(`Error al leer JSON: ${err?.message || "Formato inválido"}`, "err");
     } finally {
       setImportingJsonBusy(false);
     }
@@ -2279,6 +2294,24 @@ export default function TrophiesSection({
           )}
         </DialogContent>
       </Dialog>
+
+      <JsonImportPreviewModal
+        open={!fichaLocked && Boolean(option1PreviewDrafts?.length)}
+        initialDraftGames={option1PreviewDrafts || []}
+        onClose={() => setOption1PreviewDrafts(null)}
+        onCommitted={(res) => {
+          setOption1PreviewDrafts(null);
+          if (res.lastUpdatedTrophies) {
+            setData(res.lastUpdatedTrophies);
+          }
+          if (res.lastUpdatedGame) {
+            onGameFichaUpdated?.(res.lastUpdatedGame);
+          }
+          if (res.ok) {
+            notifyAppEvent("Datos seleccionados del JSON aplicados correctamente en la ficha.", "ok");
+          }
+        }}
+      />
     </section>
   );
 }

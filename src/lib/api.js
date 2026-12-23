@@ -1432,7 +1432,7 @@ export async function getGuidesCatalogSyncMeta() {
   };
 }
 
-async function bakeManualIconToPermanentDataUrl(rawUrl, targetSize = 112) {
+export async function bakeManualIconToPermanentDataUrl(rawUrl, targetSize = 112) {
   if (!rawUrl || typeof rawUrl !== "string") return rawUrl;
   const clean = rawUrl.trim();
   if (!clean || clean.startsWith("data:image/")) return clean;

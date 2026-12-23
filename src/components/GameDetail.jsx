@@ -936,6 +936,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         <TrophiesSection
           game={game}
           fichaLocked={isFichaLocked}
+          onGameFichaUpdated={(updatedG) => qc.setQueryData(["game", picked.url], updatedG)}
           explicitPsConsole={explicitPsConsole}
           fullRefreshRev={fullRefreshRev}
           manualTrophiesAiRev={manualTrophiesAiRev}

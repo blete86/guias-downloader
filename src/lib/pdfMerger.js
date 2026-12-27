@@ -8,7 +8,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerSrc;
 const PW = 595.276;
 const PH = 841.89;
 const TOP = 24.0;
-const CAP = 6.0;
+const CAP = 5.0;
 const SECTION_GAP = 14.0;
 const IMG_H = 50.0;
 const DPI = 144;
@@ -262,20 +262,47 @@ async function analyzePdfs(files, onProgress) {
 
 function deduplicateIdenticalStreams(pdfDoc) {
   try {
+    const pageContentRefs = new Set();
+    for (const pg of pdfDoc.getPages()) {
+      const cRef = pg?.node?.get?.(PDFName.of("Contents"));
+      if (cRef) pageContentRefs.add(cRef);
+    }
+
     const indirectObjects = pdfDoc.context.enumerateIndirectObjects();
     const buckets = new Map();
     const remap = new Map();
 
     for (const [ref, obj] of indirectObjects) {
+      if (pageContentRefs.has(ref)) continue;
       const bytes = obj?.contents;
-      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1024) continue;
-      // Solo deduplicar streams de imagen (/Subtype /Image) para no tocar nunca ObjectStreams ni Form XObjects compuestos
-      const subtype = obj?.dict?.get?.(PDFName.of("Subtype"));
-      if (!subtype || String(subtype) !== "/Image") continue;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 512) continue;
+
+      const dict = obj?.dict;
+      const subtype = dict?.get?.(PDFName.of("Subtype"));
+      const type = dict?.get?.(PDFName.of("Type"));
+      const subtypeStr = subtype ? String(subtype) : "";
+      const typeStr = type ? String(type) : "";
+
+      // Nunca fusionar Form XObjects compuestos ni ObjectStreams/XRef
+      if (subtypeStr === "/Form" || typeStr === "/ObjStm" || typeStr === "/XRef" || typeStr === "/Page") {
+        continue;
+      }
+
+      // Deduplicar imágenes (/Image), binarios TrueType/OpenType (/Length1 o /FontFile*) y tablas ToUnicode/ICC repetidas por embedPage()
+      const isImage = subtypeStr === "/Image";
+      const isFontStream =
+        Boolean(dict?.has?.(PDFName.of("Length1"))) ||
+        subtypeStr === "/CIDFontType0C" ||
+        subtypeStr === "/Type1C" ||
+        subtypeStr === "/OpenType";
+      const isAuxDataStream = !subtypeStr && !typeStr;
+      if (!isImage && !isFontStream && !isAuxDataStream) continue;
 
       const len = bytes.byteLength;
       const mid = len >> 1;
-      const fp = `${len}:${bytes[0]},${bytes[17]},${bytes[mid]},${bytes[mid + 13]},${bytes[len - 19]},${bytes[len - 1]}`;
+      const q1 = len >> 2;
+      const q3 = mid + q1;
+      const fp = `${subtypeStr}:${len}:${bytes[0]},${bytes[q1]},${bytes[mid]},${bytes[q3]},${bytes[len - 1]}`;
 
       let list = buckets.get(fp);
       if (!list) {
@@ -313,6 +340,7 @@ function deduplicateIdenticalStreams(pdfDoc) {
       if (remap.has(val)) return remap.get(val);
       if (visited.has(val)) return val;
 
+      // PDFDict tiene val.dict instanceof Map
       if (val.dict instanceof Map) {
         visited.add(val);
         for (const [k, v] of val.dict.entries()) {
@@ -323,6 +351,12 @@ function deduplicateIdenticalStreams(pdfDoc) {
           }
         }
         return val;
+      }
+
+      // PDFRawStream / PDFFlateStream (como los Form XObjects /X0_0) tienen val.dict como instancia de PDFDict
+      if (val.dict && typeof val.dict === "object") {
+        visited.add(val);
+        replaceRefsInValue(val.dict, visited);
       }
 
       if (Array.isArray(val.array)) {
@@ -340,12 +374,10 @@ function deduplicateIdenticalStreams(pdfDoc) {
     };
 
     const visited = new Set();
+    replaceRefsInValue(pdfDoc.catalog, visited);
     for (const [ref, obj] of indirectObjects) {
       if (remap.has(ref)) continue;
       replaceRefsInValue(obj, visited);
-      if (obj?.dict instanceof Map) {
-        replaceRefsInValue(obj.dict, visited);
-      }
     }
 
     for (const dupRef of remap.keys()) {
@@ -440,7 +472,7 @@ async function layoutAndWrite(analyzedData, gameTitle, pagenum = true, pageStart
       const same = prev.si === it.si;
       if (same && prev.heading) attach = true;
       else if (same && it.boxed && prev.boxed && prev.h < 16 && (k < 2 || !items[k - 2].boxed || items[k - 2].si !== it.si)) attach = true;
-      else if (same && prev.img && !it.img && it.h < 40) attach = true;
+      else if (same && prev.img && !it.img && it.h < 22) attach = true;
     }
     if (attach) units[units.length - 1].push(it);
     else units.push([it]);

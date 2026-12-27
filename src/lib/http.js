@@ -78,7 +78,7 @@ function buildImageProxyTargets(imageUrl) {
   }
 
   list.push(
-    { id: "wsrv", url: `https://wsrv.nl/?url=${enc}&output=jpg&q=86` },
+    { id: "wsrv", url: `https://wsrv.nl/?url=${enc}&w=560&we&output=jpg&q=76` },
     { id: "wp-photon", url: `https://i0.wp.com/${stripped}` },
     { id: "corsdev-img", url: `https://proxy.cors.dev/${imageUrl}` },
     { id: "corsfix-img", url: `https://proxy.corsfix.com/?${imageUrl}` },
@@ -549,11 +549,11 @@ export async function fetchImageForPdf(imageUrl) {
     const height = bmp.height;
 
     let result;
-    if ((isJpg && bytes.byteLength <= 22 * 1024 && width <= 720) || (isPng && bytes.byteLength <= 18 * 1024)) {
+    if ((isJpg && bytes.byteLength <= 13 * 1024 && width <= 560) || (isPng && bytes.byteLength <= 12 * 1024)) {
       bmp.close();
       result = { bytes, format: isJpg ? "jpg" : "png", width, height };
     } else {
-      const maxDimW = width > 720 ? 720 : width;
+      const maxDimW = width > 560 ? 560 : width;
       const scale = width > maxDimW ? maxDimW / width : 1;
       const outW = Math.max(1, Math.round(width * scale));
       const outH = Math.max(1, Math.round(height * scale));
@@ -567,10 +567,10 @@ export async function fetchImageForPdf(imageUrl) {
       bmp.close();
 
       const jpgBlob = await new Promise((resolve, reject) =>
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/jpeg", 0.82),
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/jpeg", 0.75),
       );
       const recompressedBytes = new Uint8Array(await jpgBlob.arrayBuffer());
-      // Si el JPEG original ya pesaba menos que el recomprimido y no se redimensionó, conservar el más ligero
+      // Conservar siempre el buffer más ligero cuando no hubo redimensionado
       if (isJpg && scale === 1 && bytes.byteLength <= recompressedBytes.byteLength) {
         result = { bytes, format: "jpg", width, height };
       } else {

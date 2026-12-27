@@ -3,7 +3,7 @@ import fontkit from "@pdf-lib/fontkit";
 import { fetchImageForPdf, fetchText, repairMojibake } from "./http";
 import { classifySectionLink, extractYoutubeIdFromUrl, parseHtml } from "./scrapers";
 
-export const PDF_LAYOUT_VERSION = 2;
+export const PDF_LAYOUT_VERSION = 3;
 export const PW = 595.276;
 export const PH = 841.89;
 
@@ -17,8 +17,8 @@ const QUOTE_PAD_Y = 3.0;
 const QUOTE_BAR_W = 2.3;
 
 const PAIR_GAP = 4.1;
-const PAIR_IMG_W_OUTER = 255.5;
-const PAIR_IMG_W_QUOTE = 248.6;
+const PAIR_IMG_W_OUTER = 249.5;
+const PAIR_IMG_W_QUOTE = 243.0;
 
 const COLOR_TEXT = rgb(0x11 / 255, 0x11 / 255, 0x11 / 255);
 const COLOR_BLUE = rgb(0x15 / 255, 0x65 / 255, 0xa7 / 255);
@@ -70,13 +70,13 @@ async function embedFonts(pdfDoc, { needsItalic = false, needsBoldItalic = false
   if (regBuf && boldBuf) {
     try {
       pdfDoc.registerFontkit(fontkit);
-      const regular = await pdfDoc.embedFont(regBuf, { subset: true });
-      const bold = await pdfDoc.embedFont(boldBuf, { subset: true });
+      const regular = await pdfDoc.embedFont(regBuf, { subset: false });
+      const bold = await pdfDoc.embedFont(boldBuf, { subset: false });
       const italic =
-        needsItalic && italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: true }) : regular;
+        needsItalic && italicBuf ? await pdfDoc.embedFont(italicBuf, { subset: false }) : regular;
       const boldItalic =
         needsBoldItalic && boldItalicBuf
-          ? await pdfDoc.embedFont(boldItalicBuf, { subset: true })
+          ? await pdfDoc.embedFont(boldItalicBuf, { subset: false })
           : needsBoldItalic
             ? bold
             : regular;

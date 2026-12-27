@@ -1511,8 +1511,66 @@ export async function expandAllTrophiesHowToWithAi(
   const BATCH_SZ = 8;
   onProgress?.({ done: 0, total: candidatesToExpand.length });
 
+  const extractExpansionText = (ex) =>
+    cleanText(
+      ex?.aiHowTo ||
+        ex?.howTo ||
+        ex?.ampliacion ||
+        ex?.expansion ||
+        ex?.consejo ||
+        ex?.explanation ||
+        ex?.description ||
+        ex?.text ||
+        "",
+    );
+
   for (let b = 0; b < candidatesToExpand.length; b += BATCH_SZ) {
     const slice = candidatesToExpand.slice(b, b + BATCH_SZ);
+    const matchedSliceIds = new Set();
+
+    const applyUpdatesMapToWorkingList = (updatesByIdMap) => {
+      if (updatesByIdMap.size === 0) return;
+      workingList = workingList.map((wt) => {
+        const hit = updatesByIdMap.get(String(wt.id));
+        if (!hit) return wt;
+        const cleanAi = extractExpansionText(hit);
+        if (!cleanAi) return wt;
+        if (wt.guideHowTo && normalize(cleanAi) === normalize(wt.guideHowTo)) {
+          return wt;
+        }
+
+        matchedSliceIds.add(String(wt.id));
+        expandedCount += 1;
+        const hasGuide = Boolean(wt.guideHowTo);
+        const finalAi =
+          !hasGuide &&
+          wt.aiHowTo &&
+          wt.aiHowTo.length < 140 &&
+          !cleanAi.toLowerCase().includes(wt.aiHowTo.slice(0, 28).toLowerCase())
+            ? `${wt.aiHowTo}
+
+${cleanAi}`
+            : cleanAi;
+
+        const mergedTags = Array.from(
+          new Set([
+            ...(wt.tags || []),
+            ...(Array.isArray(hit.tags) && hit.tags.some((tg) => /perdible|missable/i.test(tg)) ? ["Perdible"] : []),
+          ]),
+        );
+
+        return {
+          ...wt,
+          howTo: hasGuide ? wt.guideHowTo : finalAi,
+          guideHowTo: wt.guideHowTo || "",
+          aiHowTo: finalAi,
+          aiExpandedExplicitly: true,
+          howToSource: hasGuide ? "both" : "ai",
+          tags: mergedTags,
+        };
+      });
+    };
+
     try {
       const expansions = await expandTrophiesHowToBatchViaAi(lookupTitle, slice, {
         gameKey: game.url || lookupTitle.toLowerCase(),
@@ -1521,74 +1579,86 @@ export async function expandAllTrophiesHowToWithAi(
       });
 
       if (expansions.length > 0) {
-        const expById = new Map();
-        const expByKey = new Map();
+        const sliceById = new Map(slice.map((s) => [String(s.id), s]));
+        const sliceByKey = new Map(slice.map((s) => [trophyKey(s.name), s]));
+        const updatesById = new Map();
+
         expansions.forEach((ex, exIdx) => {
-          if (ex?.id) expById.set(String(ex.id), ex);
-          if (ex?.name) expByKey.set(trophyKey(ex.name), ex);
-          // Fallback posicional si el modelo devolvió exactamente el mismo número de elementos en el lote
-          if (!ex?.id && !ex?.name && expansions.length === slice.length && slice[exIdx]) {
-            expById.set(String(slice[exIdx].id), ex);
+          if (!ex || typeof ex !== "object") return;
+          let targetSliceItem = null;
+
+          // 1) Coincidencia exacta por ID
+          if (ex.id && sliceById.has(String(ex.id))) {
+            targetSliceItem = sliceById.get(String(ex.id));
+          }
+          // 2) Coincidencia por nombre normalizado
+          if (!targetSliceItem && ex.name && sliceByKey.has(trophyKey(ex.name))) {
+            targetSliceItem = sliceByKey.get(trophyKey(ex.name));
+          }
+          // 3) Coincidencia por campo "num" (1..N) o si el modelo devolvió "id": "1".."8"
+          if (!targetSliceItem) {
+            const numCandidate = Number(ex.num ?? (/^\d+$/.test(String(ex.id || "").trim()) ? ex.id : NaN));
+            if (Number.isInteger(numCandidate) && numCandidate >= 1 && numCandidate <= slice.length) {
+              targetSliceItem = slice[numCandidate - 1];
+            }
+          }
+          // 4) Coincidencia posicional si el array devuelto tiene exactamente la misma longitud que el lote enviado
+          if (!targetSliceItem && expansions.length === slice.length && slice[exIdx]) {
+            targetSliceItem = slice[exIdx];
+          }
+
+          if (targetSliceItem && !updatesById.has(String(targetSliceItem.id))) {
+            updatesById.set(String(targetSliceItem.id), ex);
           }
         });
 
-        workingList = workingList.map((wt) => {
-          const hit = expById.get(String(wt.id)) || expByKey.get(trophyKey(wt.name));
-          if (!hit) return wt;
-          const cleanAi = cleanText(hit.aiHowTo || hit.howTo || "");
-          if (!cleanAi) return wt;
-
-          if (wt.guideHowTo && normalize(cleanAi) === normalize(wt.guideHowTo)) {
-            return wt;
-          }
-
-          expandedCount += 1;
-          const hasGuide = Boolean(wt.guideHowTo);
-          const finalAi =
-            !hasGuide &&
-            wt.aiHowTo &&
-            wt.aiHowTo.length < 140 &&
-            !cleanAi.toLowerCase().includes(wt.aiHowTo.slice(0, 28).toLowerCase())
-              ? `${wt.aiHowTo}
-
-${cleanAi}`
-              : cleanAi;
-
-          const mergedTags = Array.from(
-            new Set([
-              ...(wt.tags || []),
-              ...(Array.isArray(hit.tags) && hit.tags.some((tg) => /perdible|missable/i.test(tg)) ? ["Perdible"] : []),
-            ]),
-          );
-
-          return {
-            ...wt,
-            howTo: hasGuide ? wt.guideHowTo : finalAi,
-            guideHowTo: wt.guideHowTo || "",
-            aiHowTo: finalAi,
-            aiExpandedExplicitly: true,
-            howToSource: hasGuide ? "both" : "ai",
-            tags: mergedTags,
-          };
-        });
-
-        const doneNow = Math.min(candidatesToExpand.length, b + slice.length);
-        onProgress?.({ done: doneNow, total: candidatesToExpand.length });
-
-        const partialPayload = {
-          ...trophiesData,
-          specs: updatedSpecs,
-          trophies: workingList,
-          partialLoading: b + BATCH_SZ < candidatesToExpand.length,
-        };
-        onPartialData?.(partialPayload);
-      } else {
-        onProgress?.({ done: Math.min(candidatesToExpand.length, b + slice.length), total: candidatesToExpand.length });
+        applyUpdatesMapToWorkingList(updatesById);
       }
     } catch (err) {
       lastBatchError = err;
-      onProgress?.({ done: Math.min(candidatesToExpand.length, b + slice.length), total: candidatesToExpand.length });
     }
+
+    // Respaldo automático con la misma consulta individual que usa "Ampliar con IA" si algún trofeo del lote quedó sin respuesta del modelo por lotes
+    const missedInSlice = slice.filter((s) => !matchedSliceIds.has(String(s.id)));
+    if (missedInSlice.length > 0 && (matchedSliceIds.size > 0 || !lastBatchError || missedInSlice.length <= BATCH_SZ)) {
+      const fallbackUpdates = new Map();
+      for (let m = 0; m < missedInSlice.length; m += 2) {
+        const pair = missedInSlice.slice(m, m + 2);
+        await Promise.all(
+          pair.map(async (trItem) => {
+            try {
+              const singleRes = await fetchSingleTrophyHowToViaAi(
+                titleVariants[0] || lookupTitle,
+                trItem.name,
+                trItem.requirement || "",
+                {
+                  releaseYear,
+                  existingGuideText: trItem.guideHowTo || trItem.howTo || "",
+                  existingAiText: bypassJsonProtection ? (trItem.aiHowTo || "") : "",
+                },
+              );
+              if (singleRes?.howTo) {
+                fallbackUpdates.set(String(trItem.id), { id: trItem.id, aiHowTo: singleRes.howTo });
+              }
+            } catch (sErr) {
+              lastBatchError = sErr;
+            }
+          }),
+        );
+      }
+      applyUpdatesMapToWorkingList(fallbackUpdates);
+    }
+
+    const doneNow = Math.min(candidatesToExpand.length, b + slice.length);
+    onProgress?.({ done: doneNow, total: candidatesToExpand.length });
+
+    const partialPayload = {
+      ...trophiesData,
+      specs: updatedSpecs,
+      trophies: workingList,
+      partialLoading: b + BATCH_SZ < candidatesToExpand.length,
+    };
+    onPartialData?.(partialPayload);
   }
 
   // Si fallaron todos los lotes por error de API/red/cuota, lanzar el error real para que el usuario lo vea claro

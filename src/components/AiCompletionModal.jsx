@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, FileJson, Loader2, Unlock } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { GeminiStarGlyph } from "./Stats";
@@ -107,13 +107,22 @@ export default function AiCompletionModal({
   // Mapa puntual (solo para esta apertura del modal) de apartados JSON cuyo salto ha autorizado el usuario
   const [bypassKeys, setBypassKeys] = useState({});
   const [bypassPrompt, setBypassPrompt] = useState(null); // { keys: string[], label: string } | null
+  const wasOpenRef = useRef(false);
+  const lastModeRef = useRef(mode);
 
   useEffect(() => {
     if (!open) {
+      wasOpenRef.current = false;
       setBypassKeys({});
       setBypassPrompt(null);
       return;
     }
+    if (wasOpenRef.current && lastModeRef.current === mode) {
+      return;
+    }
+    wasOpenRef.current = true;
+    lastModeRef.current = mode;
+
     const isFull = mode === "full_refresh";
     const isMeta = mode === "metadata";
 
@@ -322,13 +331,13 @@ export default function AiCompletionModal({
               <span className={cn("font-bold", isChecked ? "text-white" : "text-slate-200")}>
                 {opt.title}
               </span>
-              {opt.jsonLocked && !isBypassed && (
+              {opt.jsonLocked && !(isBypassed && isChecked) && (
                 <span className="inline-flex items-center gap-1 rounded border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-mono2 font-bold uppercase text-amber-200">
                   <FileJson className="h-2.5 w-2.5" />
                   Protegido por JSON (clic para saltar)
                 </span>
               )}
-              {opt.jsonLocked && isBypassed && (
+              {opt.jsonLocked && isBypassed && isChecked && (
                 <span className="inline-flex items-center gap-1 rounded border border-amber-300/65 bg-amber-400/25 px-1.5 py-0.5 text-[9.5px] font-mono2 font-bold uppercase text-amber-100">
                   <Unlock className="h-2.5 w-2.5" />
                   Salto puntual activo

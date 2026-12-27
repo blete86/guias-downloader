@@ -1395,7 +1395,8 @@ export async function expandTrophiesHowToBatchViaAi(
     return [];
   }
   const isNewYear = !releaseYear || Number(releaseYear) >= 2024;
-  const compactItems = trophiesBatch.map((t) => ({
+  const compactItems = trophiesBatch.map((t, idx) => ({
+    num: idx + 1,
     id: String(t.id),
     name: t.name,
     requirement: t.requirement || "",
@@ -1407,10 +1408,10 @@ export async function expandTrophiesHowToBatchViaAi(
     : "";
 
   const prompt = `El usuario ha pulsado "Completar y Ampliar con IA" para estos ${compactItems.length} trofeos oficiales del videojuego "${gameTitle}" en PlayStation.
-Para CADA trofeo de la lista debes generar en ESPAÑOL el campo "aiHowTo" (de 2 a 3 frases prácticas):
+Para CADA trofeo de la lista debes generar SIEMPRE en ESPAÑOL el campo "aiHowTo" (de 2 a 3 frases prácticas):
 1) Si "currentGuide" está vacío: explica paso a paso cómo conseguir el trofeo de forma clara.
-2) Si "currentGuide" YA tiene texto de guía: NO repitas las mismas palabras de "currentGuide"; redacta una AMPLIACIÓN COMPLEMENTARIA útil (consejo práctico para hacerlo más fácil/rápido, momento ideal de la partida, estrategia recomendada o advertencia si es perdible o acumulable).
-3) Devuelve TODOS los ${compactItems.length} objetos con el mismo "id" exacto recibido y con "aiHowTo" relleno en español (no dejes "aiHowTo" vacío). Si el trofeo es perdible, añade "Perdible" en "tags".${extContext}
+2) Si "currentGuide" YA tiene texto de guía: NO copies las mismas frases de "currentGuide"; redacta una AMPLIACIÓN COMPLEMENTARIA útil (consejo táctico para lograrlo más rápido o sin fallar, mejor zona/capítulo o equipamiento recomendado, sinergias o advertencia si es perdible/acumulable).
+3) Devuelve TODOS los ${compactItems.length} elementos manteniendo su "num" (1..${compactItems.length}) y su "id" exacto, con "aiHowTo" relleno en español (nunca dejes "aiHowTo" vacío). Si el trofeo es perdible, añade "Perdible" en "tags".${extContext}
 
 Trofeos a ampliar:
 ${JSON.stringify(compactItems)}
@@ -1419,16 +1420,17 @@ Devuelve OBLIGATORIAMENTE este JSON exacto:
 {
   "expansions": [
     {
+      "num": 1,
       "id": "id_exacto_del_trofeo",
       "name": "Nombre del trofeo",
-      "aiHowTo": "Ampliación o explicación práctica en español de 2 a 3 frases.",
+      "aiHowTo": "Ampliación práctica complementaria en español de 2 a 3 frases.",
       "tags": []
     }
   ]
 }`;
 
   const { parsed } = await runPromptWithSmartFailover(
-    `${gameKey || gameTitle.toLowerCase()}:expand-howto`,
+    `${gameKey || gameTitle.toLowerCase()}:expand-howto:${Date.now()}`,
     prompt,
     {
       releaseYear,
@@ -1439,9 +1441,25 @@ Devuelve OBLIGATORIAMENTE este JSON exacto:
     },
   );
 
-  if (Array.isArray(parsed?.expansions)) return parsed.expansions;
-  if (Array.isArray(parsed?.trophies)) return parsed.trophies;
+  if (!parsed) return [];
   if (Array.isArray(parsed)) return parsed;
+  if (Array.isArray(parsed.expansions)) return parsed.expansions;
+  if (Array.isArray(parsed.trophies)) return parsed.trophies;
+
+  for (const val of Object.values(parsed)) {
+    if (Array.isArray(val) && val.length > 0 && typeof val[0] === "object") {
+      return val;
+    }
+  }
+
+  if (typeof parsed === "object") {
+    if (parsed.aiHowTo || parsed.howTo) return [parsed];
+    const mapEntries = Object.entries(parsed)
+      .filter(([, v]) => typeof v === "string" && v.trim().length > 10)
+      .map(([k, v]) => ({ id: k, aiHowTo: v }));
+    if (mapEntries.length > 0) return mapEntries;
+  }
+
   return [];
 }
 

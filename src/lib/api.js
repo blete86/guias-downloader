@@ -1495,7 +1495,7 @@ export async function completeAndExpandTrophiesWithAi(
   const bpIcons = bpObj ? Boolean(bpObj.icons) : Boolean(bypassJsonProtection);
   const bpNames = bpObj ? Boolean(bpObj.verifyNames) : Boolean(bypassJsonProtection);
 
-  const freshRec = await getCachedTrophies(game.url).catch(() => null);
+  const freshRec = await getCachedTrophies(game.url, game).catch(() => null);
   let baseData = freshRec?.data?.trophies?.length ? freshRec.data : currentTrophiesData;
   const initialCount = baseData?.trophies?.length || 0;
   const rawIsJsonTrophyList = Boolean(baseData?.manual_override || game?.manual_json_override);

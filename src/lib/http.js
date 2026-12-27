@@ -549,11 +549,12 @@ export async function fetchImageForPdf(imageUrl) {
     const height = bmp.height;
 
     let result;
-    if (isJpg || (isPng && bytes.byteLength < 70 * 1024)) {
+    if ((isJpg && bytes.byteLength <= 22 * 1024 && width <= 720) || (isPng && bytes.byteLength <= 18 * 1024)) {
       bmp.close();
       result = { bytes, format: isJpg ? "jpg" : "png", width, height };
     } else {
-      const scale = width > 1100 ? 1100 / width : 1;
+      const maxDimW = width > 720 ? 720 : width;
+      const scale = width > maxDimW ? maxDimW / width : 1;
       const outW = Math.max(1, Math.round(width * scale));
       const outH = Math.max(1, Math.round(height * scale));
       const canvas = document.createElement("canvas");
@@ -566,14 +567,20 @@ export async function fetchImageForPdf(imageUrl) {
       bmp.close();
 
       const jpgBlob = await new Promise((resolve, reject) =>
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/jpeg", 0.86),
+        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/jpeg", 0.82),
       );
-      result = {
-        bytes: new Uint8Array(await jpgBlob.arrayBuffer()),
-        format: "jpg",
-        width,
-        height,
-      };
+      const recompressedBytes = new Uint8Array(await jpgBlob.arrayBuffer());
+      // Si el JPEG original ya pesaba menos que el recomprimido y no se redimensionó, conservar el más ligero
+      if (isJpg && scale === 1 && bytes.byteLength <= recompressedBytes.byteLength) {
+        result = { bytes, format: "jpg", width, height };
+      } else {
+        result = {
+          bytes: recompressedBytes,
+          format: "jpg",
+          width: outW,
+          height: outH,
+        };
+      }
     }
 
     if (imageSessionCache.size > 200) {

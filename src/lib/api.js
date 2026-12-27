@@ -57,7 +57,7 @@ import { fetchText, hasMojibake, resetProxyCooldowns } from "./http";
 import { getManualAiOnlyMode } from "./geminiAi";
 import { learnFromUserIconSelection } from "./appLogger";
 import { scheduleAutoCloudSync } from "./cloudSync";
-import { fetchSectionHtmlCached, fetchSectionPlainTextOnly, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
+import { fetchSectionHtmlCached, fetchSectionPlainTextOnly, PDF_LAYOUT_VERSION, preloadPdfFonts, renderSectionPdfBytes } from "./pdfRender";
 export { preloadPdfFonts };
 import {
   buildCatalogOnlyGame,
@@ -978,7 +978,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
 export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", gameUrl = "", forceRefresh = false } = {}) {
   if (!forceRefresh) {
     const cached = await getCachedPdf(url);
-    if (cached?.pdfBytes) {
+    if (cached?.pdfBytes && cached.layoutVersion === PDF_LAYOUT_VERSION) {
       return {
         bytes: cached.pdfBytes instanceof Uint8Array ? cached.pdfBytes : new Uint8Array(cached.pdfBytes),
         filename: safeFilename(filename || cached.filename || "seccion"),
@@ -995,6 +995,7 @@ export async function getOrCreateSectionPdf(url, filename, { gameTitle = "", gam
   const rendered = await renderSectionPdfBytes(url, cleanName, gameTitle, forceRefresh);
   await saveCachedPdf(url, {
     gameUrl,
+    layoutVersion: PDF_LAYOUT_VERSION,
     filename: cleanName,
     pdfBytes: rendered.pdfBytes,
     plainText: rendered.plainText || "",

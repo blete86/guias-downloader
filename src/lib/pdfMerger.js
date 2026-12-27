@@ -7,7 +7,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerSrc;
 
 const PW = 595.276;
 const PH = 841.89;
-const TOP = 22.0;
+const TOP = 24.0;
 const CAP = 6.0;
 const SECTION_GAP = 14.0;
 const IMG_H = 50.0;
@@ -268,7 +268,10 @@ function deduplicateIdenticalStreams(pdfDoc) {
 
     for (const [ref, obj] of indirectObjects) {
       const bytes = obj?.contents;
-      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 512) continue;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1024) continue;
+      // Solo deduplicar streams de imagen (/Subtype /Image) para no tocar nunca ObjectStreams ni Form XObjects compuestos
+      const subtype = obj?.dict?.get?.(PDFName.of("Subtype"));
+      if (!subtype || String(subtype) !== "/Image") continue;
 
       const len = bytes.byteLength;
       const mid = len >> 1;

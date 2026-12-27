@@ -3,6 +3,7 @@ import fontkit from "@pdf-lib/fontkit";
 import { fetchImageForPdf, fetchText, repairMojibake } from "./http";
 import { classifySectionLink, extractYoutubeIdFromUrl, parseHtml } from "./scrapers";
 
+export const PDF_LAYOUT_VERSION = 2;
 export const PW = 595.276;
 export const PH = 841.89;
 
@@ -12,7 +13,7 @@ const MARGIN_BOTTOM = 22.0;
 const CONTENT_W = PW - MARGIN_X * 2; // 532.276 pt
 
 const QUOTE_PAD_X = 8.3;
-const QUOTE_PAD_Y = 3.8;
+const QUOTE_PAD_Y = 3.0;
 const QUOTE_BAR_W = 2.3;
 
 const PAIR_GAP = 4.1;
@@ -753,7 +754,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
 
   const BODY_SIZE = 9.3;
   const BODY_LINE_H = 11.35;
-  const PARA_GAP = 3.9;
+  const PARA_GAP = 1.88;
 
   let page = pdfDoc.addPage([PW, PH]);
   let yTop = MARGIN_TOP;
@@ -827,7 +828,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
         font: fonts.bold,
         color: COLOR_BLUE,
       });
-      yTop += size + 3.9;
+      yTop += size + 2.8;
       continue;
     }
 
@@ -841,13 +842,13 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
         CONTENT_W,
       );
       if (!lines.length) continue;
-      if (yTop > MARGIN_TOP + 22) yTop += blk.type === "h2" ? 3.5 : 3.0;
-      ensureSpace(lines.length * lineH + 26);
+      if (yTop > MARGIN_TOP + 22) yTop += blk.type === "h2" ? 2.4 : 2.0;
+      ensureSpace(lines.length * lineH + 24);
       for (const ln of lines) {
         drawWrappedLine(ln, MARGIN_X, yTop, size);
         yTop += lineH;
       }
-      yTop += blk.type === "h2" ? 4.2 : 3.2;
+      yTop += blk.type === "h2" ? 2.4 : 2.0;
       continue;
     }
 
@@ -872,8 +873,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
       });
       if (!geom) continue;
 
-      if (yTop > MARGIN_TOP + 2) yTop += 1.5;
-      ensureSpace(geom.rowH + 4.5);
+      ensureSpace(geom.rowH + 3.9);
       for (const pl of geom.placements) {
         page.drawImage(pl.emb, {
           x: MARGIN_X + pl.relX,
@@ -882,7 +882,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
           height: pl.h,
         });
       }
-      yTop += geom.rowH + 4.4;
+      yTop += geom.rowH + 3.88;
       continue;
     }
 
@@ -907,7 +907,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
             });
           });
           if (pLines.length && qIdx < innerBlocks.length - 1) {
-            qUnits.push({ kind: "gap", h: isHeaderLabel ? 2.2 : 3.6 });
+            qUnits.push({ kind: "gap", h: isHeaderLabel ? 1.85 : 2.1 });
           }
         } else if (qb.type === "h2" || qb.type === "h3" || qb.type === "h4") {
           const pLines = wrapRunsToLines(
@@ -917,7 +917,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
             innerW,
           );
           pLines.forEach((ln) => qUnits.push({ kind: "line", ln, indent: 0, h: 11.8, keepWithNext: true }));
-          if (pLines.length && qIdx < innerBlocks.length - 1) qUnits.push({ kind: "gap", h: 2.8 });
+          if (pLines.length && qIdx < innerBlocks.length - 1) qUnits.push({ kind: "gap", h: 2.0 });
         } else if (qb.type === "img_row") {
           const geom = computeImageRowGeometry(qb.items, embeddedImages, innerW, {
             insideQuote: true,
@@ -925,11 +925,11 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
           });
           if (geom) {
             if (qUnits.length && qUnits[qUnits.length - 1].kind !== "gap") {
-              qUnits.push({ kind: "gap", h: 3.0 });
+              qUnits.push({ kind: "gap", h: 2.2 });
             }
             qUnits.push({ kind: "img_row", geom, h: geom.rowH });
             if (qIdx < innerBlocks.length - 1) {
-              qUnits.push({ kind: "gap", h: 4.0 });
+              qUnits.push({ kind: "gap", h: 3.0 });
             }
           }
         }
@@ -937,8 +937,6 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
 
       while (qUnits.length && qUnits[qUnits.length - 1].kind === "gap") qUnits.pop();
       if (!qUnits.length) continue;
-
-      if (yTop > MARGIN_TOP + 2) yTop += 2.2;
 
       const totalInnerH = qUnits.reduce((acc, u) => acc + u.h, 0) + QUOTE_PAD_Y * 2;
       let minFirstChunkH = QUOTE_PAD_Y * 2;
@@ -1028,17 +1026,17 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
         if (idx < qUnits.length) newPage();
       }
 
-      yTop += 4.5;
+      yTop += 3.75;
       continue;
     }
 
     if (blk.type === "table") {
-      const size = 8.5, lineH = 10.8, cellPad = 3.5;
+      const size = 8.5, lineH = 10.8, cellPad = 3.2;
       const colCount = Math.max(...blk.rows.map((r) => r.length));
       if (!colCount) continue;
       const colW = CONTENT_W / colCount;
 
-      if (yTop > MARGIN_TOP + 2) yTop += 3;
+      if (yTop > MARGIN_TOP + 2) yTop += 1.8;
       for (const row of blk.rows) {
         const cellLines = row.map((c) =>
           wrapRunsToLines(
@@ -1073,7 +1071,7 @@ export async function renderSectionPdfBytes(url, sectionFilename = "seccion", ga
         }
         yTop += rowH;
       }
-      yTop += 4.5;
+      yTop += 3.5;
     }
   }
 

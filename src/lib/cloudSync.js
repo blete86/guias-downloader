@@ -457,6 +457,9 @@ function mergeTrophyRecordEntry(locRec, remRec) {
     if (matchOld.nameLocked && matchOld.name && !nt.nameLocked) {
       nt = { ...nt, name: matchOld.name, nameLocked: true };
     }
+    if (matchOld.tagsLocked && Array.isArray(matchOld.tags) && !nt.tagsLocked) {
+      nt = { ...nt, tags: matchOld.tags, tagsLocked: true };
+    }
     if (matchOld.jsonProtectedFields || nt.jsonProtectedFields) {
       nt = {
         ...nt,

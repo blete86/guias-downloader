@@ -34,6 +34,7 @@ import {
   fetchSingleTrophyHowTo,
   getOrFetchGameTrophies,
   reviewMissingTrophyIconsInteractive,
+  saveManualPlatinumSpecs,
   saveSingleTrophyIconChoice,
   toggleLockDetectedGameTrophies,
   triggerDownload,
@@ -42,7 +43,7 @@ import { buildIconExtractionAiTemplate, prepareManualGamesJsonPreview } from "..
 import JsonImportPreviewModal from "./JsonImportPreviewModal";
 import JsonBypassConfirmDialog from "./JsonBypassConfirmDialog";
 import { getManualAiOnlyMode, hasGeminiApiKey } from "../lib/geminiAi";
-import { notifyAppEvent } from "../lib/appLogger";
+import { APP_VERSION, notifyAppEvent } from "../lib/appLogger";
 import SafeCoverImage from "./SafeCoverImage";
 import { GeminiStarGlyph } from "./Stats";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
@@ -740,6 +741,7 @@ export default function TrophiesSection({
   const [selectedCandidateUrl, setSelectedCandidateUrl] = useState("");
   const [manualIconUrlInput, setManualIconUrlInput] = useState("");
   const [editableTrophyName, setEditableTrophyName] = useState("");
+  const [editableTrophyTags, setEditableTrophyTags] = useState([]);
   const [customSourcePageUrl, setCustomSourcePageUrl] = useState("");
   const [loadingCustomSource, setLoadingCustomSource] = useState(false);
   const [modalDragActive, setModalDragActive] = useState(false);
@@ -750,6 +752,33 @@ export default function TrophiesSection({
   const [nameSuggestionsQueue, setNameSuggestionsQueue] = useState([]);
   const [nameDecisions, setNameDecisions] = useState({});
   const [savingNameFixes, setSavingNameFixes] = useState(false);
+
+  // Edición manual de "Datos del Platino"
+  const [editingPlatSpecs, setEditingPlatSpecs] = useState(false);
+  const [platSpecsForm, setPlatSpecsForm] = useState({
+    hours: "",
+    difficulty: "",
+    minPlaythroughs: "",
+    onlineTrophies: "",
+    missableTrophies: "",
+    difficultyAffects: "",
+    cheatsAffect: "",
+    requiresPsPlus: "",
+  });
+  const [savingPlatSpecs, setSavingPlatSpecs] = useState(false);
+
+  const mountedRef = useRef(true);
+  const activeGameUrlRef = useRef(game?.url || "");
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    activeGameUrlRef.current = game?.url || "";
+    setEditingPlatSpecs(false);
+  }, [game?.url]);
   const [trophyBypassPrompt, setTrophyBypassPrompt] = useState(null);
 
   const aiReady = hasGeminiApiKey();
@@ -767,6 +796,7 @@ export default function TrophiesSection({
       setIconReviewOpen(false);
       setNameReviewOpen(false);
       setTrophyBypassPrompt(null);
+      setEditingPlatSpecs(false);
     }
   }, [fichaLocked]);
 
@@ -864,6 +894,7 @@ export default function TrophiesSection({
     setShowFullIconPool(false);
     setManualIconUrlInput("");
     setEditableTrophyName(queue[0]?.trophyName || "");
+    setEditableTrophyTags(Array.isArray(queue[0]?.trophyTags) ? queue[0].trophyTags : (allTrophiesList.find((t) => t.id === queue[0]?.trophyId)?.tags || []));
     setSelectedCandidateUrl(queue[0]?.suggestions?.[0]?.iconUrl || "");
     setIconReviewOpen(true);
   };
@@ -898,6 +929,7 @@ export default function TrophiesSection({
       trophyEnName: trophy.enName || "",
       trophyGrade: trophy.grade,
       trophyRequirement: trophy.requirement || "",
+      trophyTags: Array.isArray(trophy.tags) ? [...trophy.tags] : [],
       dlcGroup: trophy.dlcGroup || null,
       isLocked: Boolean(trophy.iconLocked || data?.auto_locked),
       currentIconUrl: trophy.iconUrl || "",
@@ -914,6 +946,7 @@ export default function TrophiesSection({
     setShowFullIconPool(unusedPool.length > 0);
     setManualIconUrlInput("");
     setEditableTrophyName(trophy.name || "");
+    setEditableTrophyTags(Array.isArray(trophy.tags) ? [...trophy.tags] : []);
     setSelectedCandidateUrl(unusedPool[0]?.iconUrl || trophy.iconUrl || "");
     setIconReviewOpen(true);
   };
@@ -999,7 +1032,7 @@ export default function TrophiesSection({
       .replace(/[\u0300-\u036f]/g, "")
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "");
-    triggerDownload(url, `plantilla-iconos-ia-${slug || "juego"}.json`);
+    triggerDownload(url, `plantilla-iconos-ia-${slug || "juego"}-${APP_VERSION}.json`);
     setTimeout(() => URL.revokeObjectURL(url), 15000);
     notifyAppEvent("Plantilla de instrucciones IA para iconos/trofeos descargada.", "ok");
   };
@@ -1137,6 +1170,10 @@ export default function TrophiesSection({
       return;
     }
 
+    const jobGame = game;
+    const jobGameUrl = game?.url || "";
+    const isStillViewingThisGame = () => mountedRef.current && activeGameUrlRef.current === jobGameUrl;
+
     setUpdatingMissing(true);
     setAiExpandProgress(null);
     setLoadError(null);
@@ -1149,20 +1186,24 @@ export default function TrophiesSection({
         specsFilled,
         iconsAddedCount = 0,
         nameSuggestions = [],
-      } = await completeAndExpandTrophiesWithAi(game, data, {
+      } = await completeAndExpandTrophiesWithAi(jobGame, data, {
         tasks: tasksObj,
         bypassJsonProtection: bypassMap,
-        onProgress: (prog) => setAiExpandProgress(prog),
+        onProgress: (prog) => {
+          if (isStillViewingThisGame()) setAiExpandProgress(prog);
+        },
         onPartialData: (partial) => {
-          if (partial?.trophies?.length) {
+          if (isStillViewingThisGame() && partial?.trophies?.length) {
             setData(partial);
           }
         },
       });
 
       if (updatedData?.trophies?.length) {
-        setData(updatedData);
-        if (Array.isArray(nameSuggestions) && nameSuggestions.length > 0) {
+        if (isStillViewingThisGame()) {
+          setData(updatedData);
+        }
+        if (isStillViewingThisGame() && Array.isArray(nameSuggestions) && nameSuggestions.length > 0) {
           const initialMap = {};
           for (const sug of nameSuggestions) {
             initialMap[sug.trophyId] = {
@@ -1174,7 +1215,7 @@ export default function TrophiesSection({
           setNameDecisions(initialMap);
           setNameReviewOpen(true);
           notifyAppEvent(
-            `Detectados ${nameSuggestions.length} posibles nombres de trofeos a revisar. Elige cuáles cambiar en la ventana.`,
+            `Detectados ${nameSuggestions.length} posibles nombres de trofeos a revisar en «${jobGame.title}».`,
             "info",
           );
         } else {
@@ -1184,21 +1225,23 @@ export default function TrophiesSection({
           if (expandedCount > 0) summary.push(`${expandedCount} «Cómo lograrlo» ampliados`);
           if (iconsAddedCount > 0) summary.push(`+${iconsAddedCount} iconos`);
           if (summary.length > 0) {
-            notifyAppEvent(`Completado con éxito: ${summary.join(" · ")}.`, "ok");
-          } else {
+            notifyAppEvent(`«${jobGame.title}» completado: ${summary.join(" · ")}.`, "ok");
+          } else if (isStillViewingThisGame()) {
             notifyAppEvent("Los apartados seleccionados ya estaban completos o protegidos por JSON.", "info");
           }
         }
-      } else {
+      } else if (isStillViewingThisGame()) {
         notifyAppEvent("No se encontraron trofeos oficiales publicados para este título todavía.", "warn");
       }
     } catch (err) {
       const msg = err?.message || "No se pudo completar la consulta seleccionada con IA.";
-      setLoadError(msg);
+      if (isStillViewingThisGame()) setLoadError(msg);
       notifyAppEvent(msg, "err");
     } finally {
-      setUpdatingMissing(false);
-      setAiExpandProgress(null);
+      if (isStillViewingThisGame()) {
+        setUpdatingMissing(false);
+        setAiExpandProgress(null);
+      }
     }
   };
 
@@ -1347,10 +1390,69 @@ export default function TrophiesSection({
     setShowFullIconPool(false);
     setManualIconUrlInput("");
     setEditableTrophyName(iconReviewQueue[clamped]?.trophyName || "");
+    setEditableTrophyTags(Array.isArray(iconReviewQueue[clamped]?.trophyTags) ? iconReviewQueue[clamped].trophyTags : (allTrophiesList.find((t) => t.id === iconReviewQueue[clamped]?.trophyId)?.tags || []));
     const nextSugs = (iconReviewQueue[clamped]?.suggestions || []).filter(
       (s) => s?.iconUrl && !usedIconsSet.has(s.iconUrl),
     );
     setSelectedCandidateUrl(nextSugs[0]?.iconUrl || availablePoolIcons[0]?.iconUrl || "");
+  };
+
+  const currentOrigTags = useMemo(() => {
+    if (!currentReviewItem) return [];
+    if (Array.isArray(currentReviewItem.trophyTags)) return currentReviewItem.trophyTags;
+    return allTrophiesList.find((t) => t.id === currentReviewItem.trophyId)?.tags || [];
+  }, [currentReviewItem, allTrophiesList]);
+
+  const tagsWereEditedInModal = useMemo(() => {
+    if (!currentReviewItem) return false;
+    const normSort = (arr) => [...(arr || [])].map((x) => String(x || "").trim()).filter(Boolean).sort().join("|");
+    return normSort(editableTrophyTags) !== normSort(currentOrigTags);
+  }, [editableTrophyTags, currentOrigTags, currentReviewItem]);
+
+  const toggleEditableTag = (canonicalTag) => {
+    setEditableTrophyTags((prev) => {
+      const re = canonicalTag === "Perdible" ? /^(?:perdible|missable)$/i : /^(?:online|multijugador|multiplayer)$/i;
+      const hasIt = (prev || []).some((tg) => re.test(tg));
+      if (hasIt) {
+        return (prev || []).filter((tg) => !re.test(tg));
+      }
+      return [...(prev || []), canonicalTag];
+    });
+  };
+
+  const openPlatinumSpecsEditor = () => {
+    if (fichaLocked || !data) return;
+    const sp = data.specs || {};
+    const cleanVal = (v) => (v && v !== "--" ? String(v) : "");
+    setPlatSpecsForm({
+      hours: cleanVal(sp.hours || effectivePlatHours),
+      difficulty: cleanVal(sp.difficulty),
+      minPlaythroughs: cleanVal(sp.minPlaythroughs),
+      onlineTrophies: cleanVal(sp.onlineTrophies),
+      missableTrophies: cleanVal(sp.missableTrophies),
+      difficultyAffects: cleanVal(sp.difficultyAffects),
+      cheatsAffect: cleanVal(sp.cheatsAffect),
+      requiresPsPlus: cleanVal(sp.requiresPsPlus),
+    });
+    setEditingPlatSpecs(true);
+  };
+
+  const handleSavePlatinumSpecs = async (e) => {
+    e?.preventDefault();
+    if (!data || savingPlatSpecs || fichaLocked) return;
+    setSavingPlatSpecs(true);
+    try {
+      const updated = await saveManualPlatinumSpecs(game.url, data, platSpecsForm);
+      if (mountedRef.current) {
+        setData(updated);
+        setEditingPlatSpecs(false);
+      }
+      notifyAppEvent("Datos del Platino guardados manualmente.", "ok");
+    } catch (err) {
+      notifyAppEvent(err?.message || "No se pudieron guardar los Datos del Platino.", "err");
+    } finally {
+      if (mountedRef.current) setSavingPlatSpecs(false);
+    }
   };
 
   const saveAndAdvanceModalIcon = async (explicitUrl = "") => {
@@ -1363,7 +1465,7 @@ export default function TrophiesSection({
     const cleanNewName = editableTrophyName.replace(/\s+/g, " ").trim();
     const nameWasEdited = Boolean(cleanNewName && cleanNewName !== currentReviewItem.trophyName);
 
-    if (!validIconUrl && !nameWasEdited) return;
+    if (!validIconUrl && !nameWasEdited && !tagsWereEditedInModal) return;
 
     const matchedCand =
       validIconUrl
@@ -1377,6 +1479,7 @@ export default function TrophiesSection({
       const updated = await saveSingleTrophyIconChoice(game.url, data, currentReviewItem.trophyId, validIconUrl, {
         chosenCandidate: matchedCand,
         customName: cleanNewName || currentReviewItem.trophyName,
+        customTags: editableTrophyTags,
       });
       setData(updated);
 
@@ -1394,11 +1497,9 @@ export default function TrophiesSection({
         setIconReviewQueue([]);
         setIconReviewOpen(false);
         notifyAppEvent(
-          nameWasEdited && validIconUrl && validIconUrl !== currentReviewItem.currentIconUrl
-            ? `Nombre («${cleanNewName}») e icono guardados correctamente.`
-            : nameWasEdited
-              ? `Nombre del trofeo actualizado a «${cleanNewName}».`
-              : "Icono guardado y bloqueado internamente en tu memoria local.",
+          nameWasEdited || tagsWereEditedInModal
+            ? `Cambios del trofeo «${cleanNewName || currentReviewItem.trophyName}» guardados correctamente.`
+            : "Icono guardado y bloqueado internamente en tu memoria local.",
           "ok",
         );
       } else {
@@ -1408,6 +1509,11 @@ export default function TrophiesSection({
         setShowFullIconPool(false);
         setManualIconUrlInput("");
         setEditableTrophyName(remainingQueue[nextIdx]?.trophyName || "");
+        setEditableTrophyTags(
+          Array.isArray(remainingQueue[nextIdx]?.trophyTags)
+            ? remainingQueue[nextIdx].trophyTags
+            : (updated?.trophies?.find((t) => t.id === remainingQueue[nextIdx]?.trophyId)?.tags || []),
+        );
         const nextAvailPool = allPoolIcons.filter((p) => p?.iconUrl && !nextUsed.has(p.iconUrl));
         setSelectedCandidateUrl(
           remainingQueue[nextIdx]?.suggestions?.[0]?.iconUrl || nextAvailPool[0]?.iconUrl || "",
@@ -1806,23 +1912,105 @@ export default function TrophiesSection({
 
           <div className="grid gap-6 lg:grid-cols-[350px_1fr] min-w-0">
             <div className="panel p-4 sm:p-5 min-w-0" data-testid="platinum-specs-card">
-              <div className="mb-4 flex items-center justify-between">
-                <span className="inline-block bg-slate-950 border border-cyan-500/30 px-3.5 py-1.5 font-heading text-sm font-black italic uppercase tracking-wider text-white">
-                  Datos del Platino
-                </span>
-                <span className="flex h-10 w-10 sm:h-11 sm:w-11 items-center justify-center rounded-full border border-sky-400/45 bg-sky-500/15 shadow-[0_0_16px_rgba(96,165,250,0.28)]">
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-block bg-slate-950 border border-cyan-500/30 px-3.5 py-1.5 font-heading text-sm font-black italic uppercase tracking-wider text-white">
+                    Datos del Platino
+                  </span>
+                  {!fichaLocked && !editingPlatSpecs && (
+                    <button
+                      type="button"
+                      data-testid="edit-platinum-specs-button"
+                      onClick={openPlatinumSpecsEditor}
+                      title="Editar manualmente los Datos del Platino"
+                      className="inline-flex items-center gap-1 rounded-full border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+                    >
+                      <Edit3 className="h-3 w-3" />
+                      <span>Editar</span>
+                    </button>
+                  )}
+                </div>
+                <span className="flex h-10 w-10 sm:h-11 sm:w-11 shrink-0 items-center justify-center rounded-full border border-sky-400/45 bg-sky-500/15 shadow-[0_0_16px_rgba(96,165,250,0.28)]">
                   <TrophyCupIcon grade="platinum" className="h-7 w-7" />
                 </span>
               </div>
 
-              <dl className="divide-y divide-cyan-500/15 text-sm">
-                {platinumRows.map((row) => (
-                  <div key={row.label} className="flex items-center justify-between gap-4 py-2.5">
-                    <dt className="text-slate-300 leading-snug">{row.label}</dt>
-                    <dd className="shrink-0 font-heading font-bold text-cyan-300 text-right">{row.value || "--"}</dd>
+              {editingPlatSpecs && !fichaLocked ? (
+                <form
+                  onSubmit={handleSavePlatinumSpecs}
+                  data-testid="edit-platinum-specs-form"
+                  className="space-y-2.5 text-xs"
+                >
+                  {[
+                    { key: "hours", label: "Horas del Platino", placeholder: "Ej: 45h o 60-70h" },
+                    { key: "difficulty", label: "Dificultad", placeholder: "Ej: 4/10" },
+                    { key: "minPlaythroughs", label: "Mínimo de Partidas", placeholder: "Ej: 1" },
+                    { key: "onlineTrophies", label: "Trofeos Online", placeholder: "Ej: 0" },
+                    { key: "missableTrophies", label: "Trofeos Perdibles", placeholder: "Ej: 2" },
+                    { key: "difficultyAffects", label: "¿Influye la dificultad?", type: "bool" },
+                    { key: "cheatsAffect", label: "¿Activar trucos afecta?", type: "bool" },
+                    { key: "requiresPsPlus", label: "Requiere PS Plus", type: "bool" },
+                  ].map((field) => (
+                    <div key={field.key} className="flex items-center justify-between gap-2">
+                      <label className="text-slate-300 leading-snug">{field.label}</label>
+                      {field.type === "bool" ? (
+                        <select
+                          data-testid={`plat-spec-input-${field.key}`}
+                          value={platSpecsForm[field.key] || ""}
+                          onChange={(e) =>
+                            setPlatSpecsForm((prev) => ({ ...prev, [field.key]: e.target.value }))
+                          }
+                          className="w-28 shrink-0 rounded-lg border border-cyan-500/35 bg-[#05080f] px-2.5 py-1.5 text-right font-heading font-bold text-cyan-200 outline-none focus:border-cyan-400"
+                        >
+                          <option value="">--</option>
+                          <option value="SI">SI</option>
+                          <option value="NO">NO</option>
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          data-testid={`plat-spec-input-${field.key}`}
+                          value={platSpecsForm[field.key] || ""}
+                          onChange={(e) =>
+                            setPlatSpecsForm((prev) => ({ ...prev, [field.key]: e.target.value }))
+                          }
+                          placeholder={field.placeholder}
+                          className="w-28 sm:w-32 shrink-0 rounded-lg border border-cyan-500/35 bg-[#05080f] px-2.5 py-1.5 text-right font-heading font-bold text-cyan-200 placeholder:font-sans placeholder:font-normal placeholder:text-slate-600 outline-none focus:border-cyan-400"
+                        />
+                      )}
+                    </div>
+                  ))}
+
+                  <div className="flex items-center justify-end gap-2 border-t border-cyan-500/15 pt-3">
+                    <button
+                      type="button"
+                      disabled={savingPlatSpecs}
+                      onClick={() => setEditingPlatSpecs(false)}
+                      className="rounded-xl border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:text-white"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      data-testid="save-platinum-specs-button"
+                      disabled={savingPlatSpecs}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-3.5 py-1.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
+                    >
+                      {savingPlatSpecs ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                      Guardar
+                    </button>
                   </div>
-                ))}
-              </dl>
+                </form>
+              ) : (
+                <dl className="divide-y divide-cyan-500/15 text-sm">
+                  {platinumRows.map((row) => (
+                    <div key={row.label} className="flex items-center justify-between gap-4 py-2.5">
+                      <dt className="text-slate-300 leading-snug">{row.label}</dt>
+                      <dd className="shrink-0 font-heading font-bold text-cyan-300 text-right">{row.value || "--"}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
             </div>
 
             <div className="space-y-4 min-w-0">
@@ -2314,6 +2502,50 @@ export default function TrophiesSection({
                       />
                     </div>
 
+                    {/* Selectores directos para marcar o desmarcar Perdible y Online en este trofeo */}
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5" data-testid="edit-single-trophy-tags">
+                      <span className="text-[10.5px] font-mono2 uppercase tracking-wider text-slate-400 mr-0.5">
+                        Etiquetas:
+                      </span>
+                      {(() => {
+                        const isMissableActive = (editableTrophyTags || []).some((tg) => /^(?:perdible|missable)$/i.test(tg));
+                        const isOnlineActive = (editableTrophyTags || []).some((tg) => /^(?:online|multijugador|multiplayer)$/i.test(tg));
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              data-testid="toggle-trophy-tag-perdible"
+                              onClick={() => toggleEditableTag("Perdible")}
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold transition-colors",
+                                isMissableActive
+                                  ? "border-rose-400 bg-rose-500/25 text-rose-100 shadow-[0_0_10px_rgba(244,63,94,0.2)]"
+                                  : "border-slate-700 bg-[#05080f]/90 text-slate-400 hover:border-rose-400/50 hover:text-rose-200",
+                              )}
+                            >
+                              <AlertTriangle className={cn("h-3 w-3", isMissableActive ? "text-rose-300" : "text-slate-500")} />
+                              <span>Perdible: {isMissableActive ? "Sí" : "No"}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="toggle-trophy-tag-online"
+                              onClick={() => toggleEditableTag("Online")}
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold transition-colors",
+                                isOnlineActive
+                                  ? "border-sky-400 bg-sky-500/25 text-sky-100 shadow-[0_0_10px_rgba(56,189,248,0.2)]"
+                                  : "border-slate-700 bg-[#05080f]/90 text-slate-400 hover:border-sky-400/50 hover:text-sky-200",
+                              )}
+                            >
+                              <Wifi className={cn("h-3 w-3", isOnlineActive ? "text-sky-300" : "text-slate-500")} />
+                              <span>Online: {isOnlineActive ? "Sí" : "No"}</span>
+                            </button>
+                          </>
+                        );
+                      })()}
+                    </div>
+
                     {currentReviewItem.trophyRequirement && (
                       <p className="text-xs text-slate-300 leading-relaxed">
                         {currentReviewItem.trophyRequirement}
@@ -2484,13 +2716,15 @@ export default function TrophiesSection({
                     disabled={
                       savingIconChoice ||
                       (!(manualIconUrlInput.trim() || selectedCandidateUrl) &&
-                        !(editableTrophyName.trim() && editableTrophyName.trim() !== currentReviewItem.trophyName))
+                        !(editableTrophyName.trim() && editableTrophyName.trim() !== currentReviewItem.trophyName) &&
+                        !tagsWereEditedInModal)
                     }
                     onClick={() => saveAndAdvanceModalIcon("")}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-cyan-300 disabled:opacity-50"
                   >
                     {savingIconChoice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                    {editableTrophyName.trim() && editableTrophyName.trim() !== currentReviewItem.trophyName
+                    {(editableTrophyName.trim() && editableTrophyName.trim() !== currentReviewItem.trophyName) ||
+                    tagsWereEditedInModal
                       ? "Guardar cambios"
                       : "Aceptar"}
                   </button>

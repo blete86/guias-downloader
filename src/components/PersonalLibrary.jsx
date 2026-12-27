@@ -481,7 +481,7 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
   );
 }
 
-export default function PersonalLibrary({ onSelectGame }) {
+export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
   const [playing, setPlaying] = useState([]);
   const [favorites, setFavorites] = useState([]);
   const [recents, setRecents] = useState([]);
@@ -512,7 +512,7 @@ export default function PersonalLibrary({ onSelectGame }) {
 
   useEffect(() => {
     reload();
-  }, []);
+  }, [refreshRev]);
 
   const handleChangeSortBy = (sectionKey, nextBy) => {
     const opt = SORT_OPTIONS.find((o) => o.id === nextBy);

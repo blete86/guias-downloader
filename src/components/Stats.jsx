@@ -14,7 +14,7 @@ import {
   Type,
   X,
 } from "lucide-react";
-import { cn } from "../lib/utils";
+import { cn, unifyPlatformDisplay, unifyReleaseDateDisplay } from "../lib/utils";
 
 const HLTB_URL_PREFIX = "https://howlongtobeat.com/game/";
 
@@ -57,10 +57,10 @@ export function InfoPanel({ game, loading = false, refreshingMetadata = false, o
   return (
     <div className="panel p-4 space-y-3 min-w-0" data-testid="game-info">
       <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2 min-w-0">
-        <InfoItem icon={Monitor} label="Plataforma" value={game.platform} loading={busy} />
+        <InfoItem icon={Monitor} label="Plataforma" value={unifyPlatformDisplay(game.platform)} loading={busy} />
         <InfoItem icon={Code2} label="Desarrollador" value={game.developer} loading={busy} />
         <InfoItem icon={Building2} label="Distribuidor" value={game.publisher} loading={busy} />
-        <InfoItem icon={Calendar} label="Lanzamiento" value={game.release} loading={refreshingMetadata} />
+        <InfoItem icon={Calendar} label="Lanzamiento" value={unifyReleaseDateDisplay(game.release)} loading={refreshingMetadata} />
       </div>
 
       {hasMissingField && onManualCompleteAi && !loading && (

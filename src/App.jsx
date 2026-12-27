@@ -15,8 +15,39 @@ import {
 } from "./lib/cloudSync";
 import { cn } from "./lib/utils";
 
+const ACTIVE_GAME_SESSION_KEY = "guias_active_game_session_v1";
+
+function readSessionSelectedGame() {
+  try {
+    if (typeof window !== "undefined" && window.history.state?.guiasView === "game" && window.history.state?.game?.url) {
+      return window.history.state.game;
+    }
+    const raw = sessionStorage.getItem(ACTIVE_GAME_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.url ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionSelectedGame(game) {
+  try {
+    if (game?.url) {
+      sessionStorage.setItem(
+        ACTIVE_GAME_SESSION_KEY,
+        JSON.stringify({ url: game.url, name: game.name || game.title || "", slug: game.slug || "" }),
+      );
+    } else {
+      sessionStorage.removeItem(ACTIVE_GAME_SESSION_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export default function App() {
-  const [selected, setSelected] = useState(null);
+  const [selected, setSelected] = useState(() => readSessionSelectedGame());
   const [storageOpen, setStorageOpen] = useState(false);
   const [focusSyncSection, setFocusSyncSection] = useState(false);
   const [installPrompt, setInstallPrompt] = useState(null);
@@ -34,6 +65,7 @@ export default function App() {
   const storageOpenRef = useRef(storageOpen);
   useEffect(() => {
     selectedRef.current = selected;
+    writeSessionSelectedGame(selected);
   }, [selected]);
   useEffect(() => {
     storageOpenRef.current = storageOpen;
@@ -88,7 +120,11 @@ export default function App() {
 
   useEffect(() => {
     if (!window.history.state || !window.history.state.guiasView) {
-      window.history.replaceState({ guiasView: "home" }, "");
+      if (selectedRef.current) {
+        window.history.replaceState({ guiasView: "game", game: selectedRef.current }, "");
+      } else {
+        window.history.replaceState({ guiasView: "home" }, "");
+      }
     }
 
     const onPopState = (event) => {
@@ -379,7 +415,7 @@ export default function App() {
                 + 1300 guías + catálogo universal · escribe para ver sugerencias en tiempo real
               </p>
 
-              <PersonalLibrary key={libraryRev} onSelectGame={openGame} />
+              <PersonalLibrary refreshRev={libraryRev} onSelectGame={openGame} />
             </motion.section>
           )}
         </AnimatePresence>

@@ -24,16 +24,19 @@ import {
 import { extractYoutubeIdFromUrl } from "./scrapers";
 import { scheduleAutoCloudSync } from "./cloudSync";
 import { queryClient } from "./queryClient";
-import { normalize } from "./utils";
+import { APP_VERSION } from "./appLogger";
+import { normalize, unifyPlatformDisplay, unifyReleaseDateDisplay } from "./utils";
 
 export function buildSingleGameRequestTemplate(prefillName = "") {
   return {
-    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo para alimentar su app PWA 'Guías Downloader'. NO pidas aclaraciones ni expliques el código. Busca información real y verificada en internet (si el juego aún no se ha lanzado o no tiene lista oficial confirmada de trofeos, indícalo claramente en 'notas_verificacion' y NUNCA inventes nombres de trofeos ni URLs falsas; usa null cuando no exista dato real). MUY IMPORTANTE SOBRE TROFEOS PERDIBLES Y DLCs:\n1) TROFEOS PERDIBLES: Verifica cuidadosamente qué trofeos son PERDIBLES (missable: aquellos que pueden perderse en una partida si avanzas en la historia o tomas una decisión sin cumplirlos antes). A TODO trofeo perdible DEBES añadirle obligatoriamente la etiqueta exacta \"Perdible\" dentro de su array \"tags\" (ej. \"tags\": [\"Perdible\"]) e indicar el número total de trofeos perdibles del juego base en \"specs.missableTrophies\".\n2) TROFEOS DE DLC / EXPANSIONES: Incluye todos los trofeos del juego base con \"dlcGroup\": null. Si el juego cuenta con expansiones o DLCs con trofeos adicionales en PlayStation, inclúyelos también al final poniendo en \"dlcGroup\" el nombre oficial exacto de cada DLC (ej. \"dlcGroup\": \"Blood and Wine\" o \"dlcGroup\": \"Phantom Liberty\") para que la app agrupe cada DLC por separado con su nombre.\nDevuelve SIEMPRE un archivo .JSON descargable (o bloque JSON limpio) con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"mode\": \"single\",\n  \"notas_verificacion\": \"...\",\n  \"game\": {\n    \"title\": \"Título en español\",\n    \"english_title\": \"Official English Title\",\n    \"platform\": \"PS5, Xbox Series X/S, PC\",\n    \"developer\": \"Estudio desarrollador\",\n    \"publisher\": \"Editora / Distribuidora\",\n    \"release\": \"Fecha oficial o estado\",\n    \"cover_art\": \"https://... (URL HTTPS real vertical HD verificada, o null)\",\n    \"metacritic_score\": null,\n    \"metacritic_link\": null,\n    \"hltb\": { \"main\": null, \"main_extra\": null, \"completionist\": null },\n    \"youtube_url\": \"https://... (URL real de gameplay en español, o null)\",\n    \"screenshots\": [\"https://... (hasta 9 URLs HTTPS horizontales 16:9 reales in-game, sin ytimg.com)\"],\n    \"trophiesData\": {\n      \"consoleBadge\": \"PS5\",\n      \"specs\": {\n        \"hours\": \"--\",\n        \"difficulty\": \"--\",\n        \"minPlaythroughs\": \"--\",\n        \"onlineTrophies\": \"--\",\n        \"missableTrophies\": \"--\",\n        \"difficultyAffects\": \"--\",\n        \"cheatsAffect\": \"--\",\n        \"requiresPsPlus\": \"--\"\n      },\n      \"trophies\": [\n        {\n          \"name\": \"Nombre oficial en Sony PSN España\",\n          \"enName\": \"Official English PSN name\",\n          \"grade\": \"platinum|gold|silver|bronze\",\n          \"iconUrl\": null,\n          \"requirement\": \"Descripción oficial exacta\",\n          \"howTo\": \"Explicación clara de cómo lograrlo (avisa al inicio si es perdible)\",\n          \"tags\": [\"Perdible\"|\"Online\"|\"Historia\"],\n          \"dlcGroup\": null\n        }\n      ]\n    }\n  }\n}\nReglas para 'specs': usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0'), nunca booleanos.",
-    schema: "guias-downloader-solicitud-ia-v3",
+    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo para alimentar su app PWA 'Guías Downloader'. NO pidas aclaraciones ni expliques el código. Busca información real y verificada en internet (si el juego aún no se ha lanzado o no tiene lista oficial confirmada de trofeos, indícalo claramente en 'notas_verificacion' y NUNCA inventes nombres de trofeos ni URLs falsas; usa null cuando no exista dato real). REGLAS ESTRICTAS DE FORMATO:\n1) CAMPO 'platform' (NOMBRES COMPLETOS UNIFICADOS): Escribe SIEMPRE los nombres oficiales completos de cada consola/sistema separados por comas: \"PlayStation 5\", \"PlayStation 4\", \"PlayStation 3\", \"Nintendo Switch\", \"Nintendo Switch 2\", \"Xbox Series X/S\", \"Xbox One\", \"PC\", \"macOS\", \"iOS\", \"Android\" (PROHIBIDO usar abreviaturas como \"PS5\", \"PS4\" o \"Switch\").\n2) CAMPO 'release' (DÍA, MES ESCRITO Y AÑO): Escribe SIEMPRE la fecha de lanzamiento en el formato exacto \"Día Mes Año\" con el mes en español con mayúscula inicial y sin \"de\" (ejemplo exacto: \"19 Diciembre 1986\"). Si solo se conoce mes y año pon \"Diciembre 1986\", y si no hay fecha anunciada pon null.\n3) TROFEOS PERDIBLES Y ONLINE: Verifica qué trofeos son PERDIBLES (missable) y añádeles obligatoriamente \"Perdible\" en su array \"tags\" (\"tags\": [\"Perdible\"]), indicando el total en \"specs.missableTrophies\". Si un trofeo requiere funciones online/multijugador añade \"Online\" en \"tags\".\n4) TROFEOS DE DLC / EXPANSIONES: Incluye todos los trofeos del juego base con \"dlcGroup\": null. Si tiene DLCs/expansiones con trofeos en PlayStation, inclúyelos al final poniendo en \"dlcGroup\" el nombre oficial limpio de cada DLC.\nDevuelve SIEMPRE un archivo .JSON descargable (o bloque JSON limpio) con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"templateVersion\": \"v57\",\n  \"mode\": \"single\",\n  \"notas_verificacion\": \"...\",\n  \"game\": {\n    \"title\": \"Título en español\",\n    \"english_title\": \"Official English Title\",\n    \"platform\": \"PlayStation 5, PlayStation 4, Nintendo Switch, Xbox Series X/S, PC\",\n    \"developer\": \"Estudio desarrollador\",\n    \"publisher\": \"Editora / Distribuidora\",\n    \"release\": \"19 Diciembre 1986\",\n    \"cover_art\": \"https://... (URL HTTPS real vertical HD verificada, o null)\",\n    \"metacritic_score\": null,\n    \"metacritic_link\": null,\n    \"hltb\": { \"main\": null, \"main_extra\": null, \"completionist\": null },\n    \"youtube_url\": \"https://... (URL real de gameplay en español, o null)\",\n    \"screenshots\": [\"https://... (hasta 9 URLs HTTPS horizontales 16:9 reales in-game, sin ytimg.com)\"],\n    \"trophiesData\": {\n      \"consoleBadge\": \"PS5\",\n      \"specs\": {\n        \"hours\": \"--\",\n        \"difficulty\": \"--\",\n        \"minPlaythroughs\": \"--\",\n        \"onlineTrophies\": \"--\",\n        \"missableTrophies\": \"--\",\n        \"difficultyAffects\": \"--\",\n        \"cheatsAffect\": \"--\",\n        \"requiresPsPlus\": \"--\"\n      },\n      \"trophies\": [\n        {\n          \"name\": \"Nombre oficial en Sony PSN España\",\n          \"enName\": \"Official English PSN name\",\n          \"grade\": \"platinum|gold|silver|bronze\",\n          \"iconUrl\": null,\n          \"requirement\": \"Descripción oficial exacta\",\n          \"howTo\": \"Explicación clara de cómo lograrlo (avisa al inicio si es perdible)\",\n          \"tags\": [\"Perdible\"|\"Online\"|\"Historia\"],\n          \"dlcGroup\": null\n        }\n      ]\n    }\n  }\n}\nReglas para 'specs': usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0'), nunca booleanos.",
+    schema: "guias-downloader-solicitud-ia-v4",
+    version_app: APP_VERSION,
     modo: "individual",
     solicitud: {
       nombre_juego: prefillName || "ESCRIBE_AQUI_EL_NOMBRE_DEL_JUEGO",
-      plataforma_preferida: "PS5",
+      plataforma_preferida: "PlayStation 5",
+      formato_fecha_obligatorio: "Día Mes Año (ej. 19 Diciembre 1986)",
       incluir_dlcs_si_existen: true,
       detectar_trofeos_perdibles: true,
       notas_opcionales: "",
@@ -45,6 +48,7 @@ export function buildIconExtractionAiTemplate(prefillName = "", consolePref = "P
   return {
     _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo (o te pega junto a él una URL o el código fuente HTML de una página de trofeos como laps4.com, exophase.com, psnprofiles.com o psn.gg) para generar un archivo JSON oficial de iconos y trofeos compatible con su app PWA 'Guías Downloader'. NO pidas aclaraciones ni des explicaciones largas: procesa directamente la URL o el HTML proporcionado. REGLAS ESTRICTAS DE EXTRACCIÓN:\n1) Si la página es de LaPS4 (laps4.com/trofeos/...), prioriza la sección solicitada (por defecto '#trofeos-ps5', o '#trofeos-ps4' si solo existe PS4):\n   - Cada trofeo está en `<li class=\"laps4-psn-trophy\" data-type=\"platinum|gold|silver|bronze\" data-dlc=\"0|1\">`.\n   - El icono oficial PSN de alta resolución está en `<span class=\"laps4-psn-icon\"><img src=\"https://...\"></span>` (URL de `psnobj.prod.dl.playstation.net` o `image.api.playstation.com`).\n   - El nombre exacto del trofeo está en `.laps4-psn-tname` (IMPORTANTE: en los trofeos ocultos, el nombre real NO es 'Trofeo oculto X', sino que está dentro de `<details class=\"laps4-psn-hidden\">...<p class=\"laps4-psn-tname\"><strong>NOMBRE REAL</strong></p>`!).\n   - La descripción oficial está en `.laps4-psn-tdesc`.\n   - Si hay bloques de expansiones o DLCs (ej. cabecera 'Trofeos DLC de ...: Nombre del DLC' o `data-dlc != \"0\"` o `[DLC: Nombre]`), pon en `\"dlcGroup\"` únicamente el nombre limpio del DLC (ej. `\"La Orden de los Gigantes\"`); para los trofeos del juego base pon `\"dlcGroup\": null`.\n2) NUNCA inventes URLs de iconos ni nombres de trofeos. Si un trofeo es perdible (missable), añade `\"tags\": [\"Perdible\"]`.\n3) Devuelve SIEMPRE un archivo .JSON descargable (o bloque JSON limpio) con esta estructura exacta que la app importa directamente:\n{\n  \"schema\": \"guias-downloader-trophy-icons-v1\",\n  \"gameTitle\": \"Nombre del juego\",\n  \"console\": \"PS5\",\n  \"sourceUrl\": \"https://...\",\n  \"totalTrophies\": 33,\n  \"trophies\": [\n    {\n      \"name\": \"Nombre exacto del trofeo en español\",\n      \"enName\": \"\",\n      \"grade\": \"platinum|gold|silver|bronze\",\n      \"iconUrl\": \"https://psnobj.prod.dl.playstation.net/...png\",\n      \"requirement\": \"Descripción oficial del trofeo\",\n      \"tags\": [],\n      \"dlcGroup\": null\n    }\n  ]\n}",
     schema: "guias-downloader-solicitud-iconos-ia-v1",
+    version_app: APP_VERSION,
     modo: "extractor_iconos_trofeos",
     solicitud: {
       nombre_juego: prefillName || "ESCRIBE_AQUI_EL_NOMBRE_DEL_JUEGO",
@@ -57,10 +61,12 @@ export function buildIconExtractionAiTemplate(prefillName = "", consolePref = "P
 
 export function buildBatchGamesRequestTemplate() {
   return {
-    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). MUY IMPORTANTE SOBRE TROFEOS PERDIBLES Y DLCs:\n1) TROFEOS PERDIBLES: Detecta todos los trofeos perdibles (missable) de cada juego y añádeles obligatoriamente \"Perdible\" en su array \"tags\" (\"tags\": [\"Perdible\"]), indicando también el total en \"specs.missableTrophies\".\n2) TROFEOS DE DLC: Pon \"dlcGroup\": null en todos los trofeos del juego base; si el juego tiene DLCs/expansiones con trofeos, inclúyelos al final indicando en \"dlcGroup\" el nombre oficial exacto de cada DLC para que la app los separe y agrupe por DLC.\nDevuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual, incluyendo tags:['Perdible'] y dlcGroup */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze').",
-    schema: "guias-downloader-solicitud-ia-v3",
+    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). REGLAS ESTRICTAS DE FORMATO:\n1) CAMPO 'platform' (NOMBRES COMPLETOS UNIFICADOS): Usa SIEMPRE los nombres oficiales completos separados por comas: \"PlayStation 5\", \"PlayStation 4\", \"Nintendo Switch\", \"Nintendo Switch 2\", \"Xbox Series X/S\", \"Xbox One\", \"PC\" (NUNCA abreviaturas como \"PS5\", \"PS4\" o \"Switch\").\n2) CAMPO 'release' (DÍA, MES ESCRITO Y AÑO): Usa SIEMPRE el formato exacto \"Día Mes Año\" con el mes en español con mayúscula inicial y sin \"de\" (ejemplo exacto: \"19 Diciembre 1986\").\n3) TROFEOS PERDIBLES Y ONLINE: Añade \"Perdible\" en \"tags\" a todo trofeo perdible e indica el total en \"specs.missableTrophies\"; añade \"Online\" en \"tags\" a todo trofeo online.\n4) TROFEOS DE DLC: Pon \"dlcGroup\": null en todos los trofeos del juego base; si tiene DLCs con trofeos, inclúyelos al final indicando en \"dlcGroup\" el nombre oficial exacto de cada DLC.\nDevuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"templateVersion\": \"v57\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual, con platform completo ('PlayStation 5...'), release ('19 Diciembre 1986'), tags:['Perdible'|'Online'] y dlcGroup */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze').",
+    schema: "guias-downloader-solicitud-ia-v4",
+    version_app: APP_VERSION,
     modo: "listado_multiple",
-    plataforma_por_defecto: "PS5",
+    plataforma_por_defecto: "PlayStation 5",
+    formato_fecha_obligatorio: "Día Mes Año (ej. 19 Diciembre 1986)",
     incluir_dlcs_si_existen: true,
     detectar_trofeos_perdibles: true,
     lista_juegos: [
@@ -571,10 +577,13 @@ export async function prepareManualGamesJsonPreview(
       {
         key: "platform",
         label: "Plataformas",
-        currentVal: existingFicha?.platform || "",
-        incomingVal: String(item.platform || "").trim(),
-        hasIncoming: Boolean(item.platform && String(item.platform).trim()),
-        selected: Boolean(item.platform && String(item.platform).trim() !== (existingFicha?.platform || "")),
+        currentVal: unifyPlatformDisplay(existingFicha?.platform) || "",
+        incomingVal: unifyPlatformDisplay(item.platform) || "",
+        hasIncoming: Boolean(unifyPlatformDisplay(item.platform)),
+        selected: Boolean(
+          unifyPlatformDisplay(item.platform) &&
+            unifyPlatformDisplay(item.platform) !== (unifyPlatformDisplay(existingFicha?.platform) || ""),
+        ),
       },
       {
         key: "developer",
@@ -595,10 +604,13 @@ export async function prepareManualGamesJsonPreview(
       {
         key: "release",
         label: "Fecha de lanzamiento",
-        currentVal: existingFicha?.release || "",
-        incomingVal: item.release != null ? String(item.release).trim() : "",
-        hasIncoming: Boolean(item.release && String(item.release).trim()),
-        selected: Boolean(item.release && String(item.release).trim() !== (existingFicha?.release || "")),
+        currentVal: unifyReleaseDateDisplay(existingFicha?.release) || "",
+        incomingVal: unifyReleaseDateDisplay(item.release) || "",
+        hasIncoming: Boolean(unifyReleaseDateDisplay(item.release)),
+        selected: Boolean(
+          unifyReleaseDateDisplay(item.release) &&
+            unifyReleaseDateDisplay(item.release) !== (unifyReleaseDateDisplay(existingFicha?.release) || ""),
+        ),
       },
       {
         key: "cover_art",
@@ -841,10 +853,10 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
           ? chosenTitle
           : (latestStoredGame?.custom_title ?? null),
       english_title: pickMeta("english_title", latestStoredGame?.english_title || chosenTitle),
-      platform: pickMeta("platform", latestStoredGame?.platform || "PS5"),
+      platform: unifyPlatformDisplay(pickMeta("platform", latestStoredGame?.platform || "PlayStation 5")) || "PlayStation 5",
       developer: pickMeta("developer", latestStoredGame?.developer ?? null) || null,
       publisher: pickMeta("publisher", latestStoredGame?.publisher ?? null) || null,
-      release: pickMeta("release", latestStoredGame?.release ?? null) || null,
+      release: unifyReleaseDateDisplay(pickMeta("release", latestStoredGame?.release ?? null)) || null,
       cover: chosenCover,
       cover_art: chosenCover,
       custom_cover_art:

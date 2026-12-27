@@ -1355,8 +1355,8 @@ export default function StorageModal({
     a.href = url;
     a.download =
       targetMode === "batch"
-        ? "plantilla-solicitud-listado-multiple.json"
-        : "plantilla-solicitud-individual.json";
+        ? `plantilla-solicitud-listado-multiple-${APP_VERSION}.json`
+        : `plantilla-solicitud-individual-${APP_VERSION}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();

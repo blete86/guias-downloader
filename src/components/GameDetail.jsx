@@ -115,7 +115,9 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setAiModalState({ open: false, mode: "trophies" });
     setAiTasksRequest(null);
     setFichaBypassPrompt(null);
+  }, [picked.url]);
 
+  useEffect(() => {
     getFavorite(picked.url)
       .then((fav) => setFavoriteRecord(fav || null))
       .catch(() => setFavoriteRecord(null));

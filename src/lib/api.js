@@ -1744,7 +1744,7 @@ export async function saveSingleTrophyIconChoice(
   currentTrophiesData,
   trophyId,
   chosenIconUrl,
-  { chosenCandidate = null, customName = null } = {},
+  { chosenCandidate = null, customName = null, customTags = null } = {},
 ) {
   if (!gameUrl || !trophyId) return currentTrophiesData;
   const freshRec = await getCachedTrophies(gameUrl).catch(() => null);
@@ -1762,19 +1762,31 @@ export async function saveSingleTrophyIconChoice(
     : prevTarget?.iconUrl || null;
 
   const trimmedCustomName = typeof customName === "string" ? customName.replace(/\s+/g, " ").trim() : "";
+  const hasCustomTagsArray = Array.isArray(customTags);
   const nowTs = Date.now();
   let targetTrophy = null;
   let iconActuallyChanged = false;
+  let tagsActuallyChanged = false;
 
   const nextTrophies = baseData.trophies.map((t) => {
     if (t.id === trophyId) {
       targetTrophy = t;
       const nameChanged = Boolean(trimmedCustomName && trimmedCustomName !== t.name);
       iconActuallyChanged = Boolean(rawCleanIcon && rawCleanIcon !== t.iconUrl);
+
+      let nextTags = Array.isArray(t.tags) ? t.tags : [];
+      if (hasCustomTagsArray) {
+        const cleanedTags = Array.from(new Set(customTags.map((x) => String(x || "").trim()).filter(Boolean)));
+        tagsActuallyChanged = cleanedTags.join("|") !== nextTags.join("|");
+        nextTags = cleanedTags;
+      }
+
       return {
         ...t,
         name: trimmedCustomName || t.name,
         nameLocked: Boolean(nameChanged || t.nameLocked),
+        tags: nextTags,
+        tagsLocked: Boolean(tagsActuallyChanged || t.tagsLocked),
         iconUrl: cleanIcon,
         iconSourceUrl: iconActuallyChanged ? rawCleanIcon : (t.iconSourceUrl || rawCleanIcon || null),
         iconLocked: iconActuallyChanged ? true : Boolean(t.iconLocked),
@@ -1792,14 +1804,79 @@ export async function saveSingleTrophyIconChoice(
     );
   }
 
+  let nextSpecs = { ...(baseData.specs || {}) };
+  if (tagsActuallyChanged) {
+    const baseTrophiesOnly = nextTrophies.filter((t) => !t.dlcGroup);
+    const listForCount = baseTrophiesOnly.length > 0 ? baseTrophiesOnly : nextTrophies;
+    const manualSpecsMap = baseData.manual_specs_fields || {};
+    if (!manualSpecsMap.missableTrophies) {
+      nextSpecs.missableTrophies = String(
+        listForCount.filter((t) => t.tags?.some((tg) => /perdible|missable/i.test(tg))).length,
+      );
+    }
+    if (!manualSpecsMap.onlineTrophies) {
+      nextSpecs.onlineTrophies = String(
+        listForCount.filter((t) => t.tags?.some((tg) => /online|multijugador/i.test(tg))).length,
+      );
+    }
+  }
+
   const nextData = {
     ...baseData,
+    specs: nextSpecs,
     trophies: nextTrophies,
     iconsResolved: nextTrophies.every((t) => Boolean(t.iconUrl)),
   };
   await saveCachedTrophies(gameUrl, nextData, { explicitManualTrophyId: trophyId });
   const verifiedRec = await getCachedTrophies(gameUrl).catch(() => null);
   scheduleAutoCloudSync();
+  return verifiedRec?.data || nextData;
+}
+
+export async function saveManualPlatinumSpecs(gameUrl, currentTrophiesData, editedSpecs = {}) {
+  if (!gameUrl) return currentTrophiesData;
+  const freshRec = await getCachedTrophies(gameUrl).catch(() => null);
+  const baseData = freshRec?.data ? freshRec.data : currentTrophiesData;
+  if (!baseData) return currentTrophiesData;
+
+  const specKeys = [
+    "hours",
+    "difficulty",
+    "minPlaythroughs",
+    "onlineTrophies",
+    "missableTrophies",
+    "difficultyAffects",
+    "cheatsAffect",
+    "requiresPsPlus",
+  ];
+
+  const nextSpecs = { ...(baseData.specs || {}) };
+  const nextManualSpecsFields = { ...(baseData.manual_specs_fields || {}) };
+  const nextJsonProtSpecs = { ...(baseData.json_protected_specs || {}) };
+
+  for (const k of specKeys) {
+    if (editedSpecs[k] !== undefined) {
+      const val = String(editedSpecs[k] || "").trim() || "--";
+      nextSpecs[k] = val;
+      if (val !== "--") {
+        nextManualSpecsFields[k] = true;
+        nextJsonProtSpecs[k] = true;
+      } else {
+        delete nextManualSpecsFields[k];
+      }
+    }
+  }
+
+  const nextData = {
+    ...baseData,
+    specs: nextSpecs,
+    manual_specs_fields: nextManualSpecsFields,
+    json_protected_specs: nextJsonProtSpecs,
+  };
+
+  await saveCachedTrophies(gameUrl, nextData, { allowPreviewBulkOverride: true });
+  const verifiedRec = await getCachedTrophies(gameUrl).catch(() => null);
+  scheduleAutoCloudSync(800, { urgent: true });
   return verifiedRec?.data || nextData;
 }
 

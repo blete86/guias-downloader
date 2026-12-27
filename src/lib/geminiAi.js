@@ -1287,14 +1287,17 @@ export async function fetchMissingMetadataViaGeminiAi(gameTitle) {
   if (inflightMap.has(dedupeKey)) return inflightMap.get(dedupeKey);
 
   const task = (async () => {
-    const prompt = `Ficha técnica real del videojuego "${clean}" (ignora diferencias de ":" o "-" en el título). Si aún no tiene fecha confirmada, pon "release": null.
+    const prompt = `Ficha técnica real del videojuego "${clean}" (ignora diferencias de ":" o "-" en el título).
+REGLAS DE FORMATO OBLIGATORIAS:
+- En "platform" usa SIEMPRE los nombres oficiales completos separados por comas: "PlayStation 5", "PlayStation 4", "Nintendo Switch", "Nintendo Switch 2", "Xbox Series X/S", "Xbox One", "PC" (NUNCA uses abreviaturas como "PS5", "PS4" o "Switch").
+- En "release" usa SIEMPRE el formato "Día Mes Año" con el mes escrito en español con mayúscula inicial y sin la palabra "de" (ejemplo exacto: "19 Diciembre 1986"). Si aún no tiene fecha confirmada, pon "release": null.
 JSON exacto:
 {
   "englishTitle": "Título oficial internacional",
-  "platform": "PS5, Xbox Series X/S, PC",
+  "platform": "PlayStation 5, Xbox Series X/S, Nintendo Switch, PC",
   "developer": "Desarrollador",
   "publisher": "Distribuidor",
-  "release": "Fecha en español o null"
+  "release": "19 Diciembre 1986"
 }`;
     try {
       const { parsed } = await runPromptWithSmartFailover(`meta:${clean.toLowerCase()}`, prompt, {

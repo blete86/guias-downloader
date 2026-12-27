@@ -1,3 +1,4 @@
+import { unifyPlatformDisplay, unifyReleaseDateDisplay } from "./utils";
 const SYNC_TOMBSTONES_KEY = "guias_sync_tombstones_v2";
 const LEGACY_TOMBSTONES_KEY = "guias_sync_tombstones_v1";
 
@@ -297,10 +298,14 @@ export async function getCachedGame(url) {
 export async function saveCachedGame(game) {
   if (!game?.url) return;
   clearTombstone("games", game.url);
+  const unifiedPlatform = game.platform ? unifyPlatformDisplay(game.platform) : game.platform;
+  const unifiedRelease = game.release ? unifyReleaseDateDisplay(game.release) : game.release;
   const db = await openDb();
   const tx = db.transaction("games", "readwrite");
   tx.objectStore("games").put({
     ...game,
+    ...(unifiedPlatform !== undefined ? { platform: unifiedPlatform } : {}),
+    ...(unifiedRelease !== undefined ? { release: unifiedRelease } : {}),
     updated_ts: game.updated_ts || Date.now(),
   });
   await txDone(tx);
@@ -413,8 +418,8 @@ function mergeLibraryCardWithCachedGame(item, gameMap) {
     ...item,
     name: g.custom_title || g.title || item.name || "Juego",
     cover: bestCover,
-    platform: g.platform || item.platform || null,
-    release: g.release || item.release || null,
+    platform: unifyPlatformDisplay(g.platform || item.platform) || null,
+    release: unifyReleaseDateDisplay(g.release || item.release) || null,
     metacritic_score: g.metacritic_score ?? item.metacritic_score ?? null,
     hltb_main: g.hltb?.main ?? item.hltb_main ?? null,
     hltb_extra: g.hltb?.main_extra ?? item.hltb_extra ?? null,
@@ -861,7 +866,7 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
     if (!allowPreviewBulkOverride && Array.isArray(prevRec?.data?.trophies) && Array.isArray(data?.trophies)) {
       const lockedByIdOrName = new Map();
       for (const pt of prevRec.data.trophies) {
-        if ((pt?.iconLocked && pt?.iconUrl) || (pt?.nameLocked && pt?.name)) {
+        if ((pt?.iconLocked && pt?.iconUrl) || (pt?.nameLocked && pt?.name) || pt?.tagsLocked) {
           if (pt.id) lockedByIdOrName.set(`id:${pt.id}`, pt);
           const nk = normTrKeyDb(pt.name);
           if (nk) lockedByIdOrName.set(`nm:${nk}`, pt);
@@ -881,6 +886,9 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
               ...nt,
               ...(prevLocked.nameLocked && prevLocked.name
                 ? { name: prevLocked.name, nameLocked: true }
+                : {}),
+              ...(prevLocked.tagsLocked && Array.isArray(prevLocked.tags)
+                ? { tags: prevLocked.tags, tagsLocked: true }
                 : {}),
               ...(prevLocked.iconLocked && prevLocked.iconUrl
                 ? {

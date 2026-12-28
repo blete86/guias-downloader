@@ -1,11 +1,11 @@
 /**
- * Guías Downloader — Cloudflare Worker Unificado v6:
+ * Guías Downloader — Cloudflare Worker Unificado v8:
  *   1. Proxy CORS de alta velocidad con Referer inteligente y soporte es-ES.
  *   2. Agregador Rápido de Trofeos en Español (?trophies_fast=1&q=...):
  *      sondea en paralelo directo LaPS4 (/trofeos/<slug>-ps5|-ps4/), GamerBase (/guias/...),
  *      TrofeosPSN, PSNProfiles (?lang=es) y roadmaps de Datos del Platino con tiempo suficiente
  *      para páginas grandes (guías de +100 trofeos).
- *   3. Buscador directo de HowLongToBeat (?hltb=...).
+ *   3. Buscador y lector directo de HowLongToBeat (?hltb=... y ?hltb_id=...) con soporte Token+Honeypot 2026 y respaldo anti-Fastly.
  *   4. Bóveda Cifrada Zero-Knowledge PC ↔ Móvil en Cloudflare KV (AES-256-GCM):
  *      - Binding KV requerido en Settings → Bindings: GUIAS_KV
  *      - Variable Secreta requerida en Settings → Variables and Secrets: SYNC_SECRET
@@ -199,83 +199,383 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
   return jsonResponse({ ok: false, error: "Método HTTP no soportado." }, 405, corsHeaders);
 }
 
-async function handleHltbSearch(gameTitle, corsHeaders) {
-  try {
-    const searchTerms = gameTitle.trim().split(/\s+/).filter(Boolean);
-    const payload = {
-      searchType: "games",
-      searchTerms,
-      searchPage: 1,
-      size: 5,
-      searchOptions: {
-        games: {
-          userId: 0,
-          platform: "",
-          sortCategory: "popular",
-          rangeCategory: "main",
-          rangeTime: { min: null, max: null },
-          gameplay: { perspective: "", flow: "", genre: "", difficulty: "" },
-          rangeYear: { min: "", max: "" },
-          modifier: "",
-        },
-        users: { sortCategory: "postcount" },
-        lists: { sortCategory: "follows" },
-        filter: "",
-        sort: 0,
-        randomizer: 0,
-      },
-      useCache: true,
-    };
+const HLTB_CLIENT_UA = "GuiasDownloader/1.60 (Mozilla/5.0 compatible; MetadataResolver)";
+let cachedHltbSession = null;
 
-    let apiPath = "/api/search";
+function hltbSecToHours(sec) {
+  const n = Number(sec);
+  return n && !Number.isNaN(n) && n > 0 ? Math.round((n / 3600) * 10) / 10 : null;
+}
+
+function parseHltbTextToken(rawVal, unit) {
+  if (!rawVal) return null;
+  let cleaned = String(rawVal).trim().replace(",", ".");
+  let addHalf = false;
+  if (cleaned.includes("½")) {
+    addHalf = true;
+    cleaned = cleaned.replace("½", "").trim();
+  }
+  const base = cleaned ? parseFloat(cleaned) : 0;
+  if (Number.isNaN(base)) return null;
+  const val = base + (addHalf ? 0.5 : 0);
+  if (val <= 0) return null;
+  if (/min/i.test(unit || "")) return Math.max(0.1, Math.round((val / 60) * 10) / 10);
+  return Math.round(val * 10) / 10;
+}
+
+function parseHltbPageContent(raw, fallbackId = null, fallbackTitle = "") {
+  if (!raw || typeof raw !== "string") return null;
+  if (/<title>\s*Client Challenge\s*<\/title>/i.test(raw)) return null;
+
+  const nextMatch = raw.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (nextMatch) {
     try {
-      const homeResp = await fetchWithEdgeTimeout("https://howlongtobeat.com/", {
-        headers: { "User-Agent": BROWSER_UA },
-      }, 3000);
-      const html = await homeResp.text();
-      const scriptMatch = html.match(/src="(\/_next\/static\/chunks\/pages\/_app-[^"]+\.js)"/);
-      if (scriptMatch) {
-        const jsResp = await fetchWithEdgeTimeout(`https://howlongtobeat.com${scriptMatch[1]}`, {}, 3000);
-        const jsText = await jsResp.text();
-        const endpointMatch = jsText.match(/fetch\s*\(\s*["'](\/api\/[a-zA-Z0-9_/]+)["']/);
-        if (endpointMatch && endpointMatch[1]) apiPath = endpointMatch[1];
+      const nd = JSON.parse(nextMatch[1]);
+      const g = nd?.props?.pageProps?.game?.data?.game?.[0];
+      if (g && (g.game_id || g.comp_main || g.comp_plus || g.comp_100)) {
+        return {
+          hltbId: String(g.game_id || fallbackId || ""),
+          name: g.game_name || fallbackTitle,
+          releaseYear: g.release_world ? String(g.release_world).slice(0, 4) : null,
+          main: hltbSecToHours(g.comp_main),
+          main_extra: hltbSecToHours(g.comp_plus),
+          completionist: hltbSecToHours(g.comp_100),
+        };
       }
     } catch {
-      // fallback /api/search
+      // continuar con análisis textual
+    }
+  }
+
+  let detectedTitle = fallbackTitle;
+  const titleTag =
+    raw.match(/How long is\s+([^?|\n<]+?)\s*\?\s*\|\s*HowLongToBeat/i) ||
+    raw.match(/Title:\s*How long is\s+([^?|\n]+?)\s*\?/i);
+  if (titleTag && titleTag[1]) detectedTitle = titleTag[1].trim();
+
+  const plain = raw
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#189;|&frac12;/gi, "½")
+    .replace(/\s+/g, " ");
+
+  const grab = (labelRe) => {
+    const re = new RegExp(
+      labelRe + "[\\s:|\\-–]*([0-9]+(?:[.,][0-9]+)?\\s*½?|½)\\s*(Hours?|Hrs?|Mins?|Minutes?|h\\b)",
+      "i",
+    );
+    const m = plain.match(re);
+    return m ? parseHltbTextToken(m[1], m[2]) : null;
+  };
+
+  const main = grab("Main\\s+Story") ?? grab("Single-Player");
+  const main_extra = grab("Main\\s*\\+\\s*(?:Sides|Extras?)");
+  const completionist = grab("Completionist");
+  const idInText = fallbackId || raw.match(/howlongtobeat\.com\/game\/(\d{1,8})\b/i)?.[1] || null;
+
+  if (main || main_extra || completionist || (detectedTitle && idInText)) {
+    return {
+      hltbId: idInText ? String(idInText) : null,
+      name: detectedTitle || fallbackTitle,
+      releaseYear: null,
+      main,
+      main_extra,
+      completionist,
+    };
+  }
+  return null;
+}
+
+async function fetchHltbFicheByIdEdge(gameId, fallbackTitle = "") {
+  const cleanId = String(gameId || "").replace(/\D+/g, "");
+  if (!cleanId) return null;
+  const targetUrl = `https://howlongtobeat.com/game/${cleanId}`;
+
+  for (const ua of [HLTB_CLIENT_UA, BROWSER_UA]) {
+    try {
+      const r = await fetchWithEdgeTimeout(
+        targetUrl,
+        {
+          headers: {
+            "User-Agent": ua,
+            Accept: "text/html,application/xhtml+xml",
+            Referer: "https://howlongtobeat.com/",
+          },
+        },
+        4200,
+      );
+      if (r.ok) {
+        const html = await r.text();
+        const parsed = parseHltbPageContent(html, cleanId, fallbackTitle);
+        if (parsed && (parsed.main || parsed.main_extra || parsed.completionist || parsed.name)) {
+          return parsed;
+        }
+      }
+    } catch {
+      // probar siguiente vía
+    }
+  }
+
+  try {
+    const jinaResp = await fetchWithEdgeTimeout(
+      `https://r.jina.ai/${targetUrl}`,
+      { headers: { Accept: "text/plain", "User-Agent": HLTB_CLIENT_UA } },
+      6500,
+    );
+    if (jinaResp.ok) {
+      const txt = await jinaResp.text();
+      const parsed = parseHltbPageContent(txt, cleanId, fallbackTitle);
+      if (parsed) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function obtainHltbAuthSession() {
+  if (cachedHltbSession && Date.now() < cachedHltbSession.expiresAt) {
+    return cachedHltbSession;
+  }
+
+  const candidateBases = ["/api/find", "/api/s", "/api/search/site", "/api/search"];
+
+  try {
+    const homeResp = await fetchWithEdgeTimeout(
+      "https://howlongtobeat.com/",
+      { headers: { "User-Agent": HLTB_CLIENT_UA, Referer: "https://howlongtobeat.com/" } },
+      2800,
+    );
+    if (homeResp.ok) {
+      const html = await homeResp.text();
+      if (!/<title>\s*Client Challenge\s*<\/title>/i.test(html)) {
+        const scripts = [...html.matchAll(/src="(\/_next\/static\/chunks\/[^"]+\.js)"/g)]
+          .map((m) => m[1])
+          .slice(0, 4);
+        for (const sPath of scripts) {
+          try {
+            const jsResp = await fetchWithEdgeTimeout(
+              `https://howlongtobeat.com${sPath}`,
+              { headers: { "User-Agent": HLTB_CLIENT_UA } },
+              2500,
+            );
+            if (!jsResp.ok) continue;
+            const jsText = await jsResp.text();
+            const mInit = jsText.match(/["'](\/api\/[a-zA-Z0-9_/]+)\/init\b/);
+            if (mInit && mInit[1] && !candidateBases.includes(mInit[1])) {
+              candidateBases.unshift(mInit[1]);
+              break;
+            }
+          } catch {
+            // ignore chunk error
+          }
+        }
+      }
+    }
+  } catch {
+    // usar candidateBases conocidos
+  }
+
+  for (const base of candidateBases) {
+    for (const ua of [HLTB_CLIENT_UA, BROWSER_UA]) {
+      try {
+        const initUrl = `https://howlongtobeat.com${base}/init?t=${Date.now()}`;
+        const r = await fetchWithEdgeTimeout(
+          initUrl,
+          {
+            headers: {
+              "User-Agent": ua,
+              Accept: "application/json",
+              Referer: "https://howlongtobeat.com/",
+              Origin: "https://howlongtobeat.com",
+            },
+          },
+          3000,
+        );
+        if (!r.ok) continue;
+        const ct = (r.headers.get("content-type") || "").toLowerCase();
+        const raw = await r.text();
+        if (!ct.includes("json") && raw.trim().startsWith("<")) continue;
+        const data = JSON.parse(raw);
+        if (data && data.token) {
+          cachedHltbSession = {
+            base,
+            ua,
+            token: data.token,
+            hpKey: data.hpKey || null,
+            hpVal: data.hpVal ?? null,
+            expiresAt: Date.now() + 10 * 60 * 1000,
+          };
+          return cachedHltbSession;
+        }
+      } catch {
+        // probar siguiente endpoint
+      }
+    }
+  }
+  return null;
+}
+
+async function discoverHltbIdsViaSearchEnginesEdge(gameTitle) {
+  const ids = [];
+  const addId = (id) => {
+    const clean = String(id || "").replace(/\D+/g, "");
+    if (clean && !ids.includes(clean)) ids.push(clean);
+  };
+  const qStrict = `site:howlongtobeat.com/game "${gameTitle}"`;
+  const qBroad = `site:howlongtobeat.com/game ${gameTitle}`;
+
+  await Promise.allSettled([
+    (async () => {
+      const r = await fetchWithEdgeTimeout(
+        `https://search.yahoo.com/search?p=${encodeURIComponent(qStrict)}`,
+        { headers: { "User-Agent": BROWSER_UA } },
+        3400,
+      );
+      if (!r.ok) return;
+      const html = await r.text();
+      for (const m of html.matchAll(/howlongtobeat\.com(?:%2F|\/)game(?:%2F|\/)(\d{1,8})\b/gi)) addId(m[1]);
+    })(),
+    (async () => {
+      const r = await fetchWithEdgeTimeout(
+        `https://www.bing.com/search?q=${encodeURIComponent(qBroad)}`,
+        { headers: { "User-Agent": BROWSER_UA } },
+        3400,
+      );
+      if (!r.ok) return;
+      const html = await r.text();
+      for (const m of html.matchAll(/howlongtobeat\.com\/game\/(\d{1,8})\b/gi)) addId(m[1]);
+    })(),
+    (async () => {
+      const r = await fetchWithEdgeTimeout(
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(qBroad)}`,
+        { headers: { "User-Agent": BROWSER_UA } },
+        3600,
+      );
+      if (!r.ok) return;
+      const html = await r.text();
+      for (const m of html.matchAll(/howlongtobeat\.com(?:%2F|\/)game(?:%2F|\/)(\d{1,8})\b/gi)) addId(m[1]);
+    })(),
+  ]);
+
+  return ids.slice(0, 4);
+}
+
+async function handleHltbById(hltbId, corsHeaders) {
+  try {
+    const item = await fetchHltbFicheByIdEdge(hltbId, "");
+    if (!item) return jsonResponse({ ok: false, notFound: true }, 200, corsHeaders);
+    return jsonResponse({ ok: true, result: item, results: [item] }, 200, corsHeaders);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err) }, 200, corsHeaders);
+  }
+}
+
+async function handleHltbSearch(gameTitle, corsHeaders) {
+  try {
+    const cleanTitle = (gameTitle || "").trim();
+    if (!cleanTitle) return jsonResponse({ ok: false, notFound: true }, 200, corsHeaders);
+
+    // Si nos pasan directamente un ID numérico o URL /game/<id>, resolver ficha directa
+    const directId =
+      cleanTitle.match(/howlongtobeat\.com\/game\/(\d{1,8})\b/i)?.[1] ||
+      (/^\d{2,8}$/.test(cleanTitle) ? cleanTitle : null);
+    if (directId) {
+      return handleHltbById(directId, corsHeaders);
     }
 
-    const resp = await fetchWithEdgeTimeout(`https://howlongtobeat.com${apiPath}`, {
-      method: "POST",
-      headers: {
+    // Vía 1: API oficial JSON de HLTB con token + honeypot dinámicos (/api/find/init -> POST /api/find)
+    const session = await obtainHltbAuthSession();
+    if (session) {
+      const searchTerms = cleanTitle.split(/\s+/).filter(Boolean);
+      const payload = {
+        searchType: "games",
+        searchTerms,
+        searchPage: 1,
+        size: 8,
+        searchOptions: {
+          games: {
+            userId: 0,
+            platform: "",
+            sortCategory: "popular",
+            rangeCategory: "main",
+            rangeTime: { min: null, max: null },
+            gameplay: { perspective: "", flow: "", genre: "", difficulty: "" },
+            rangeYear: { min: "", max: "" },
+            modifier: "",
+          },
+          users: { sortCategory: "postcount" },
+          lists: { sortCategory: "follows" },
+          filter: "",
+          sort: 0,
+          randomizer: 0,
+        },
+        useCache: true,
+      };
+      if (session.hpKey) {
+        payload[session.hpKey] = session.hpVal;
+      }
+
+      const headers = {
         "Content-Type": "application/json",
+        Accept: "application/json",
         Origin: "https://howlongtobeat.com",
         Referer: "https://howlongtobeat.com/",
-        "User-Agent": BROWSER_UA,
-      },
-      body: JSON.stringify(payload),
-    }, 3800);
+        "User-Agent": session.ua || HLTB_CLIENT_UA,
+        "x-auth-token": session.token,
+      };
+      if (session.hpKey) {
+        headers["x-hp-key"] = String(session.hpKey);
+        headers["x-hp-val"] = String(session.hpVal ?? "");
+      }
 
-    if (!resp.ok) return jsonResponse({ ok: false, status: resp.status }, 200, corsHeaders);
-    const data = await resp.json();
-    const list = Array.isArray(data?.data) ? data.data : [];
-    if (!list.length) return jsonResponse({ ok: false, notFound: true }, 200, corsHeaders);
+      const resp = await fetchWithEdgeTimeout(
+        `https://howlongtobeat.com${session.base}`,
+        { method: "POST", headers, body: JSON.stringify(payload) },
+        4200,
+      );
 
-    const toHours = (sec) => (sec && sec > 0 ? Math.round((sec / 3600) * 10) / 10 : null);
-    return jsonResponse(
-      {
-        ok: true,
-        results: list.map((hit) => ({
-          hltbId: hit.game_id,
-          name: hit.game_name,
-          releaseYear: hit.release_world || null,
-          main: toHours(hit.comp_main),
-          main_extra: toHours(hit.comp_plus),
-          completionist: toHours(hit.comp_100),
-        })),
-      },
-      200,
-      corsHeaders,
-    );
+      if (resp.ok) {
+        const raw = await resp.text();
+        if (!raw.trim().startsWith("<")) {
+          const data = JSON.parse(raw);
+          const list = Array.isArray(data?.data) ? data.data : [];
+          if (list.length > 0) {
+            return jsonResponse(
+              {
+                ok: true,
+                results: list.map((hit) => ({
+                  hltbId: hit.game_id ? String(hit.game_id) : null,
+                  name: hit.game_name,
+                  releaseYear: hit.release_world || null,
+                  main: hltbSecToHours(hit.comp_main),
+                  main_extra: hltbSecToHours(hit.comp_plus),
+                  completionist: hltbSecToHours(hit.comp_100),
+                })),
+              },
+              200,
+              corsHeaders,
+            );
+          }
+        } else {
+          cachedHltbSession = null;
+        }
+      } else if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+        cachedHltbSession = null;
+      }
+    }
+
+    // Vía 2 (Respaldo anti-Fastly Client Challenge): descubrir IDs howlongtobeat.com/game/<id> y leer ficha
+    const candidateIds = await discoverHltbIdsViaSearchEnginesEdge(cleanTitle);
+    if (candidateIds.length > 0) {
+      const fiches = (
+        await Promise.all(candidateIds.slice(0, 3).map((id) => fetchHltbFicheByIdEdge(id, cleanTitle)))
+      ).filter(Boolean);
+      if (fiches.length > 0) {
+        return jsonResponse({ ok: true, results: fiches }, 200, corsHeaders);
+      }
+    }
+
+    return jsonResponse({ ok: false, notFound: true }, 200, corsHeaders);
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err) }, 200, corsHeaders);
   }
@@ -460,7 +760,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v7",
+          service: "guias-downloader-worker-vault-v8",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           timestamp: new Date().toISOString(),
@@ -478,6 +778,11 @@ export default {
       return handleTrophiesFastBundle(reqUrl.searchParams.get("q") || "", corsHeaders);
     }
 
+    const hltbIdParam = reqUrl.searchParams.get("hltb_id");
+    if (hltbIdParam) {
+      return handleHltbById(hltbIdParam, corsHeaders);
+    }
+
     const hltbQuery = reqUrl.searchParams.get("hltb");
     if (hltbQuery) {
       return handleHltbSearch(hltbQuery, corsHeaders);
@@ -493,10 +798,10 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v7",
+          service: "guias-downloader-worker-vault-v8",
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
-          usage: "?url=https://... | ?trophies_fast=1&q=... | ?hltb=... | ?ping=1 | ?vault=1",
+          usage: "?url=https://... | ?trophies_fast=1&q=... | ?hltb=... | ?hltb_id=... | ?ping=1 | ?vault=1",
         },
         200,
         corsHeaders,

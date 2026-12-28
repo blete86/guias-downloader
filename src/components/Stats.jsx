@@ -321,14 +321,50 @@ export function HltbDeck({ hltb, hltbId = null, gameTitle = "", loading = false,
     setFeedback(null);
     try {
       const updated = await onApplyCustom(finalPayload);
+      const resolvedId = updated?.hltb_id || updated?.hltb?.hltbId || "";
+      if (resolvedId) setCodeVal(String(resolvedId));
       const hasAny = HLTB_ROWS.some((r) => typeof updated?.hltb?.[r.key] === "number");
       if (hasAny) {
         setEditing(false);
+      } else if (resolvedId) {
+        setFeedback(
+          `Ficha HLTB #${resolvedId} localizada y guardada, pero aún no tiene tiempos registrados en HowLongToBeat.`,
+        );
       } else {
         setFeedback("No se encontraron tiempos con ese código o nombre. Verifica el número en HowLongToBeat.");
       }
     } catch (err) {
       setFeedback(err?.message || "No se pudo consultar HowLongToBeat.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAutoDetectFromTitle = async () => {
+    if (saving || !onApplyCustom) return;
+    const query = (inputMode === "text" && textVal.trim()) || gameTitle || "";
+    if (!query.trim()) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const updated = await onApplyCustom(query.trim());
+      const resolvedId = updated?.hltb_id || updated?.hltb?.hltbId || "";
+      if (resolvedId) {
+        setCodeVal(String(resolvedId));
+        setInputMode("code");
+      }
+      const hasAny = HLTB_ROWS.some((r) => typeof updated?.hltb?.[r.key] === "number");
+      if (hasAny) {
+        setEditing(false);
+      } else if (resolvedId) {
+        setFeedback(
+          `ID #${resolvedId} detectado automáticamente en HLTB (la ficha aún no tiene horas enviadas por jugadores).`,
+        );
+      } else {
+        setFeedback("No se pudo autodetectar el ID. Pulsa 'Abrir buscador HLTB' y pega el número de /game/XXXXXX.");
+      }
+    } catch (err) {
+      setFeedback(err?.message || "No se pudo autodetectar el código en HowLongToBeat.");
     } finally {
       setSaving(false);
     }
@@ -451,16 +487,37 @@ export function HltbDeck({ hltb, hltbId = null, gameTitle = "", loading = false,
               </button>
             </div>
 
-            {gameTitle && (
-              <a
-                href={`https://howlongtobeat.com/?q=${encodeURIComponent(gameTitle)}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 underline underline-offset-2"
-              >
-                Consultar código en HLTB <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
+            <div className="flex flex-wrap items-center gap-2.5">
+              {(gameTitle || textVal.trim()) && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleAutoDetectFromTitle}
+                  data-testid="hltb-autodetect-btn"
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50 transition-colors"
+                >
+                  {saving ? <Loader2 className="h-3 w-3 animate-spin" /> : <Search className="h-3 w-3" />}
+                  Autodetectar ID y tiempos
+                </button>
+              )}
+              {(codeVal.trim() || storedHltbCode || gameTitle) && (
+                <a
+                  href={
+                    codeVal.trim() || storedHltbCode
+                      ? `https://howlongtobeat.com/game/${codeVal.trim() || storedHltbCode}`
+                      : `https://howlongtobeat.com/?q=${encodeURIComponent(gameTitle.trim()).replace(/%20/g, "+")}`
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 underline underline-offset-2"
+                >
+                  {codeVal.trim() || storedHltbCode
+                    ? `Abrir ficha #${codeVal.trim() || storedHltbCode} en HLTB`
+                    : "Abrir buscador HLTB"}{" "}
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
           </div>
 
           {inputMode === "code" ? (

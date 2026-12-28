@@ -12,6 +12,7 @@ import {
   triggerBlobDownload,
 } from "../lib/api";
 import { executeGuideMerge, validateSectionPdfs } from "../lib/pdfMerger";
+import { backgroundSafeDelay, runWithBackgroundKeepAlive } from "../lib/http";
 import { safeFilename } from "../lib/utils";
 
 const PDF_AUTO_ZIP_THRESHOLD_MB = 30; // Si el PDF único supera 30 MB, se comprime dentro de un .zip
@@ -44,7 +45,7 @@ export default function DownloadAll({ items, title, gameUrl = "" }) {
     for (let i = 0; i < parts.length; i += 1) {
       triggerBlobDownload(parts[i].blob, parts[i].filename);
       if (i < parts.length - 1) {
-        await new Promise((r) => setTimeout(r, 450));
+        await backgroundSafeDelay(120);
       }
     }
     const totalMb = Number(parts.reduce((a, p) => a + p.sizeMb, 0).toFixed(2));
@@ -107,7 +108,7 @@ export default function DownloadAll({ items, title, gameUrl = "" }) {
     return { pdfs: mergedList, stillFailed };
   };
 
-  const runIndividualZip = async () => {
+  const runIndividualZip = () => runWithBackgroundKeepAlive("zip-individual", async () => {
     setChoiceOpen(false);
     setMergeReport(null);
     setDownloadParts([]);
@@ -144,9 +145,9 @@ export default function DownloadAll({ items, title, gameUrl = "" }) {
     } catch (err) {
       setState({ phase: "error", message: apiErrorMessage(err) });
     }
-  };
+  });
 
-  const finishMerge = async (validatedFiles, skipProblems = false, problemSet = new Set()) => {
+  const finishMerge = (validatedFiles, skipProblems = false, problemSet = new Set()) => runWithBackgroundKeepAlive("pdf-merge-finish", async () => {
     setValidationAlert(null);
     setDownloadParts([]);
     setState({
@@ -187,9 +188,9 @@ export default function DownloadAll({ items, title, gameUrl = "" }) {
     } catch (err) {
       setState({ phase: "error", message: apiErrorMessage(err) });
     }
-  };
+  });
 
-  const runMergedPdf = async () => {
+  const runMergedPdf = () => runWithBackgroundKeepAlive("pdf-merge-full", async () => {
     setChoiceOpen(false);
     setMergeReport(null);
     setDownloadParts([]);
@@ -237,7 +238,7 @@ export default function DownloadAll({ items, title, gameUrl = "" }) {
     } catch (err) {
       setState({ phase: "error", message: apiErrorMessage(err) });
     }
-  };
+  });
 
   const retryOnlyProblemSectionsFromModal = async () => {
     if (!validationAlert) return;

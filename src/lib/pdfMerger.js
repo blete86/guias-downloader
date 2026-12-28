@@ -188,7 +188,8 @@ export function mergeImgBands(bands, imgs) {
 async function analyzePdfs(files, onProgress) {
   const S = DPI / 72;
   const res = [];
-  const canvas = document.createElement("canvas");
+  const canvas =
+    typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
   for (let fi = 0; fi < files.length; fi += 1) {

@@ -366,17 +366,55 @@ function acquireTextSlot() {
   return new Promise((resolve) => textQueue.push(resolve));
 }
 
+/**
+ * Espera inmune al freno de 1.000 ms de pestañas en segundo plano para pausas cortas (<= 120 ms),
+ * usando MessageChannel cuando la pestaña está oculta para que la cola de descargas no se congele al cambiar de ventana.
+ */
+export function backgroundSafeDelay(ms = 0) {
+  if (typeof document !== "undefined" && document.visibilityState === "hidden" && ms <= 150) {
+    if (typeof MessageChannel !== "undefined") {
+      return new Promise((resolve) => {
+        let hops = Math.max(1, Math.min(8, Math.round(ms / 15) || 1));
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          hops -= 1;
+          if (hops <= 0) {
+            ch.port1.onmessage = null;
+            resolve();
+          } else {
+            ch.port2.postMessage(0);
+          }
+        };
+        ch.port2.postMessage(0);
+      });
+    }
+  }
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * Mantiene un Web Lock activo (navigator.locks) durante operaciones largas (creación/unión de PDFs y ZIP)
+ * para indicar a Chrome/Edge/Brave que la pestaña tiene trabajo crítico activo y evitar que la suspenda en segundo plano.
+ */
+export async function runWithBackgroundKeepAlive(taskName, fn) {
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    const lockId = `guias-downloader-${taskName || "job"}-${Date.now()}`;
+    return navigator.locks.request(lockId, { mode: "exclusive" }, async () => fn());
+  }
+  return fn();
+}
+
 function releaseTextSlot() {
   if (textQueue.length > 0) {
     const next = textQueue.shift();
-    // Pausa suave de 80 ms entre descargas masivas consecutivas para evitar ráfagas HTTP 429
-    setTimeout(next, 80);
+    // Pausa suave sin bloqueo de 1 s cuando el navegador está en otra ventana
+    backgroundSafeDelay(65).then(next);
   } else {
     activeTextCount = Math.max(0, activeTextCount - 1);
   }
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => backgroundSafeDelay(ms);
 const inFlightTextRequests = new Map();
 
 export async function fetchText(targetUrl, { timeoutMs = 16000 } = {}) {
@@ -557,18 +595,28 @@ export async function fetchImageForPdf(imageUrl) {
       const scale = width > maxDimW ? maxDimW / width : 1;
       const outW = Math.max(1, Math.round(width * scale));
       const outH = Math.max(1, Math.round(height * scale));
-      const canvas = document.createElement("canvas");
-      canvas.width = outW;
-      canvas.height = outH;
-      const ctx2d = canvas.getContext("2d");
-      ctx2d.fillStyle = "#ffffff";
-      ctx2d.fillRect(0, 0, outW, outH);
-      ctx2d.drawImage(bmp, 0, 0, outW, outH);
-      bmp.close();
-
-      const jpgBlob = await new Promise((resolve, reject) =>
-        canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/jpeg", 0.75),
-      );
+      let jpgBlob;
+      if (typeof OffscreenCanvas !== "undefined") {
+        const off = new OffscreenCanvas(outW, outH);
+        const ctx2d = off.getContext("2d");
+        ctx2d.fillStyle = "#ffffff";
+        ctx2d.fillRect(0, 0, outW, outH);
+        ctx2d.drawImage(bmp, 0, 0, outW, outH);
+        bmp.close();
+        jpgBlob = await off.convertToBlob({ type: "image/jpeg", quality: 0.75 });
+      } else {
+        const canvas = document.createElement("canvas");
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx2d = canvas.getContext("2d");
+        ctx2d.fillStyle = "#ffffff";
+        ctx2d.fillRect(0, 0, outW, outH);
+        ctx2d.drawImage(bmp, 0, 0, outW, outH);
+        bmp.close();
+        jpgBlob = await new Promise((resolve, reject) =>
+          canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Fallo al convertir imagen"))), "image/jpeg", 0.75),
+        );
+      }
       const recompressedBytes = new Uint8Array(await jpgBlob.arrayBuffer());
       // Conservar siempre el buffer más ligero cuando no hubo redimensionado
       if (isJpg && scale === 1 && bytes.byteLength <= recompressedBytes.byteLength) {
@@ -656,6 +704,8 @@ export async function fetchExternalResource(targetUrl, { timeoutMs = 11000, allo
       low.includes("origin is not allowed") ||
       low.includes("target_not_allowed") ||
       low.includes("attention required! | cloudflare") ||
+      low.includes("<title>client challenge</title>") ||
+      (low.includes("client challenge") && low.includes("javascript is disabled")) ||
       (low.includes("<title>just a moment...</title>") && low.includes("cloudflare")) ||
       low.includes("rate limit exceeded")
     );

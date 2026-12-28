@@ -742,22 +742,36 @@ function parseTextHoursToken(rawVal, unit) {
 
 export function parseHltbFromPayload(payload, fallbackTitle = "") {
   if (!payload || typeof payload !== "string") return null;
+  if (/<title>\s*Client Challenge\s*<\/title>/i.test(payload)) return null;
+
+  let detectedName = fallbackTitle;
+  const titleMatch =
+    payload.match(/How long is\s+([^?|\n<]+?)\s*\?\s*\|\s*HowLongToBeat/i) ||
+    payload.match(/Title:\s*How long is\s+([^?|\n]+?)\s*\?/i);
+  if (titleMatch && titleMatch[1]) {
+    detectedName = titleMatch[1].trim();
+  }
+
+  const urlIdMatch = payload.match(/howlongtobeat\.com\/game\/(\d{1,8})\b/i);
+  const fallbackId = urlIdMatch ? String(urlIdMatch[1]) : null;
 
   const nextMatch = payload.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
   if (nextMatch) {
     try {
       const nextJson = JSON.parse(nextMatch[1]);
-      const node = findHltbGameNode(nextJson);
+      const directGame = nextJson?.props?.pageProps?.game?.data?.game?.[0];
+      const node = directGame || findHltbGameNode(nextJson);
       if (node) {
+        const gid = node.game_id ? String(node.game_id) : fallbackId;
         const res = {
           main: secondsToHours(node.comp_main),
           main_extra: secondsToHours(node.comp_plus),
           completionist: secondsToHours(node.comp_100),
-          name: node.game_name || fallbackTitle,
-          hltbId: node.game_id ? String(node.game_id) : null,
-          hltbUrl: node.game_id ? `https://howlongtobeat.com/game/${node.game_id}` : null,
+          name: node.game_name || detectedName || fallbackTitle,
+          hltbId: gid,
+          hltbUrl: gid ? `https://howlongtobeat.com/game/${gid}` : null,
         };
-        if (res.main || res.main_extra || res.completionist) return res;
+        if (res.main || res.main_extra || res.completionist || res.hltbId) return res;
       }
     } catch {
       // continuar
@@ -765,16 +779,17 @@ export function parseHltbFromPayload(payload, fallbackTitle = "") {
   }
 
   const mId = payload.match(/"game_id"\s*:\s*(\d+)/);
+  const mName = payload.match(/"game_name"\s*:\s*"([^"]+)"/);
   const mMain = payload.match(/"comp_main"\s*:\s*(\d+)/);
   const mPlus = payload.match(/"comp_plus"\s*:\s*(\d+)/);
   const m100 = payload.match(/"comp_100"\s*:\s*(\d+)/);
   if (mMain || mPlus || m100) {
-    const gid = mId ? String(mId[1]) : null;
+    const gid = mId ? String(mId[1]) : fallbackId;
     const res = {
       main: mMain ? secondsToHours(mMain[1]) : null,
       main_extra: mPlus ? secondsToHours(mPlus[1]) : null,
       completionist: m100 ? secondsToHours(m100[1]) : null,
-      name: fallbackTitle,
+      name: (mName && mName[1]) || detectedName || fallbackTitle,
       hltbId: gid,
       hltbUrl: gid ? `https://howlongtobeat.com/game/${gid}` : null,
     };
@@ -793,33 +808,95 @@ export function parseHltbFromPayload(payload, fallbackTitle = "") {
     return parseTextHoursToken(m[1], m[2]);
   };
 
-  const main = extractCategory("Main\\s+Story");
+  let main = extractCategory("Main\\s+Story");
   const mainExtra = extractCategory("Main\\s*\\+\\s*(?:Sides|Extras?)");
   const completionist = extractCategory("Completionist");
 
+  // En fichas con tabla Markdown/Jina ("| Main Story | 34 | 41h 22m | ...") o formato "41h 22m"
+  if (!main) {
+    const tblMain = plain.match(/Main\s+Story\s+\d+\s+(\d+)h(?:\s*(\d+)m)?/i);
+    if (tblMain) {
+      main = Math.round((Number(tblMain[1]) + Number(tblMain[2] || 0) / 60) * 10) / 10;
+    }
+  }
+  if (!main && !mainExtra && !completionist) {
+    const solo = extractCategory("All\\s+Styles") ?? extractCategory("Co-Op") ?? extractCategory("Vs\\.");
+    if (solo) main = solo;
+  }
+
   if (main || mainExtra || completionist) {
-    return { main, main_extra: mainExtra, completionist, name: fallbackTitle };
+    return {
+      main,
+      main_extra: mainExtra,
+      completionist,
+      name: detectedName || fallbackTitle,
+      hltbId: fallbackId,
+      hltbUrl: fallbackId ? `https://howlongtobeat.com/game/${fallbackId}` : null,
+    };
+  }
+
+  if (titleMatch && fallbackId) {
+    return {
+      main: null,
+      main_extra: null,
+      completionist: null,
+      name: detectedName,
+      hltbId: fallbackId,
+      hltbUrl: `https://howlongtobeat.com/game/${fallbackId}`,
+    };
   }
 
   return null;
 }
 
 async function fetchHltbById(hltbId, title) {
-  if (!hltbId) return null;
-  const gameUrl = `https://howlongtobeat.com/game/${hltbId}`;
+  const cleanId = String(hltbId || "").replace(/\D+/g, "");
+  if (!cleanId) return null;
+  const gameUrl = `https://howlongtobeat.com/game/${cleanId}`;
 
+  // 0) Si hay Worker v8 configurado, usar ?hltb_id= directo desde el Edge
+  const rawWorker = getCustomProxy();
+  if (rawWorker) {
+    try {
+      const baseWorker = rawWorker.replace(/\{url\}/gi, "").replace(/[?&]url=$/i, "").replace(/\?$/, "").replace(/\/+$/, "");
+      const res = await fetch(`${baseWorker}?hltb_id=${encodeURIComponent(cleanId)}`, {
+        signal: AbortSignal.timeout(5500),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const hit = data?.result || (Array.isArray(data?.results) ? data.results[0] : null);
+        if (hit && (hit.main != null || hit.main_extra != null || hit.completionist != null || hit.hltbId)) {
+          return {
+            main: hit.main ?? null,
+            main_extra: hit.main_extra ?? null,
+            completionist: hit.completionist ?? null,
+            name: hit.name || title,
+            hltbId: String(hit.hltbId || cleanId),
+            hltbUrl: gameUrl,
+          };
+        }
+      }
+    } catch {
+      // continuar con Jina / proxy
+    }
+  }
+
+  // 1) Priorizar Jina Reader porque evita el Fastly "Client Challenge" de howlongtobeat.com y devuelve horas y título limpios
+  try {
+    const rendered = await fetchExternalResource(gameUrl, { timeoutMs: 10500, allowShort: false, preferJinaReader: true });
+    const parsed = parseHltbFromPayload(rendered, title);
+    if (parsed && (parsed.main != null || parsed.main_extra != null || parsed.completionist != null || parsed.name)) {
+      return { ...parsed, hltbId: cleanId, hltbUrl: gameUrl };
+    }
+  } catch {
+    // probar HTML crudo
+  }
+
+  // 2) Respaldo HTML crudo por proxies estándar
   try {
     const html = await fetchExternalResource(gameUrl, { timeoutMs: 9500, allowShort: false, preferJinaReader: false });
     const parsed = parseHltbFromPayload(html, title);
-    if (parsed) return { ...parsed, hltbId: String(hltbId), hltbUrl: gameUrl };
-  } catch {
-    // fallback Jina
-  }
-
-  try {
-    const rendered = await fetchExternalResource(gameUrl, { timeoutMs: 11000, allowShort: false, preferJinaReader: true });
-    const parsed = parseHltbFromPayload(rendered, title);
-    if (parsed) return { ...parsed, hltbId: String(hltbId), hltbUrl: gameUrl };
+    if (parsed) return { ...parsed, hltbId: cleanId, hltbUrl: gameUrl };
   } catch {
     // ignore
   }
@@ -827,30 +904,91 @@ async function fetchHltbById(hltbId, title) {
   return null;
 }
 
-async function discoverHltbIdByWebSearch(queryTitle, targetYear) {
-  if (!queryTitle) return null;
-  const q = `site:howlongtobeat.com/game "${queryTitle}"${targetYear ? ` ${targetYear}` : ""}`;
-
-  const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
+function extractHltbIdsFromSearchBlob(rawText) {
+  if (!rawText || typeof rawText !== "string") return [];
+  const ids = [];
+  const push = (id) => {
+    const clean = String(id || "").replace(/\D+/g, "");
+    if (clean && !ids.includes(clean)) ids.push(clean);
+  };
+  for (const m of rawText.matchAll(/howlongtobeat\.com(?:%2F|\/|\\\/)game(?:%2F|\/|\\\/)(\d{1,8})\b/gi)) {
+    push(m[1]);
+  }
   try {
-    const html = await fetchExternalResource(ddgUrl, { timeoutMs: 9000, allowShort: false });
-    const decoded = decodeURIComponent(html.replace(/\+/g, " "));
-    const matches = [...decoded.matchAll(/howlongtobeat\.com\/game\/(\d{1,7})\b/gi)];
-    if (matches.length > 0) return matches[0][1];
+    const dec = decodeURIComponent(rawText.replace(/\+/g, " "));
+    for (const m of dec.matchAll(/howlongtobeat\.com\/game\/(\d{1,8})\b/gi)) {
+      push(m[1]);
+    }
   } catch {
-    // probar Bing
+    // ignore URI malformed
+  }
+  return ids;
+}
+
+async function discoverHltbCandidateIdsByWebSearch(queryTitle, targetYear = null) {
+  if (!queryTitle) return [];
+  const candidates = [];
+  const addAll = (arr) => {
+    for (const id of arr) {
+      if (!candidates.includes(id)) candidates.push(id);
+    }
+  };
+
+  const qExact = `site:howlongtobeat.com/game "${queryTitle}"`;
+  const qBroad = `site:howlongtobeat.com/game ${queryTitle}${targetYear ? ` ${targetYear}` : ""}`;
+  const qPlain = `howlongtobeat "${queryTitle}" game`;
+
+  // Lanzar Yahoo + Brave + DuckDuckGo en paralelo para máxima velocidad y tolerancia a bloqueos
+  await Promise.allSettled([
+    (async () => {
+      const yahooUrl = `https://search.yahoo.com/search?p=${encodeURIComponent(qExact)}`;
+      const html = await fetchExternalResource(yahooUrl, { timeoutMs: 8500, allowShort: false });
+      addAll(extractHltbIdsFromSearchBlob(html));
+    })(),
+    (async () => {
+      const braveUrl = `https://search.brave.com/search?q=${encodeURIComponent(qPlain)}`;
+      const html = await fetchExternalResource(braveUrl, { timeoutMs: 8500, allowShort: false, preferJinaReader: true });
+      addAll(extractHltbIdsFromSearchBlob(html));
+    })(),
+    (async () => {
+      const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(qBroad)}`;
+      const html = await fetchExternalResource(ddgUrl, { timeoutMs: 8500, allowShort: false });
+      addAll(extractHltbIdsFromSearchBlob(html));
+    })(),
+  ]);
+
+  if (candidates.length === 0) {
+    try {
+      const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(`howlongtobeat.com/game ${queryTitle}`)}`;
+      const html = await fetchExternalResource(bingUrl, { timeoutMs: 9500, allowShort: false, preferJinaReader: true });
+      addAll(extractHltbIdsFromSearchBlob(html));
+    } catch {
+      // ignore
+    }
   }
 
-  const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent(q)}`;
-  try {
-    const html = await fetchExternalResource(bingUrl, { timeoutMs: 9500, allowShort: false, preferJinaReader: true });
-    const matches = [...html.matchAll(/howlongtobeat\.com\/game\/(\d{1,7})\b/gi)];
-    if (matches.length > 0) return matches[0][1];
-  } catch {
-    // ignore
-  }
+  return candidates.slice(0, 5);
+}
 
-  return null;
+function titleMatchesHltbCandidate(expectedTitle, candidateName) {
+  if (!expectedTitle || !candidateName) return true;
+  const norm = (s) =>
+    String(s)
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  const a = norm(expectedTitle);
+  const b = norm(candidateName);
+  if (!a || !b) return true;
+  if (a === b || b.includes(a) || a.includes(b)) return true;
+  const stop = new Set(["the", "of", "and", "edition", "remake", "remastered", "hd", "deluxe", "complete"]);
+  const tokA = a.split(" ").filter((w) => w.length > 1 && !stop.has(w));
+  const tokB = new Set(b.split(" ").filter((w) => w.length > 1));
+  if (!tokA.length) return true;
+  const hits = tokA.filter((w) => tokB.has(w)).length;
+  return hits >= Math.max(1, Math.ceil(tokA.length * 0.6));
 }
 
 export async function resolveHltbData(rawTitle, releaseText = "", wdInfo = null) {
@@ -858,57 +996,75 @@ export async function resolveHltbData(rawTitle, releaseText = "", wdInfo = null)
   const variants = cleanGameTitleVariants(rawTitle);
   const preferredTitle = wdInfo?.englishTitle || variants[0] || rawTitle;
 
-  // 0) Si hay un Cloudflare Worker v3 activo, usar su endpoint directo ?hltb=
+  // 0) Si hay un Cloudflare Worker activo, usar su endpoint directo ?hltb= (con Token+Honeypot 2026 en Worker v8)
   const rawWorker = getCustomProxy();
   if (rawWorker) {
-    try {
-      const baseWorker = rawWorker.replace(/\{url\}/gi, "").replace(/[?&]url=$/i, "").replace(/\?$/, "").replace(/\/+$/, "");
-      const res = await fetch(`${baseWorker}?hltb=${encodeURIComponent(preferredTitle)}`, {
-        signal: AbortSignal.timeout(5500),
-      });
-      if (res.ok) {
+    const queryTitles = [...new Set([preferredTitle, variants[0], rawTitle].filter(Boolean))];
+    const baseWorker = rawWorker.replace(/\{url\}/gi, "").replace(/[?&]url=$/i, "").replace(/\?$/, "").replace(/\/+$/, "");
+    for (const qTitle of queryTitles) {
+      try {
+        const res = await fetch(`${baseWorker}?hltb=${encodeURIComponent(qTitle)}`, {
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!res.ok) continue;
         const data = await res.json();
         if (data?.ok && Array.isArray(data.results) && data.results.length > 0) {
-          const valid = data.results.find((r) =>
-            isCompatibleGameEdition(
-              preferredTitle,
-              targetYear,
-              r.name || "",
-              r.releaseYear ? [Number(r.releaseYear)] : [],
-              { allowVerifiedYearOverride: true },
-            ),
-          ) || data.results[0];
-          if (valid && (valid.main || valid.main_extra || valid.completionist)) {
+          const valid =
+            data.results.find((r) =>
+              isCompatibleGameEdition(
+                qTitle,
+                targetYear,
+                r.name || "",
+                r.releaseYear ? [Number(String(r.releaseYear).slice(0, 4))] : [],
+                { allowVerifiedYearOverride: true },
+              ),
+            ) ||
+            data.results.find((r) => titleMatchesHltbCandidate(qTitle, r.name || "")) ||
+            data.results[0];
+
+          if (valid && (valid.main != null || valid.main_extra != null || valid.completionist != null || valid.hltbId)) {
             const validId = valid.hltbId ? String(valid.hltbId) : null;
+            // Si la búsqueda devolvió ID pero aún no desglosó horas, entrar directamente a /game/<id>
+            if (validId && valid.main == null && valid.main_extra == null && valid.completionist == null) {
+              const fullFiche = await fetchHltbById(validId, valid.name || qTitle);
+              if (fullFiche) return fullFiche;
+            }
             return {
-              main: valid.main,
-              main_extra: valid.main_extra,
-              completionist: valid.completionist,
-              name: valid.name || preferredTitle,
+              main: valid.main ?? null,
+              main_extra: valid.main_extra ?? null,
+              completionist: valid.completionist ?? null,
+              name: valid.name || qTitle,
               hltbId: validId,
               hltbUrl: validId ? `https://howlongtobeat.com/game/${validId}` : null,
             };
           }
         }
+      } catch {
+        // continuar con resolución estándar
       }
-    } catch {
-      // continuar con resolución estándar
     }
   }
 
+  // 1) Wikidata P2816 si existe
   if (wdInfo?.hltbId) {
     const direct = await fetchHltbById(wdInfo.hltbId, preferredTitle);
-    if (direct) return direct;
+    if (direct && (direct.main != null || direct.main_extra != null || direct.completionist != null || direct.hltbId)) {
+      return direct;
+    }
   }
 
-  const discoveredId =
-    (await discoverHltbIdByWebSearch(preferredTitle, targetYear)) ||
-    (targetYear ? await discoverHltbIdByWebSearch(preferredTitle, null) : null) ||
-    (variants[0] !== preferredTitle ? await discoverHltbIdByWebSearch(variants[0], targetYear) : null);
-
-  if (discoveredId && discoveredId !== wdInfo?.hltbId) {
-    const fromDiscovered = await fetchHltbById(discoveredId, preferredTitle);
-    if (fromDiscovered) return fromDiscovered;
+  // 2) Descubrimiento multi-buscador de fichas howlongtobeat.com/game/<id> y entrada automática a la ficha
+  const searchTitles = [...new Set([preferredTitle, variants[0], rawTitle].filter(Boolean))];
+  for (const sTitle of searchTitles) {
+    const candidateIds = await discoverHltbCandidateIdsByWebSearch(sTitle, null);
+    for (const cid of candidateIds) {
+      if (cid === wdInfo?.hltbId) continue;
+      const fiche = await fetchHltbById(cid, sTitle);
+      if (!fiche) continue;
+      if (titleMatchesHltbCandidate(sTitle, fiche.name || "") || candidateIds.length === 1) {
+        return fiche;
+      }
+    }
   }
 
   return null;

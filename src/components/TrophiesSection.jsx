@@ -11,6 +11,7 @@ import {
   ChevronRight,
   ChevronUp,
   Circle,
+  Copy,
   Edit3,
   ExternalLink,
   Globe,
@@ -27,6 +28,8 @@ import {
 import {
   applyConfirmedTrophyNameFixes,
   applyImportedTrophyIconsPayload,
+  buildFallbackTrophySiteUrls,
+  resolveDirectTrophySiteUrls,
   completeAndExpandTrophiesWithAi,
   enrichCachedTrophiesIconsInBackground,
   extractAndApplyTrophiesFromSourceUrl,
@@ -700,6 +703,7 @@ export default function TrophiesSection({
   fullRefreshRev = 0,
   manualTrophiesAiRev = 0,
   manualIconsOnlyRev = 0,
+  fichaJsonRev = 0,
   completedTrophies = [],
   onToggleTrophyItem,
   onOpenSettings,
@@ -720,6 +724,11 @@ export default function TrophiesSection({
   const [iconsMenuOpen, setIconsMenuOpen] = useState(false);
   const iconsMenuRef = useRef(null);
   const jsonUploadInputRef = useRef(null);
+  const [directSiteUrls, setDirectSiteUrls] = useState(() =>
+    buildFallbackTrophySiteUrls(game, null, explicitPsConsole || "PS5"),
+  );
+  const [resolvingSiteUrls, setResolvingSiteUrls] = useState(false);
+  const [copiedSiteKey, setCopiedSiteKey] = useState(null);
 
   const [option1Open, setOption1Open] = useState(false);
   const [option1DropActive, setOption1DropActive] = useState(false);
@@ -812,6 +821,44 @@ export default function TrophiesSection({
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [iconsMenuOpen]);
 
+  // Actualizar URLs base al cambiar de juego/consola y verificar URLs exactas de Exophase.com y LaPS4 al abrir el desplegable
+  useEffect(() => {
+    const pref = explicitPsConsole || data?.consoleBadge || "PS5";
+    setDirectSiteUrls(buildFallbackTrophySiteUrls(game, data, pref));
+    setCopiedSiteKey(null);
+  }, [game?.url, game?.title, game?.english_title, data?.sourceUrl, data?.psnEnglishTitle, data?.consoleBadge, explicitPsConsole]);
+
+  useEffect(() => {
+    if (!iconsMenuOpen || !game?.title) return undefined;
+    let cancelled = false;
+    const pref = explicitPsConsole || data?.consoleBadge || "PS5";
+    setResolvingSiteUrls(true);
+    resolveDirectTrophySiteUrls(game, data, pref)
+      .then((res) => {
+        if (!cancelled && res) setDirectSiteUrls(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setResolvingSiteUrls(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [iconsMenuOpen, game, data, explicitPsConsole]);
+
+  const handleCopyTrophySiteUrl = async (e, key, urlValue) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!urlValue) return;
+    try {
+      await navigator.clipboard.writeText(urlValue);
+      setCopiedSiteKey(key);
+      setTimeout(() => setCopiedSiteKey((cur) => (cur === key ? null : cur)), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     const isFullReset = fullRefreshRev > 0;
@@ -864,7 +911,7 @@ export default function TrophiesSection({
     return () => {
       cancelled = true;
     };
-  }, [game?.url, fullRefreshRev]);
+  }, [game?.url, fullRefreshRev, fichaJsonRev]);
 
   // Normalizar en memoria cualquier trofeo previo que llevara `[DLC: Nombre]` dentro del texto
   const allTrophiesList = useMemo(
@@ -1718,8 +1765,114 @@ export default function TrophiesSection({
               {iconsMenuOpen && (
                 <div
                   data-testid="trophies-icons-dropdown-menu"
-                  className="absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl border border-cyan-400/35 bg-[#080e1a]/98 p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.85)] backdrop-blur-xl z-50 space-y-1"
+                  className="absolute right-0 mt-2 w-80 sm:w-96 rounded-2xl border border-cyan-400/35 bg-[#080e1a]/98 p-1.5 shadow-[0_16px_42px_rgba(0,0,0,0.85)] backdrop-blur-xl z-50 space-y-1"
                 >
+                  {/* Enlaces directos con la URL del juego en Exophase.com y en LaPS4 */}
+                  <div
+                    data-testid="trophy-direct-sites-box"
+                    className="rounded-xl border border-cyan-500/25 bg-[#050912]/90 p-2.5 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-mono2 font-bold uppercase tracking-wider text-cyan-300">
+                        Webs directas de trofeos del juego
+                      </span>
+                      {resolvingSiteUrls && (
+                        <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
+                          <Loader2 className="h-2.5 w-2.5 animate-spin text-cyan-400" />
+                          Verificando URL…
+                        </span>
+                      )}
+                    </div>
+
+                    {/* URL directa en Exophase.com */}
+                    <div className="rounded-lg border border-slate-800 bg-[#0a101d] px-2.5 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <a
+                          href={directSiteUrls.exophaseUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          data-testid="direct-exophase-link"
+                          className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-300 hover:text-amber-200 transition-colors"
+                        >
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                          <span>Exophase.com (Trofeos ES)</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={(e) => handleCopyTrophySiteUrl(e, "exophase", directSiteUrls.exophaseUrl)}
+                          title="Copiar URL de Exophase.com"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/80 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-cyan-400/40 hover:text-cyan-200 transition-colors"
+                        >
+                          {copiedSiteKey === "exophase" ? (
+                            <>
+                              <Check className="h-2.5 w-2.5 text-emerald-400" />
+                              <span className="text-emerald-300">Copiada</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-2.5 w-2.5" />
+                              <span>Copiar</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <a
+                        href={directSiteUrls.exophaseUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={directSiteUrls.exophaseUrl}
+                        className="block truncate font-mono2 text-[10px] text-cyan-300/90 hover:text-cyan-200 underline underline-offset-2"
+                      >
+                        {directSiteUrls.exophaseUrl}
+                      </a>
+                    </div>
+
+                    {/* URL directa en LaPS4.com */}
+                    <div className="rounded-lg border border-slate-800 bg-[#0a101d] px-2.5 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <a
+                          href={directSiteUrls.laps4Url}
+                          target="_blank"
+                          rel="noreferrer"
+                          data-testid="direct-laps4-link"
+                          className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-300 hover:text-sky-200 transition-colors"
+                        >
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                          <span>LaPS4.com (Trofeos PSN)</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={(e) => handleCopyTrophySiteUrl(e, "laps4", directSiteUrls.laps4Url)}
+                          title="Copiar URL de LaPS4.com"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900/80 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-cyan-400/40 hover:text-cyan-200 transition-colors"
+                        >
+                          {copiedSiteKey === "laps4" ? (
+                            <>
+                              <Check className="h-2.5 w-2.5 text-emerald-400" />
+                              <span className="text-emerald-300">Copiada</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-2.5 w-2.5" />
+                              <span>Copiar</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <a
+                        href={directSiteUrls.laps4Url}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={directSiteUrls.laps4Url}
+                        className="block truncate font-mono2 text-[10px] text-cyan-300/90 hover:text-cyan-200 underline underline-offset-2"
+                      >
+                        {directSiteUrls.laps4Url}
+                      </a>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-cyan-500/15 pt-0.5" />
+
                   <button
                     type="button"
                     onClick={() => {

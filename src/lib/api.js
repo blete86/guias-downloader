@@ -77,6 +77,8 @@ import {
   fetchSingleTrophyHowTo,
   fetchTrofeosPsnByCustomInput,
   fetchTrofeosPsnGuide,
+  buildFallbackTrophySiteUrls,
+  resolveDirectTrophySiteUrls,
   resolvePlayStationTrophyIconsInBackground,
   resolvePlayStationTrophyIconsWithReview,
   resolveSingleTrophyHowToOnDemand,
@@ -2654,3 +2656,5 @@ export async function toggleGameFichaLock(game, lockState) {
   await persistUpdatedGameEverywhere(updatedGame);
   return updatedGame;
 }
+
+export { buildFallbackTrophySiteUrls, resolveDirectTrophySiteUrls };

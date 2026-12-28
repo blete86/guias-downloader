@@ -6,7 +6,9 @@ import {
   ChevronDown,
   ChevronLeft,
   Image as ImageIcon,
+  Download,
   Edit3,
+  FileJson,
   ExternalLink,
   Gamepad2,
   Globe,
@@ -19,6 +21,7 @@ import {
   RotateCcw,
   Sparkles,
   SquarePlay,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -41,6 +44,7 @@ import {
   saveGameProgress,
   shouldCheckTrophiesForGame,
   toggleGameFichaLock,
+  triggerDownload,
 } from "../lib/api";
 import { GeminiStarGlyph, HltbDeck, InfoPanel, MetacriticBadge } from "./Stats";
 import Gallery from "./Gallery";
@@ -51,11 +55,13 @@ import TrophiesSection from "./TrophiesSection";
 import CoverPickerModal from "./CoverPickerModal";
 import AiCompletionModal from "./AiCompletionModal";
 import JsonBypassConfirmDialog from "./JsonBypassConfirmDialog";
+import JsonImportPreviewModal from "./JsonImportPreviewModal";
+import { buildSingleGameRequestTemplate, prepareManualGamesJsonPreview } from "../lib/manualGameImporter";
 import { hasGeminiApiKey } from "../lib/geminiAi";
 import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { scheduleAutoCloudSync } from "../lib/cloudSync";
-import { notifyAppEvent } from "../lib/appLogger";
+import { APP_VERSION, notifyAppEvent } from "../lib/appLogger";
 import { cn } from "../lib/utils";
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
@@ -73,6 +79,12 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const [aiModalState, setAiModalState] = useState({ open: false, mode: "trophies" });
   const [aiTasksRequest, setAiTasksRequest] = useState(null);
   const [fichaBypassPrompt, setFichaBypassPrompt] = useState(null);
+  const [fichaJsonModalOpen, setFichaJsonModalOpen] = useState(false);
+  const [fichaJsonDropActive, setFichaJsonDropActive] = useState(false);
+  const [importingFichaJsonBusy, setImportingFichaJsonBusy] = useState(false);
+  const [fichaJsonPreviewDrafts, setFichaJsonPreviewDrafts] = useState(null);
+  const [fichaJsonRev, setFichaJsonRev] = useState(0);
+  const fichaJsonInputRef = useRef(null);
   const refreshMenuRef = useRef(null);
   const [loadingExtras, setLoadingExtras] = useState(false);
   const [refreshError, setRefreshError] = useState(null);
@@ -115,6 +127,10 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setAiModalState({ open: false, mode: "trophies" });
     setAiTasksRequest(null);
     setFichaBypassPrompt(null);
+    setFichaJsonModalOpen(false);
+    setFichaJsonDropActive(false);
+    setFichaJsonPreviewDrafts(null);
+    setFichaJsonRev(0);
   }, [picked.url]);
 
   useEffect(() => {
@@ -539,6 +555,72 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     await runDirectSectionRefreshNow(sectionKey, { bypassJson: false });
   };
 
+  const handleDownloadGameAiTemplate = () => {
+    if (!game) return;
+    const tpl = buildSingleGameRequestTemplate(game.title || "");
+    const blob = new Blob([JSON.stringify(tpl, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const slug = (game.title || "juego")
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    triggerDownload(url, `plantilla-ficha-ia-${slug || "juego"}-${APP_VERSION}.json`);
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    notifyAppEvent(`Plantilla IA con el nombre de «${game.title}» descargada.`, "ok");
+  };
+
+  const processUploadedGameJsonFile = async (file) => {
+    if (!file || !game || importingFichaJsonBusy) return;
+    if (game.ficha_locked) {
+      notifyAppEvent("La ficha está bloqueada con el candado: desbloquéala para subir un JSON.", "err");
+      return;
+    }
+
+    setImportingFichaJsonBusy(true);
+    try {
+      const rawText = await file.text();
+      const prep = await prepareManualGamesJsonPreview(rawText, {
+        mode: "single",
+        targetGameUrl: game.url,
+        forcedSingleGame: game,
+      });
+      if (prep.blockedByLock) {
+        notifyAppEvent(prep.lockMessage || "La ficha está bloqueada con el candado.", "err");
+        return;
+      }
+      if (!prep.ok || !prep.draftGames?.length) {
+        const firstErr = prep.logs?.find((l) => l.level === "ERR" || l.level === "WARN")?.msg;
+        throw new Error(firstErr || "El JSON no contiene datos válidos para esta ficha.");
+      }
+      setFichaJsonModalOpen(false);
+      setRefreshMenuOpen(false);
+      setFichaJsonPreviewDrafts(prep.draftGames);
+    } catch (err) {
+      notifyAppEvent(`Error al leer JSON: ${err?.message || "Formato inválido"}`, "err");
+    } finally {
+      setImportingFichaJsonBusy(false);
+    }
+  };
+
+  const handleUploadGameJsonInput = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) await processUploadedGameJsonFile(file);
+  };
+
+  const handleGameJsonDrop = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setFichaJsonDropActive(false);
+    const file =
+      Array.from(e.dataTransfer?.files || []).find(
+        (f) => f && (/\.json$/i.test(f.name) || f.type.includes("json") || f.type.startsWith("text/")),
+      ) || e.dataTransfer?.files?.[0];
+    if (file) await processUploadedGameJsonFile(file);
+  };
+
   const refresh = () => {
     openAiCompletionSelector("full_refresh");
   };
@@ -864,6 +946,24 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
                         <button
                           type="button"
+                          data-testid="refresh-menu-upload-json-btn"
+                          onClick={() => {
+                            setRefreshMenuOpen(false);
+                            setFichaJsonModalOpen(true);
+                          }}
+                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-amber-200 hover:bg-amber-500/15 transition-colors"
+                        >
+                          <span className="flex items-center gap-2">
+                            <FileJson className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                            <span>Plantilla IA y Subir JSON…</span>
+                          </span>
+                          <span className="text-[10px] font-mono2 text-emerald-400">0 IA</span>
+                        </button>
+
+                        <div className="my-1 border-t border-cyan-500/15" />
+
+                        <button
+                          type="button"
                           onClick={refresh}
                           className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left font-bold text-cyan-300 hover:bg-cyan-500/15 transition-colors"
                         >
@@ -1067,6 +1167,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           fullRefreshRev={fullRefreshRev}
           manualTrophiesAiRev={manualTrophiesAiRev}
           manualIconsOnlyRev={manualIconsOnlyRev}
+          fichaJsonRev={fichaJsonRev}
           completedTrophies={completedTrophies}
           onToggleTrophyItem={handleToggleTrophyItem}
           onOpenSettings={onOpenSettings}
@@ -1154,6 +1255,112 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         busy={refreshing || Boolean(sectionBusy)}
         onClose={() => setAiModalState((s) => ({ ...s, open: false }))}
         onConfirmRun={handleConfirmAiModalTasks}
+      />
+
+      <input
+        ref={fichaJsonInputRef}
+        type="file"
+        accept="application/json,.json"
+        onChange={handleUploadGameJsonInput}
+        className="hidden"
+      />
+
+      <Dialog open={!isFichaLocked && fichaJsonModalOpen} onOpenChange={setFichaJsonModalOpen}>
+        <DialogContent
+          data-testid="ficha-ai-json-upload-modal"
+          className="max-w-lg border-cyan-400/35 bg-[#070b14] p-5 sm:p-6 space-y-4"
+        >
+          <DialogTitle className="flex items-center gap-2 font-heading text-lg font-black uppercase tracking-tight text-white">
+            <FileJson className="h-5 w-5 text-amber-300" />
+            Plantilla IA y Subir JSON del Juego
+          </DialogTitle>
+
+          <div className="space-y-3 text-xs text-slate-300 leading-relaxed">
+            <div className="rounded-xl border border-amber-400/25 bg-amber-500/[0.06] p-3.5 space-y-2.5">
+              <p className="font-bold text-amber-200">Paso 1: Descargar plantilla individual para cualquier IA</p>
+              <p className="text-slate-300">
+                Incluye todas las instrucciones y estructura oficial (datos técnicos, carátula, Metacritic, HLTB, vídeo
+                YouTube, capturas gameplay y trofeos con DLCs) pre-rellenada con <strong>{game.title}</strong>.
+              </p>
+              <button
+                type="button"
+                data-testid="download-ficha-ai-template-btn"
+                onClick={handleDownloadGameAiTemplate}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-500/20 px-3.5 py-2 text-xs font-bold text-amber-100 hover:bg-amber-500/30 transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Descargar plantilla del juego para IA (.json)
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-cyan-400/25 bg-cyan-500/[0.06] p-3.5 space-y-2.5">
+              <p className="font-bold text-cyan-200">Paso 2: Subir o arrastrar el JSON que te devuelve la IA</p>
+              <p className="text-slate-300">
+                Pincha o arrastra aquí el archivo <code>.json</code> con los datos del juego (o de trofeos/iconos). Se
+                abrirá la vista previa para que elijas exactamente qué campos aplicar en <strong>{game.title}</strong>.
+              </p>
+              <button
+                type="button"
+                data-testid="upload-ficha-ai-json-btn"
+                disabled={importingFichaJsonBusy}
+                onClick={() => fichaJsonInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!importingFichaJsonBusy) setFichaJsonDropActive(true);
+                }}
+                onDragLeave={() => setFichaJsonDropActive(false)}
+                onDrop={handleGameJsonDrop}
+                className={cn(
+                  "w-full flex flex-col items-center justify-center gap-1.5 rounded-xl border-2 border-dashed px-4 py-5 text-center transition-all disabled:opacity-50 cursor-pointer",
+                  fichaJsonDropActive
+                    ? "border-cyan-300 bg-cyan-500/25 ring-2 ring-cyan-400 text-white scale-[1.01]"
+                    : "border-cyan-400/45 bg-[#05080f]/80 text-cyan-200 hover:border-cyan-300 hover:bg-cyan-500/15",
+                )}
+              >
+                {importingFichaJsonBusy ? (
+                  <Loader2 className="h-5 w-5 animate-spin text-cyan-300" />
+                ) : (
+                  <Upload className="h-5 w-5 text-cyan-400" />
+                )}
+                <span className="text-xs font-black uppercase tracking-wider">
+                  {importingFichaJsonBusy
+                    ? "Analizando archivo JSON…"
+                    : fichaJsonDropActive
+                      ? "Suelta aquí el archivo .JSON"
+                      : "Pincha aquí o arrastra el archivo .JSON"}
+                </span>
+              </button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <JsonImportPreviewModal
+        open={!isFichaLocked && Boolean(fichaJsonPreviewDrafts?.length)}
+        initialDraftGames={fichaJsonPreviewDrafts || []}
+        onClose={() => setFichaJsonPreviewDrafts(null)}
+        onCommitted={async (res) => {
+          setFichaJsonPreviewDrafts(null);
+          if (res.lastUpdatedGame) {
+            qc.setQueryData(["game", picked.url], res.lastUpdatedGame);
+          } else {
+            qc.invalidateQueries({ queryKey: ["game", picked.url] });
+          }
+          if (res.lastUpdatedTrophies) {
+            setTrophiesSnapshot(res.lastUpdatedTrophies);
+          }
+          setFichaJsonRev((r) => r + 1);
+          getFavorite(picked.url)
+            .then((fav) => setFavoriteRecord(fav || null))
+            .catch(() => {});
+          getPlaying(picked.url)
+            .then((play) => setPlayingRecord(play || null))
+            .catch(() => {});
+          if (res.ok) {
+            notifyAppEvent(`Datos del JSON aplicados correctamente en «${game.title}».`, "ok");
+          }
+        }}
       />
 
       <CoverPickerModal

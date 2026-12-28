@@ -2911,3 +2911,161 @@ export async function extractStructuredTrophiesFromUrlOrHtml(
     "No se encontraron trofeos con icono en esa dirección. Si la web bloquea proxies externos, abre la URL, pulsa Ctrl+U, copia el código HTML y pégalo aquí mismo o usa la Opción 1 (JSON).",
   );
 }
+
+const directTrophySiteUrlsMemoryCache = new Map();
+
+export function buildFallbackTrophySiteUrls(game, trophiesData = null, preferredConsole = "PS5") {
+  const cleanEs = cleanGameNameForTrophyLookup(game?.title || "");
+  const cleanEn = cleanGameNameForTrophyLookup(
+    trophiesData?.psnEnglishTitle || game?.english_title || cleanEs || "",
+  );
+  const esSlugs = buildFlexibleSlugs([cleanEs, game?.title].filter(Boolean));
+  const enSlugs = buildFlexibleSlugs([cleanEn, cleanEs, game?.title].filter(Boolean));
+  const slugEs = esSlugs[0] || enSlugs[0] || "juego";
+  const slugEn = enSlugs[0] || slugEs;
+  const consoleAnchor =
+    String(preferredConsole || trophiesData?.consoleBadge || "PS5").toUpperCase() === "PS4"
+      ? "#trofeos-ps4"
+      : "#trofeos-ps5";
+
+  const existingSource = String(trophiesData?.sourceUrl || "").trim();
+  const exophaseExact = /^https?:\/\/(?:www\.)?exophase\.com\/game\//i.test(existingSource);
+  const laps4Exact = /^https?:\/\/(?:www\.)?laps4\.com\/trofeos\//i.test(existingSource);
+
+  const exophaseUrl = exophaseExact
+    ? existingSource.replace(/\/(?:trophies|achievements).*$/i, "/trophies/es/")
+    : `https://www.exophase.com/game/${slugEn}-psn/trophies/es/`;
+
+  const laps4Url = laps4Exact
+    ? existingSource.includes("#")
+      ? existingSource
+      : `${existingSource.replace(/\/+$/, "/")}${consoleAnchor}`
+    : `https://www.laps4.com/trofeos/${slugEs}/${consoleAnchor}`;
+
+  return {
+    exophaseUrl,
+    laps4Url,
+    exophaseExact,
+    laps4Exact,
+  };
+}
+
+export async function resolveDirectTrophySiteUrls(game, trophiesData = null, preferredConsole = "PS5") {
+  const fallback = buildFallbackTrophySiteUrls(game, trophiesData, preferredConsole);
+  const cacheKey = `${game?.url || game?.title || ""}::${preferredConsole || "PS5"}`;
+  if (directTrophySiteUrlsMemoryCache.has(cacheKey)) {
+    return directTrophySiteUrlsMemoryCache.get(cacheKey);
+  }
+
+  const consoleUpper =
+    String(preferredConsole || trophiesData?.consoleBadge || "PS5").toUpperCase() === "PS4" ? "PS4" : "PS5";
+  const consoleAnchor = consoleUpper === "PS4" ? "#trofeos-ps4" : "#trofeos-ps5";
+
+  const titleVariants = Array.from(
+    new Set(
+      [
+        trophiesData?.psnEnglishTitle,
+        game?.english_title,
+        cleanGameNameForTrophyLookup(game?.title || ""),
+        game?.title,
+      ].filter(Boolean),
+    ),
+  );
+  if (!titleVariants.length) return fallback;
+
+  let foundExophase = fallback.exophaseExact ? fallback.exophaseUrl : "";
+  let foundLaps4 = fallback.laps4Exact ? fallback.laps4Url : "";
+
+  const primarySearchName = buildFlexibleTitleAliases(titleVariants[0])[0] || titleVariants[0];
+  const esSearchName = cleanGameNameForTrophyLookup(game?.title || "") || primarySearchName;
+
+  const extractRedirectUrls = (html = "") => {
+    const out = [];
+    for (const m of String(html).matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+      try {
+        out.push(decodeURIComponent(m[1]).split("?")[0]);
+      } catch {
+        // ignore
+      }
+    }
+    for (const m of String(html).matchAll(
+      /https?:\/\/(?:www\.)?(?:exophase\.com\/game\/[^"'\s<>)]+|laps4\.com\/trofeos\/[^"'\s<>)]+)/gi,
+    )) {
+      out.push(m[0].split("?")[0]);
+    }
+    return out;
+  };
+
+  await Promise.allSettled([
+    (async () => {
+      if (foundExophase) return;
+      const q = `"${primarySearchName}" site:exophase.com/game trophies`;
+      const html = await fetchExternalResource(
+        `https://es.search.yahoo.com/search?p=${encodeURIComponent(q)}`,
+        { timeoutMs: 5500, allowShort: false },
+      );
+      const urls = extractRedirectUrls(html).filter((u) =>
+        /exophase\.com\/game\/[^/]+\/(?:trophies|achievements)/i.test(u),
+      );
+      const psPreferred =
+        urls.find((u) => new RegExp(`-${consoleUpper.toLowerCase()}\/`, "i").test(u)) ||
+        urls.find((u) => /-(?:psn|ps5|ps4|ps3)\//i.test(u)) ||
+        urls[0];
+      if (psPreferred) {
+        foundExophase = psPreferred.replace(/\/(?:trophies|achievements).*$/i, "/trophies/es/");
+      }
+    })(),
+    (async () => {
+      if (foundLaps4) return;
+      const slugs = buildFlexibleSlugs([esSearchName, primarySearchName]);
+      const directLaps4Candidates = [];
+      for (const s of slugs.slice(0, 2)) {
+        directLaps4Candidates.push(
+          `https://www.laps4.com/trofeos/${s}/`,
+          `https://www.laps4.com/trofeos/${s}-${consoleUpper.toLowerCase()}/`,
+        );
+      }
+
+      const [yRes, ...probeRes] = await Promise.allSettled([
+        fetchExternalResource(
+          `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${esSearchName}" site:laps4.com/trofeos`)}`,
+          { timeoutMs: 5500, allowShort: false },
+        ),
+        ...directLaps4Candidates.slice(0, 3).map(async (u) => {
+          const raw = await fetchExternalResource(u, { timeoutMs: 5000, allowShort: false });
+          if (raw && raw.includes("laps4-psn-trophy")) return u;
+          throw new Error("no laps4 trophy list");
+        }),
+      ]);
+
+      const verifiedDirect = probeRes.find((r) => r.status === "fulfilled" && r.value)?.value;
+      if (verifiedDirect) {
+        foundLaps4 = `${verifiedDirect.replace(/\/+$/, "/")}${consoleAnchor}`;
+        return;
+      }
+
+      if (yRes.status === "fulfilled" && yRes.value) {
+        const urls = extractRedirectUrls(yRes.value).filter((u) => /laps4\.com\/trofeos\/[^/]+/i.test(u));
+        const picked =
+          urls.find((u) => new RegExp(`-${consoleUpper.toLowerCase()}\/?$`, "i").test(u)) ||
+          urls[0];
+        if (picked) {
+          const cleanBase = picked.split("#")[0].replace(/\/+$/, "/");
+          foundLaps4 = `${cleanBase}${consoleAnchor}`;
+        }
+      }
+    })(),
+  ]);
+
+  const resolved = {
+    exophaseUrl: foundExophase || fallback.exophaseUrl,
+    laps4Url: foundLaps4 || fallback.laps4Url,
+    exophaseExact: Boolean(foundExophase),
+    laps4Exact: Boolean(foundLaps4),
+  };
+
+  if (resolved.exophaseExact || resolved.laps4Exact) {
+    directTrophySiteUrlsMemoryCache.set(cacheKey, resolved);
+  }
+  return resolved;
+}

@@ -1,0 +1,16 @@
+{
+  "_instrucciones_para_ia": "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). REGLAS ESTRICTAS DE FORMATO:\n1) CAMPO 'platform' (NOMBRES COMPLETOS UNIFICADOS): Usa SIEMPRE los nombres oficiales completos separados por comas: \"PlayStation 5\", \"PlayStation 4\", \"Nintendo Switch\", \"Nintendo Switch 2\", \"Xbox Series X/S\", \"Xbox One\", \"PC\" (NUNCA abreviaturas como \"PS5\", \"PS4\" o \"Switch\").\n2) CAMPO 'release' (DÍA, MES ESCRITO Y AÑO): Usa SIEMPRE el formato exacto \"Día Mes Año\" con el mes en español con mayúscula inicial y sin \"de\" (ejemplo exacto: \"19 Diciembre 1986\").\n3) TROFEOS PERDIBLES Y ONLINE: Añade \"Perdible\" en \"tags\" a todo trofeo perdible e indica el total en \"specs.missableTrophies\"; añade \"Online\" en \"tags\" a todo trofeo online.\n4) TROFEOS DE DLC: Pon \"dlcGroup\": null en todos los trofeos del juego base; si tiene DLCs con trofeos, inclúyelos al final indicando en \"dlcGroup\" el nombre oficial exacto de cada DLC.\nDevuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"templateVersion\": \"v61\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual, con platform completo ('PlayStation 5...'), release ('19 Diciembre 1986'), tags:['Perdible'|'Online'] y dlcGroup */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze').",
+  "schema": "guias-downloader-solicitud-ia-v4",
+  "version_app": "v61",
+  "modo": "listado_multiple",
+  "plataforma_por_defecto": "PlayStation 5",
+  "formato_fecha_obligatorio": "Día Mes Año (ej. 19 Diciembre 1986)",
+  "incluir_dlcs_si_existen": true,
+  "detectar_trofeos_perdibles": true,
+  "lista_juegos": [
+    "ESCRIBE_AQUI_JUEGO_1",
+    "ESCRIBE_AQUI_JUEGO_2",
+    "ESCRIBE_AQUI_JUEGO_3"
+  ],
+  "notas_opcionales": ""
+}

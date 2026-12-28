@@ -295,7 +295,7 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
   return jsonResponse({ ok: false, error: "Método HTTP no soportado." }, 405, corsHeaders);
 }
 
-const HLTB_CLIENT_UA = "GuiasDownloader/1.60 (Mozilla/5.0 compatible; MetadataResolver)";
+const HLTB_CLIENT_UA = "GuiasDownloader/1.61 (Mozilla/5.0 compatible; MetadataResolver)";
 let cachedHltbSession = null;
 
 function hltbSecToHours(sec) {

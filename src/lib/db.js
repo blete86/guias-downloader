@@ -858,7 +858,11 @@ function normTrKeyDb(s = "") {
     .replace(/[^a-z0-9]+/g, "");
 }
 
-export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId = null, allowPreviewBulkOverride = false } = {}) {
+export async function saveCachedTrophies(
+  gameUrl,
+  data,
+  { explicitManualTrophyId = null, allowPreviewBulkOverride = false, replaceAllExisting = false } = {},
+) {
   const db = await openDb();
   const tx = db.transaction("trophies", "readwrite");
   const store = tx.objectStore("trophies");
@@ -871,7 +875,7 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
     const prevRec = await reqPromise(store.get(gameUrl));
     let safeData = data;
 
-    if (!allowPreviewBulkOverride && Array.isArray(prevRec?.data?.trophies) && Array.isArray(data?.trophies)) {
+    if (!replaceAllExisting && !allowPreviewBulkOverride && Array.isArray(prevRec?.data?.trophies) && Array.isArray(data?.trophies)) {
       const lockedByIdOrName = new Map();
       for (const pt of prevRec.data.trophies) {
         if ((pt?.iconLocked && pt?.iconUrl) || (pt?.nameLocked && pt?.name) || pt?.tagsLocked) {
@@ -919,8 +923,8 @@ export async function saveCachedTrophies(gameUrl, data, { explicitManualTrophyId
       }
     }
 
-    // Preservar SIEMPRE las banderas de protección JSON previas aunque se haya ejecutado un salto puntual con IA!
-    if (prevRec?.data && safeData && typeof safeData === "object") {
+    // Preservar las banderas de protección JSON previas salvo cuando el usuario ordenó reemplazar/eliminar todos los trofeos previos de la App
+    if (!replaceAllExisting && prevRec?.data && safeData && typeof safeData === "object") {
       const prevWasJson = Boolean(prevRec.data.manual_override);
       const prevProtSpecs = prevRec.data.json_protected_specs;
       const prevProtByTrId = new Map();

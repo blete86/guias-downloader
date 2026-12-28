@@ -442,6 +442,11 @@ function mergeTrophyRecordEntry(locRec, remRec) {
   const newerRec = remTs > locTs ? remRec : locRec;
   const olderRec = newerRec === remRec ? locRec : remRec;
 
+  const olderTs = newerRec === remRec ? locTs : remTs;
+  if ((Number(newerRec?.data?.replaced_all_ts) || 0) > olderTs) {
+    return newerRec;
+  }
+
   const newerList = newerRec?.data?.trophies || [];
   const olderList = olderRec?.data?.trophies || [];
   if (!newerList.length) return olderRec;

@@ -148,12 +148,19 @@ export default function JsonImportPreviewModal({
   };
 
   const toggleDeleteTrophyRow = (rowId) => {
-    updateCurrentDraft((d) => ({
-      ...d,
-      trophyRows: d.trophyRows.map((tr) =>
-        tr.rowId === rowId ? { ...tr, included: !tr.included } : tr,
-      ),
-    }));
+    updateCurrentDraft((d) => {
+      const target = (d.trophyRows || []).find((tr) => tr.rowId === rowId);
+      const willRestoreAppOnly = Boolean(
+        d.replaceAllAppTrophies && target && target.status === "only_in_app" && !target.included,
+      );
+      return {
+        ...d,
+        ...(willRestoreAppOnly ? { replaceAllAppTrophies: false } : {}),
+        trophyRows: d.trophyRows.map((tr) =>
+          tr.rowId === rowId ? { ...tr, included: !tr.included } : tr,
+        ),
+      };
+    });
   };
 
   const removeAllNewUnmatchedTrophies = () => {
@@ -163,6 +170,58 @@ export default function JsonImportPreviewModal({
         tr.status === "new_in_json" ? { ...tr, included: false } : tr,
       ),
     }));
+  };
+
+  // Opción directa: Eliminar todos los trofeos que ya tenía la App y quedarse ÚNICAMENTE con los del JSON
+  const toggleReplaceAllAppTrophies = (nextReplaceVal) => {
+    updateCurrentDraft((d) => {
+      const enable = typeof nextReplaceVal === "boolean" ? nextReplaceVal : !d.replaceAllAppTrophies;
+      if (enable) {
+        const backupRows = d._mergeModeRowsBackup || structuredClone(d.trophyRows || []);
+        const backupSpecs = d._mergeModeSpecsBackup || structuredClone(d.specFields || []);
+        return {
+          ...d,
+          replaceAllAppTrophies: true,
+          _mergeModeRowsBackup: backupRows,
+          _mergeModeSpecsBackup: backupSpecs,
+          specFields: (d.specFields || []).map((sf) => ({
+            ...sf,
+            selected: sf.hasIncoming ? true : false,
+          })),
+          trophyRows: (d.trophyRows || []).map((tr) => {
+            if (tr.status === "only_in_app" || !tr.incoming) {
+              return { ...tr, included: false };
+            }
+            const inc = tr.incoming;
+            return {
+              ...tr,
+              included: true,
+              fields: {
+                name: Boolean(inc.name),
+                enName: Boolean(inc.enName),
+                grade: Boolean(inc.grade),
+                iconUrl: Boolean(inc.iconUrl),
+                requirement: Boolean(inc.requirement),
+                howTo: Boolean(inc.howTo),
+                tags: Boolean(inc.tags?.length),
+                dlcGroup: inc.dlcGroup !== undefined,
+              },
+            };
+          }),
+        };
+      }
+
+      // Al desactivar, restaurar la comparación/fusión con los trofeos que tenía la App
+      return {
+        ...d,
+        replaceAllAppTrophies: false,
+        specFields: d._mergeModeSpecsBackup ? structuredClone(d._mergeModeSpecsBackup) : d.specFields,
+        trophyRows: d._mergeModeRowsBackup ? structuredClone(d._mergeModeRowsBackup) : d.trophyRows,
+      };
+    });
+    if (trophyFilter === "app_only") {
+      setTrophyFilter("all");
+    }
   };
 
   const trophySummary = useMemo(() => {
@@ -216,7 +275,7 @@ export default function JsonImportPreviewModal({
           })),
           trophyRows: (d.trophyRows || []).map((tr) =>
             tr.status === "only_in_app"
-              ? tr
+              ? (d.replaceAllAppTrophies ? { ...tr, included: false } : tr)
               : {
                   ...tr,
                   fields: {
@@ -508,6 +567,76 @@ export default function JsonImportPreviewModal({
               </div>
             </div>
 
+            {/* OPCIÓN PARA ELIMINAR LOS TROFEOS ACTUALES DE LA APP Y QUEDARSE ÚNICAMENTE CON LOS DEL JSON */}
+            {currentDraft.appTrophyCount > 0 && currentDraft.jsonTrophyCount > 0 && (
+              <div
+                data-testid="replace-all-app-trophies-box"
+                onClick={() => toggleReplaceAllAppTrophies(!currentDraft.replaceAllAppTrophies)}
+                className={cn(
+                  "cursor-pointer rounded-xl border p-3 transition-all flex flex-wrap items-center justify-between gap-3",
+                  currentDraft.replaceAllAppTrophies
+                    ? "border-rose-400/70 bg-rose-500/15 shadow-[0_0_18px_rgba(244,63,94,0.18)]"
+                    : "border-cyan-500/30 bg-[#05080f]/95 hover:border-rose-400/45 hover:bg-rose-500/[0.06]",
+                )}
+              >
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <input
+                    type="checkbox"
+                    data-testid="replace-all-app-trophies-checkbox"
+                    checked={Boolean(currentDraft.replaceAllAppTrophies)}
+                    onChange={(e) => {
+                      e.stopPropagation();
+                      toggleReplaceAllAppTrophies(e.target.checked);
+                    }}
+                    onClick={(e) => e.stopPropagation()}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded accent-rose-500 cursor-pointer"
+                  />
+                  <div className="space-y-0.5 min-w-0">
+                    <p
+                      className={cn(
+                        "text-xs font-bold",
+                        currentDraft.replaceAllAppTrophies ? "text-rose-200" : "text-white",
+                      )}
+                    >
+                      Eliminar los trofeos que tiene la App ({currentDraft.appTrophyCount}) y quedarme únicamente con los del JSON ({currentDraft.jsonTrophyCount})
+                    </p>
+                    <p className="text-[11px] text-slate-300 leading-snug">
+                      {currentDraft.replaceAllAppTrophies
+                        ? "Activado: se borrarán por completo todos los trofeos antiguos de la App (sin mezclar nombres, textos ni iconos previos) y se guardarán solo los del JSON."
+                        : "Desactivado (modo fusión): combina los datos nuevos del JSON con los trofeos existentes en la App. Márcalo para sustituir la lista entera."}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="replace-all-app-trophies-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleReplaceAllAppTrophies(!currentDraft.replaceAllAppTrophies);
+                  }}
+                  className={cn(
+                    "shrink-0 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors",
+                    currentDraft.replaceAllAppTrophies
+                      ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                      : "border-rose-400/50 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30",
+                  )}
+                >
+                  {currentDraft.replaceAllAppTrophies ? (
+                    <>
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>Volver a fusionar con App</span>
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span>Dejar solo los del JSON</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
             {/* ALERTA DE DIFERENCIA EN EL NÚMERO DE TROFEOS ENTRE LA APP Y EL JSON */}
             {(currentDraft.hasTrophyCountMismatch || trophySummary.newCount > 0 || trophySummary.onlyAppCount > 0) &&
               currentDraft.appTrophyCount > 0 && (
@@ -610,9 +739,16 @@ export default function JsonImportPreviewModal({
                 const cur = row.current;
                 const inc = row.incoming;
                 const isExpanded = expandedRowId === row.rowId;
-                const previewIcon = (row.fields?.iconUrl && inc?.iconUrl) || cur?.iconUrl || inc?.iconUrl || "";
-                const displayName = (row.fields?.name && inc?.name) || cur?.name || inc?.name || `Trofeo #${idx + 1}`;
-                const displayGrade = (row.fields?.grade && inc?.grade) || cur?.grade || inc?.grade || "bronze";
+                const pureJsonMode = Boolean(currentDraft.replaceAllAppTrophies && inc);
+                const previewIcon = pureJsonMode
+                  ? (row.fields?.iconUrl && inc?.iconUrl) || ""
+                  : (row.fields?.iconUrl && inc?.iconUrl) || cur?.iconUrl || inc?.iconUrl || "";
+                const displayName = pureJsonMode
+                  ? inc?.name || `Trofeo #${idx + 1}`
+                  : (row.fields?.name && inc?.name) || cur?.name || inc?.name || `Trofeo #${idx + 1}`;
+                const displayGrade = pureJsonMode
+                  ? (row.fields?.grade && inc?.grade) || inc?.grade || "bronze"
+                  : (row.fields?.grade && inc?.grade) || cur?.grade || inc?.grade || "bronze";
 
                 return (
                   <div
@@ -664,7 +800,12 @@ export default function JsonImportPreviewModal({
                             )}
                             {row.status === "only_in_app" && (
                               <span className="rounded border border-indigo-400/45 bg-indigo-500/20 px-1.5 py-0.5 text-[9.5px] font-mono2 font-bold uppercase text-indigo-200">
-                                Solo en App
+                                {currentDraft.replaceAllAppTrophies ? "Eliminado de la App" : "Solo en App"}
+                              </span>
+                            )}
+                            {row.status === "matched" && currentDraft.replaceAllAppTrophies && row.included && (
+                              <span className="rounded border border-rose-400/45 bg-rose-500/20 px-1.5 py-0.5 text-[9.5px] font-mono2 font-bold uppercase text-rose-200">
+                                Solo datos del JSON
                               </span>
                             )}
                             {(inc?.dlcGroup || cur?.dlcGroup) && (

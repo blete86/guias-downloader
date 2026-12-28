@@ -1219,7 +1219,15 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         <TrophiesSection
           game={game}
           fichaLocked={isFichaLocked}
-          onGameFichaUpdated={(updatedG) => qc.setQueryData(["game", picked.url], updatedG)}
+          onGameFichaUpdated={(updatedG) => {
+            qc.setQueryData(["game", picked.url], updatedG);
+            getGameProgress(picked.url)
+              .then((prog) => {
+                setCompletedTrophies(prog.completedTrophies || []);
+                setPrePlatinumTrophies(Array.isArray(prog.prePlatinumTrophies) ? prog.prePlatinumTrophies : null);
+              })
+              .catch(() => {});
+          }}
           onTrophiesStateChange={setTrophiesSnapshot}
           onOpenAiCompletionModal={(m) => openAiCompletionSelector(m || "trophies")}
           aiTasksRequest={aiTasksRequest}
@@ -1411,6 +1419,12 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             setTrophiesSnapshot(res.lastUpdatedTrophies);
           }
           setFichaJsonRev((r) => r + 1);
+          getGameProgress(picked.url)
+            .then((prog) => {
+              setCompletedTrophies(prog.completedTrophies || []);
+              setPrePlatinumTrophies(Array.isArray(prog.prePlatinumTrophies) ? prog.prePlatinumTrophies : null);
+            })
+            .catch(() => {});
           getFavorite(picked.url)
             .then((fav) => setFavoriteRecord(fav || null))
             .catch(() => {});

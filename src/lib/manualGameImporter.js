@@ -25,11 +25,11 @@ import { extractYoutubeIdFromUrl } from "./scrapers";
 import { scheduleAutoCloudSync } from "./cloudSync";
 import { queryClient } from "./queryClient";
 import { APP_VERSION } from "./appLogger";
-import { normalize, unifyPlatformDisplay, unifyReleaseDateDisplay } from "./utils";
+import { normalize, unifyLanguagesDisplay, unifyPlatformDisplay, unifyReleaseDateDisplay } from "./utils";
 
 export function buildSingleGameRequestTemplate(prefillName = "") {
   return {
-    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo para alimentar su app PWA 'Guías Downloader'. NO pidas aclaraciones ni expliques el código. Busca información real y verificada en internet (si el juego aún no se ha lanzado o no tiene lista oficial confirmada de trofeos, indícalo claramente en 'notas_verificacion' y NUNCA inventes nombres de trofeos ni URLs falsas; usa null cuando no exista dato real). REGLAS ESTRICTAS DE FORMATO:\n1) CAMPO 'platform' (NOMBRES COMPLETOS UNIFICADOS): Escribe SIEMPRE los nombres oficiales completos de cada consola/sistema separados por comas: \"PlayStation 5\", \"PlayStation 4\", \"PlayStation 3\", \"Nintendo Switch\", \"Nintendo Switch 2\", \"Xbox Series X/S\", \"Xbox One\", \"PC\", \"macOS\", \"iOS\", \"Android\" (PROHIBIDO usar abreviaturas como \"PS5\", \"PS4\" o \"Switch\").\n2) CAMPO 'release' (DÍA, MES ESCRITO Y AÑO): Escribe SIEMPRE la fecha de lanzamiento en el formato exacto \"Día Mes Año\" con el mes en español con mayúscula inicial y sin \"de\" (ejemplo exacto: \"19 Diciembre 1986\"). Si solo se conoce mes y año pon \"Diciembre 1986\", y si no hay fecha anunciada pon null.\n3) TROFEOS PERDIBLES Y ONLINE: Verifica qué trofeos son PERDIBLES (missable) y añádeles obligatoriamente \"Perdible\" en su array \"tags\" (\"tags\": [\"Perdible\"]), indicando el total en \"specs.missableTrophies\". Si un trofeo requiere funciones online/multijugador añade \"Online\" en \"tags\".\n4) TROFEOS DE DLC / EXPANSIONES: Incluye todos los trofeos del juego base con \"dlcGroup\": null. Si tiene DLCs/expansiones con trofeos en PlayStation, inclúyelos al final poniendo en \"dlcGroup\" el nombre oficial limpio de cada DLC.\nDevuelve SIEMPRE un archivo .JSON descargable (o bloque JSON limpio) con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"templateVersion\": \"v61\",\n  \"mode\": \"single\",\n  \"notas_verificacion\": \"...\",\n  \"game\": {\n    \"title\": \"Título en español\",\n    \"english_title\": \"Official English Title\",\n    \"platform\": \"PlayStation 5, PlayStation 4, Nintendo Switch, Xbox Series X/S, PC\",\n    \"developer\": \"Estudio desarrollador\",\n    \"publisher\": \"Editora / Distribuidora\",\n    \"release\": \"19 Diciembre 1986\",\n    \"cover_art\": \"https://... (URL HTTPS real vertical HD verificada, o null)\",\n    \"metacritic_score\": null,\n    \"metacritic_link\": null,\n    \"hltb\": { \"main\": null, \"main_extra\": null, \"completionist\": null },\n    \"youtube_url\": \"https://... (URL real de gameplay en español, o null)\",\n    \"screenshots\": [\"https://... (hasta 9 URLs HTTPS horizontales 16:9 reales in-game, sin ytimg.com)\"],\n    \"trophiesData\": {\n      \"consoleBadge\": \"PS5\",\n      \"specs\": {\n        \"hours\": \"--\",\n        \"difficulty\": \"--\",\n        \"minPlaythroughs\": \"--\",\n        \"onlineTrophies\": \"--\",\n        \"missableTrophies\": \"--\",\n        \"difficultyAffects\": \"--\",\n        \"cheatsAffect\": \"--\",\n        \"requiresPsPlus\": \"--\"\n      },\n      \"trophies\": [\n        {\n          \"name\": \"Nombre oficial en Sony PSN España\",\n          \"enName\": \"Official English PSN name\",\n          \"grade\": \"platinum|gold|silver|bronze\",\n          \"iconUrl\": null,\n          \"requirement\": \"Descripción oficial exacta\",\n          \"howTo\": \"Explicación clara de cómo lograrlo (avisa al inicio si es perdible)\",\n          \"tags\": [\"Perdible\"|\"Online\"|\"Historia\"],\n          \"dlcGroup\": null\n        }\n      ]\n    }\n  }\n}\nReglas para 'specs': usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0'), nunca booleanos.",
+    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo para alimentar su app PWA 'Guías Downloader'. NO pidas aclaraciones ni expliques el código. Busca información real y verificada en internet (si el juego aún no se ha lanzado o no tiene lista oficial confirmada de trofeos, indícalo claramente en 'notas_verificacion' y NUNCA inventes nombres de trofeos ni URLs falsas; usa null cuando no exista dato real). REGLAS ESTRICTAS DE FORMATO:\n1) CAMPO 'platform' (NOMBRES COMPLETOS UNIFICADOS): Escribe SIEMPRE los nombres oficiales completos de cada consola/sistema separados por comas: \"PlayStation 5\", \"PlayStation 4\", \"PlayStation 3\", \"Nintendo Switch\", \"Nintendo Switch 2\", \"Xbox Series X/S\", \"Xbox One\", \"PC\", \"macOS\", \"iOS\", \"Android\" (PROHIBIDO usar abreviaturas como \"PS5\", \"PS4\" o \"Switch\").\n2) CAMPO 'release' (DÍA, MES ESCRITO Y AÑO): Escribe SIEMPRE la fecha de lanzamiento en el formato exacto \"Día Mes Año\" con el mes en español con mayúscula inicial y sin \"de\" (ejemplo exacto: \"19 Diciembre 1986\"). Si solo se conoce mes y año pon \"Diciembre 1986\", y si no hay fecha anunciada pon null.\n3) CAMPOS 'voices_languages' Y 'text_languages' (IDIOMAS DE VOCES Y TEXTO): Escribe los idiomas oficiales confirmados de voces/doblaje ('voices_languages') y de texto/subtítulos/interfaz ('text_languages') en español separados por comas (ej. \"Español (España), Inglés, Japonés\"). REGLA OBLIGATORIA: Cuando el juego incluya español de España, \"Español (España)\" DEBE aparecer escrito SIEMPRE en primera posición. Si el juego no tiene voces habladas en ningún idioma, pon \"Sin voces\" en 'voices_languages'.\n4) TROFEOS PERDIBLES Y ONLINE: Verifica qué trofeos son PERDIBLES (missable) y añádeles obligatoriamente \"Perdible\" en su array \"tags\" (\"tags\": [\"Perdible\"]), indicando el total en \"specs.missableTrophies\". Si un trofeo requiere funciones online/multijugador añade \"Online\" en \"tags\".\n5) TROFEOS DE DLC / EXPANSIONES: Incluye todos los trofeos del juego base con \"dlcGroup\": null. Si tiene DLCs/expansiones con trofeos en PlayStation, inclúyelos al final poniendo en \"dlcGroup\" el nombre oficial limpio de cada DLC.\nDevuelve SIEMPRE un archivo .JSON descargable (o bloque JSON limpio) con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"templateVersion\": \"v62\",\n  \"mode\": \"single\",\n  \"notas_verificacion\": \"...\",\n  \"game\": {\n    \"title\": \"Título en español\",\n    \"english_title\": \"Official English Title\",\n    \"platform\": \"PlayStation 5, PlayStation 4, Nintendo Switch, Xbox Series X/S, PC\",\n    \"developer\": \"Estudio desarrollador\",\n    \"publisher\": \"Editora / Distribuidora\",\n    \"release\": \"19 Diciembre 1986\",\n    \"voices_languages\": \"Español (España), Inglés, Japonés\",\n    \"text_languages\": \"Español (España), Inglés, Francés, Italiano, Alemán, Japonés\",\n    \"cover_art\": \"https://... (URL HTTPS real vertical HD verificada, o null)\",\n    \"metacritic_score\": null,\n    \"metacritic_link\": null,\n    \"hltb\": { \"main\": null, \"main_extra\": null, \"completionist\": null },\n    \"youtube_url\": \"https://... (URL real de gameplay en español, o null)\",\n    \"screenshots\": [\"https://... (hasta 9 URLs HTTPS horizontales 16:9 reales in-game, sin ytimg.com)\"],\n    \"trophiesData\": {\n      \"consoleBadge\": \"PS5\",\n      \"specs\": {\n        \"hours\": \"--\",\n        \"difficulty\": \"--\",\n        \"minPlaythroughs\": \"--\",\n        \"onlineTrophies\": \"--\",\n        \"missableTrophies\": \"--\",\n        \"difficultyAffects\": \"--\",\n        \"cheatsAffect\": \"--\",\n        \"requiresPsPlus\": \"--\"\n      },\n      \"trophies\": [\n        {\n          \"name\": \"Nombre oficial en Sony PSN España\",\n          \"enName\": \"Official English PSN name\",\n          \"grade\": \"platinum|gold|silver|bronze\",\n          \"iconUrl\": null,\n          \"requirement\": \"Descripción oficial exacta\",\n          \"howTo\": \"Explicación clara de cómo lograrlo (avisa al inicio si es perdible)\",\n          \"tags\": [\"Perdible\"|\"Online\"|\"Historia\"],\n          \"dlcGroup\": null\n        }\n      ]\n    }\n  }\n}\nReglas para 'specs': usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0'), nunca booleanos.",
     schema: "guias-downloader-solicitud-ia-v4",
     version_app: APP_VERSION,
     modo: "individual",
@@ -37,6 +37,8 @@ export function buildSingleGameRequestTemplate(prefillName = "") {
       nombre_juego: prefillName || "ESCRIBE_AQUI_EL_NOMBRE_DEL_JUEGO",
       plataforma_preferida: "PlayStation 5",
       formato_fecha_obligatorio: "Día Mes Año (ej. 19 Diciembre 1986)",
+      prioridad_idioma_espanol_espana_primero: true,
+      incluir_idiomas_voces_y_texto: true,
       incluir_dlcs_si_existen: true,
       detectar_trofeos_perdibles: true,
       notas_opcionales: "",
@@ -61,12 +63,14 @@ export function buildIconExtractionAiTemplate(prefillName = "", consolePref = "P
 
 export function buildBatchGamesRequestTemplate() {
   return {
-    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). REGLAS ESTRICTAS DE FORMATO:\n1) CAMPO 'platform' (NOMBRES COMPLETOS UNIFICADOS): Usa SIEMPRE los nombres oficiales completos separados por comas: \"PlayStation 5\", \"PlayStation 4\", \"Nintendo Switch\", \"Nintendo Switch 2\", \"Xbox Series X/S\", \"Xbox One\", \"PC\" (NUNCA abreviaturas como \"PS5\", \"PS4\" o \"Switch\").\n2) CAMPO 'release' (DÍA, MES ESCRITO Y AÑO): Usa SIEMPRE el formato exacto \"Día Mes Año\" con el mes en español con mayúscula inicial y sin \"de\" (ejemplo exacto: \"19 Diciembre 1986\").\n3) TROFEOS PERDIBLES Y ONLINE: Añade \"Perdible\" en \"tags\" a todo trofeo perdible e indica el total en \"specs.missableTrophies\"; añade \"Online\" en \"tags\" a todo trofeo online.\n4) TROFEOS DE DLC: Pon \"dlcGroup\": null en todos los trofeos del juego base; si tiene DLCs con trofeos, inclúyelos al final indicando en \"dlcGroup\" el nombre oficial exacto de cada DLC.\nDevuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"templateVersion\": \"v61\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual, con platform completo ('PlayStation 5...'), release ('19 Diciembre 1986'), tags:['Perdible'|'Online'] y dlcGroup */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze').",
+    _instrucciones_para_ia: "INSTRUCCIONES OBLIGATORIAS PARA CUALQUIER IA (SIN CONTEXTO PREVIO): El usuario te adjunta este archivo con una lista de videojuegos en 'lista_juegos' para su app PWA 'Guías Downloader'. NO pidas aclaraciones. Busca información real y verificada en internet para CADA juego (si algún título aún no tiene lista oficial de trofeos o fecha confirmada, usa null/vacío y explícalo en 'notas_verificacion'; PROHIBIDO inventar trofeos o URLs). REGLAS ESTRICTAS DE FORMATO:\n1) CAMPO 'platform' (NOMBRES COMPLETOS UNIFICADOS): Usa SIEMPRE los nombres oficiales completos separados por comas: \"PlayStation 5\", \"PlayStation 4\", \"Nintendo Switch\", \"Nintendo Switch 2\", \"Xbox Series X/S\", \"Xbox One\", \"PC\" (NUNCA abreviaturas como \"PS5\", \"PS4\" o \"Switch\").\n2) CAMPO 'release' (DÍA, MES ESCRITO Y AÑO): Usa SIEMPRE el formato exacto \"Día Mes Año\" con el mes en español con mayúscula inicial y sin \"de\" (ejemplo exacto: \"19 Diciembre 1986\").\n3) CAMPOS 'voices_languages' Y 'text_languages' (IDIOMAS DE VOCES Y TEXTO): Escribe los idiomas oficiales de voces ('voices_languages', o \"Sin voces\" si no tiene doblaje hablado) y de texto/subtítulos ('text_languages') en español separados por comas, colocando SIEMPRE \"Español (España)\" en primera posición cuando el juego lo incluya.\n4) TROFEOS PERDIBLES Y ONLINE: Añade \"Perdible\" en \"tags\" a todo trofeo perdible e indica el total en \"specs.missableTrophies\"; añade \"Online\" en \"tags\" a todo trofeo online.\n5) TROFEOS DE DLC: Pon \"dlcGroup\": null en todos los trofeos del juego base; si tiene DLCs con trofeos, inclúyelos al final indicando en \"dlcGroup\" el nombre oficial exacto de cada DLC.\nDevuelve SIEMPRE un archivo .JSON descargable con esta estructura exacta:\n{\n  \"schema\": \"guias-downloader-manual-ficha-v1\",\n  \"templateVersion\": \"v62\",\n  \"mode\": \"batch\",\n  \"notas_verificacion\": \"...\",\n  \"games\": [ { /* misma estructura de 'game' que en modo individual, incluyendo voices_languages, text_languages (con 'Español (España)' siempre primero si está disponible), platform completo, release ('19 Diciembre 1986'), tags:['Perdible'|'Online'] y dlcGroup */ } ]\n}\nEn 'specs' usa siempre cadenas ('SI'/'NO', '4/10', '60h', '0') y en 'trophies' usa 'grade' en ('platinum'|'gold'|'silver'|'bronze').",
     schema: "guias-downloader-solicitud-ia-v4",
     version_app: APP_VERSION,
     modo: "listado_multiple",
     plataforma_por_defecto: "PlayStation 5",
     formato_fecha_obligatorio: "Día Mes Año (ej. 19 Diciembre 1986)",
+    prioridad_idioma_espanol_espana_primero: true,
+    incluir_idiomas_voces_y_texto: true,
     incluir_dlcs_si_existen: true,
     detectar_trofeos_perdibles: true,
     lista_juegos: [
@@ -613,6 +617,58 @@ export async function prepareManualGamesJsonPreview(
         ),
       },
       {
+        key: "voices_languages",
+        label: "Idiomas de Voces",
+        currentVal: unifyLanguagesDisplay(existingFicha?.voices_languages, { isVoices: true }) || "",
+        incomingVal:
+          unifyLanguagesDisplay(
+            item.voices_languages ?? item.voicesLanguages ?? item.idiomas_voces ?? item.voices ?? null,
+            { isVoices: true },
+          ) || "",
+        hasIncoming: Boolean(
+          unifyLanguagesDisplay(
+            item.voices_languages ?? item.voicesLanguages ?? item.idiomas_voces ?? item.voices ?? null,
+            { isVoices: true },
+          ),
+        ),
+        selected: Boolean(
+          unifyLanguagesDisplay(
+            item.voices_languages ?? item.voicesLanguages ?? item.idiomas_voces ?? item.voices ?? null,
+            { isVoices: true },
+          ) &&
+            unifyLanguagesDisplay(
+              item.voices_languages ?? item.voicesLanguages ?? item.idiomas_voces ?? item.voices ?? null,
+              { isVoices: true },
+            ) !== (unifyLanguagesDisplay(existingFicha?.voices_languages, { isVoices: true }) || ""),
+        ),
+      },
+      {
+        key: "text_languages",
+        label: "Idiomas de Texto",
+        currentVal: unifyLanguagesDisplay(existingFicha?.text_languages, { isVoices: false }) || "",
+        incomingVal:
+          unifyLanguagesDisplay(
+            item.text_languages ?? item.textLanguages ?? item.idiomas_texto ?? item.subtitles ?? item.text ?? null,
+            { isVoices: false },
+          ) || "",
+        hasIncoming: Boolean(
+          unifyLanguagesDisplay(
+            item.text_languages ?? item.textLanguages ?? item.idiomas_texto ?? item.subtitles ?? item.text ?? null,
+            { isVoices: false },
+          ),
+        ),
+        selected: Boolean(
+          unifyLanguagesDisplay(
+            item.text_languages ?? item.textLanguages ?? item.idiomas_texto ?? item.subtitles ?? item.text ?? null,
+            { isVoices: false },
+          ) &&
+            unifyLanguagesDisplay(
+              item.text_languages ?? item.textLanguages ?? item.idiomas_texto ?? item.subtitles ?? item.text ?? null,
+              { isVoices: false },
+            ) !== (unifyLanguagesDisplay(existingFicha?.text_languages, { isVoices: false }) || ""),
+        ),
+      },
+      {
         key: "cover_art",
         label: "Portada (URL HD)",
         currentVal: existingFicha?.custom_cover_art || existingFicha?.cover_art || existingFicha?.cover || "",
@@ -857,6 +913,14 @@ export async function commitManualGamesPreviewSelection(draftGames = [], { bakeI
       developer: pickMeta("developer", latestStoredGame?.developer ?? null) || null,
       publisher: pickMeta("publisher", latestStoredGame?.publisher ?? null) || null,
       release: unifyReleaseDateDisplay(pickMeta("release", latestStoredGame?.release ?? null)) || null,
+      voices_languages:
+        unifyLanguagesDisplay(pickMeta("voices_languages", latestStoredGame?.voices_languages ?? null), {
+          isVoices: true,
+        }) || null,
+      text_languages:
+        unifyLanguagesDisplay(pickMeta("text_languages", latestStoredGame?.text_languages ?? null), {
+          isVoices: false,
+        }) || null,
       cover: chosenCover,
       cover_art: chosenCover,
       custom_cover_art:

@@ -1291,13 +1291,16 @@ export async function fetchMissingMetadataViaGeminiAi(gameTitle) {
 REGLAS DE FORMATO OBLIGATORIAS:
 - En "platform" usa SIEMPRE los nombres oficiales completos separados por comas: "PlayStation 5", "PlayStation 4", "Nintendo Switch", "Nintendo Switch 2", "Xbox Series X/S", "Xbox One", "PC" (NUNCA uses abreviaturas como "PS5", "PS4" o "Switch").
 - En "release" usa SIEMPRE el formato "Día Mes Año" con el mes escrito en español con mayúscula inicial y sin la palabra "de" (ejemplo exacto: "19 Diciembre 1986"). Si aún no tiene fecha confirmada, pon "release": null.
+- En "voices_languages" (idiomas de voces/doblaje) y "text_languages" (idiomas de textos/interfaz/subtítulos) escribe los nombres de los idiomas en español separados por comas ("Español (España)", "Español (Latinoamérica)", "Inglés", "Japonés", "Francés", "Italiano", "Alemán", etc.). SIEMPRE que incluya español de España, "Español (España)" DEBE ir escrito el PRIMERO de la lista. Si el juego no tiene voces habladas en ningún idioma, pon "voices_languages": "Sin voces".
 JSON exacto:
 {
   "englishTitle": "Título oficial internacional",
   "platform": "PlayStation 5, Xbox Series X/S, Nintendo Switch, PC",
   "developer": "Desarrollador",
   "publisher": "Distribuidor",
-  "release": "19 Diciembre 1986"
+  "release": "19 Diciembre 1986",
+  "voices_languages": "Español (España), Inglés, Japonés",
+  "text_languages": "Español (España), Inglés, Francés, Italiano, Alemán, Japonés"
 }`;
     try {
       const { parsed } = await runPromptWithSmartFailover(`meta:${clean.toLowerCase()}`, prompt, {

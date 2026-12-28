@@ -22,9 +22,23 @@ export default function AiCompletionModal({
     const isLegacyFullGameJson = Boolean(game?.manual_json_override && !hasAnyGameJsonField);
     const hasGameJsonOrigin = Boolean(game?.manual_json_override || hasAnyGameJsonField);
 
-    const hasMetaVal = Boolean(game?.platform && game?.developer && game?.publisher && game?.release);
+    const hasMetaVal = Boolean(
+      game?.platform &&
+        game?.developer &&
+        game?.publisher &&
+        game?.release &&
+        game?.voices_languages &&
+        game?.text_languages,
+    );
     const metadataLockedByJson =
-      Boolean(jp.platform || jp.developer || jp.publisher || jp.release) ||
+      Boolean(
+        jp.platform &&
+          jp.developer &&
+          jp.publisher &&
+          jp.release &&
+          jp.voices_languages &&
+          jp.text_languages,
+      ) ||
       (isLegacyFullGameJson && hasMetaVal);
 
     const scoresLockedByJson =
@@ -209,7 +223,7 @@ export default function AiCompletionModal({
     {
       key: "metadata",
       title: "Ficha Técnica del juego",
-      desc: "Plataformas, estudio desarrollador, editora y fecha de lanzamiento.",
+      desc: "Plataformas, estudio desarrollador, editora, lanzamiento e idiomas de voces y texto.",
       jsonLocked: protection.metadataLockedByJson,
       hardDisabled: false,
       aiTag: true,

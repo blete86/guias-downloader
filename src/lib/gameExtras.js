@@ -11,7 +11,53 @@ import {
   extractNumeralTokens,
   normalize,
   tokenizeGameTitle,
+  unifyLanguagesDisplay,
 } from "./utils";
+
+
+export function parseSteamSupportedLanguages(rawSupportedHtml) {
+  if (!rawSupportedHtml || typeof rawSupportedHtml !== "string") {
+    return { voicesLanguages: null, textLanguages: null };
+  }
+
+  const hasAudioLegend =
+    /idiomas\s+con\s+localizaci[oó]n\s+de\s+audio|languages\s+with\s+full\s+audio\s+support/i.test(
+      rawSupportedHtml,
+    );
+  const mainPart = rawSupportedHtml
+    .split(/<br\s*\/?>/i)[0]
+    .replace(/\*\s*idiomas\s+con\s+localizaci[oó]n\s+de\s+audio.*$/i, "")
+    .replace(/\*\s*languages\s+with\s+full\s+audio\s+support.*$/i, "")
+    .trim();
+
+  if (!mainPart) return { voicesLanguages: null, textLanguages: null };
+
+  const chunks = mainPart.split(/,|;/).map((c) => c.trim()).filter(Boolean);
+  const rawVoices = [];
+  const rawTexts = [];
+
+  for (const chunk of chunks) {
+    const hasStar = /\*/.test(chunk) && !/solo\s+texto|text\s+only/i.test(chunk);
+    const cleanName = chunk
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\*+/g, "")
+      .replace(/\((?:solo\s+texto|text\s+only|audio\s+completo|full\s+audio)\)/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleanName) continue;
+    rawTexts.push(cleanName);
+    if (hasStar) rawVoices.push(cleanName);
+  }
+
+  const textLanguages = rawTexts.length ? unifyLanguagesDisplay(rawTexts, { isVoices: false }) : null;
+  let voicesLanguages = rawVoices.length ? unifyLanguagesDisplay(rawVoices, { isVoices: true }) : null;
+
+  if (!voicesLanguages && textLanguages && !hasAudioLegend && !/\*/.test(rawSupportedHtml)) {
+    voicesLanguages = "Sin voces";
+  }
+
+  return { voicesLanguages, textLanguages };
+}
 
 const VIDEO_GAME_QIDS = new Set([
   "Q7889",     // video game
@@ -311,10 +357,14 @@ export async function findVerifiedSteamGame(rawTitle, targetYear = null) {
             developers: Array.isArray(data.developers) ? data.developers.join(", ") : null,
             publishers: Array.isArray(data.publishers) ? data.publishers.join(", ") : null,
             platforms: platforms.join(", ") || "PC",
+            ...(() => {
+              const sl = parseSteamSupportedLanguages(data.supported_languages || "");
+              return { voicesLanguages: sl.voicesLanguages, textLanguages: sl.textLanguages };
+            })(),
             headerImage: data.header_image || null,
             comingSoon: Boolean(data.release_date?.coming_soon),
             screenshots: (data.screenshots || [])
-              .slice(0, 12)
+              .slice(0, 20)
               .map((s) => s.path_full || s.path_thumbnail)
               .filter(Boolean),
             coverCandidates: [
@@ -1482,6 +1532,10 @@ export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
       developer: Array.isArray(data.developers) ? data.developers.join(", ") : null,
       publisher: Array.isArray(data.publishers) ? data.publishers.join(", ") : null,
       release: data.release_date?.date || null,
+      ...(() => {
+        const sl = parseSteamSupportedLanguages(data.supported_languages || "");
+        return { voices_languages: sl.voicesLanguages, text_languages: sl.textLanguages };
+      })(),
       banner: data.header_image || null,
       cover: coverArt,
       cover_art: coverArt,
@@ -2196,13 +2250,153 @@ function isMissingField(val) {
  * Busca y completa Plataforma, Desarrollador, Distribuidor y Lanzamiento cuando la fuente
  * principal no los incluye, respetando juegos que aún no han salido y no tienen fecha anunciada.
  */
+async function fetchPcGamingWikiLanguages(rawTitle, pcgwSlugHint = "", englishTitleHint = "") {
+  const queries = Array.from(
+    new Set(
+      [pcgwSlugHint ? pcgwSlugHint.replace(/_/g, " ") : "", englishTitleHint, rawTitle]
+        .map((s) => String(s || "").trim())
+        .filter(Boolean),
+    ),
+  );
+  if (!queries.length) return null;
+
+  for (const q of queries.slice(0, 2)) {
+    try {
+      let pageTitle = "";
+      if (pcgwSlugHint && q === pcgwSlugHint.replace(/_/g, " ")) {
+        pageTitle = pcgwSlugHint;
+      } else {
+        const searchUrl = `https://www.pcgamingwiki.com/w/api.php?action=opensearch&search=${encodeURIComponent(
+          q,
+        )}&limit=4&namespace=0&format=json&origin=*`;
+        const sJson = await fetch(searchUrl, { signal: AbortSignal.timeout(4800) }).then((r) => r.json());
+        const titles = Array.isArray(sJson?.[1]) ? sJson[1] : [];
+        pageTitle =
+          titles.find((t) => sameNumeralSignature(q, t) && isCompatibleGameEdition(q, null, t, [])) || titles[0] || "";
+      }
+      if (!pageTitle) continue;
+
+      const revUrl = `https://www.pcgamingwiki.com/w/api.php?action=query&prop=revisions&titles=${encodeURIComponent(
+        pageTitle,
+      )}&rvprop=content&rvslots=main&format=json&origin=*`;
+      const revJson = await fetch(revUrl, { signal: AbortSignal.timeout(5500) }).then((r) => r.json());
+      const pagesObj = revJson?.query?.pages || {};
+      const firstPage = Object.values(pagesObj)[0];
+      const wikitext =
+        firstPage?.revisions?.[0]?.slots?.main?.["*"] || firstPage?.revisions?.[0]?.["*"] || "";
+      if (!wikitext || !wikitext.includes("L10n/row")) continue;
+
+      const voicesRaw = [];
+      const textsRaw = [];
+      const rowMatches = wikitext.matchAll(/\{\{L10n\/row\b([\s\S]*?)\}\}/gi);
+      for (const rm of rowMatches) {
+        const body = rm[1] || "";
+        const getParam = (pName) => {
+          const m = body.match(new RegExp(`\|\s*${pName}\s*=\s*([^|\n}]+)`, "i"));
+          return m ? m[1].trim() : "";
+        };
+        const lang = getParam("language") || body.split("|").map((s) => s.trim()).filter(Boolean)[0] || "";
+        if (!lang || lang.includes("=")) continue;
+
+        const ui = getParam("interface").toLowerCase();
+        const aud = getParam("audio").toLowerCase();
+        const sub = getParam("subtitles").toLowerCase();
+        const isTrue = (v) => v === "true" || v === "hackable" || v === "limited";
+
+        if (isTrue(ui) || isTrue(sub)) textsRaw.push(lang);
+        if (isTrue(aud)) voicesRaw.push(lang);
+      }
+
+      if (textsRaw.length > 0 || voicesRaw.length > 0) {
+        return {
+          voicesLanguages: voicesRaw.length
+            ? unifyLanguagesDisplay(voicesRaw, { isVoices: true })
+            : textsRaw.length
+              ? "Sin voces"
+              : null,
+          textLanguages: textsRaw.length ? unifyLanguagesDisplay(textsRaw, { isVoices: false }) : null,
+        };
+      }
+    } catch {
+      // probar siguiente variante
+    }
+  }
+  return null;
+}
+
+async function fetchPlayStationStoreEsLanguages(rawTitle, englishTitleHint = "") {
+  const queryName = (rawTitle || englishTitleHint || "").trim();
+  if (!queryName) return null;
+
+  try {
+    const yahooQ = `"${queryName}" site:store.playstation.com/es-es/`;
+    const searchHtml = await fetchExternalResource(
+      `https://es.search.yahoo.com/search?p=${encodeURIComponent(yahooQ)}`,
+      { timeoutMs: 5500, allowShort: false },
+    );
+    let psStoreUrl = "";
+    for (const m of String(searchHtml || "").matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+      try {
+        const u = decodeURIComponent(m[1]).split("?")[0];
+        if (/store\.playstation\.com\/es-es\/(?:product|concept)\//i.test(u)) {
+          psStoreUrl = u;
+          break;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!psStoreUrl) return null;
+
+    const pagePayload = await fetchExternalResource(psStoreUrl, {
+      timeoutMs: 8500,
+      allowShort: false,
+      preferJinaReader: true,
+    });
+    if (!pagePayload) return null;
+
+    let voicesRaw = null;
+    let textsRaw = null;
+
+    const spokenJsonM = pagePayload.match(/"spokenLanguages"\s*:\s*\[([^\]]+)\]/i);
+    const screenJsonM = pagePayload.match(/"screenLanguages"\s*:\s*\[([^\]]+)\]/i);
+    if (spokenJsonM) voicesRaw = spokenJsonM[1].replace(/"/g, "");
+    if (screenJsonM) textsRaw = screenJsonM[1].replace(/"/g, "");
+
+    const plain = pagePayload.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+    if (!voicesRaw) {
+      const vm = plain.match(
+        /(?:Voz|Audio|Voces)\s*:\s*([^.|\n]+?)(?=\s+(?:Idiomas\s+de\s+pantalla|Subt[ií]tulos|Texto|Aviso|Privacidad)|$)/i,
+      );
+      if (vm && vm[1] && vm[1].length <= 240) voicesRaw = vm[1].trim();
+    }
+    if (!textsRaw) {
+      const tm = plain.match(
+        /(?:Idiomas\s+de\s+pantalla|Subt[ií]tulos(?:\s+y\s+texto)?)\s*:\s*([^.|\n]+?)(?=\s+(?:Voz|Audio|Para\s+jugar|Aviso|Privacidad)|$)/i,
+      );
+      if (tm && tm[1] && tm[1].length <= 280) textsRaw = tm[1].trim();
+    }
+
+    const voicesLanguages = voicesRaw ? unifyLanguagesDisplay(voicesRaw, { isVoices: true }) : null;
+    const textLanguages = textsRaw ? unifyLanguagesDisplay(textsRaw, { isVoices: false }) : null;
+    if (voicesLanguages || textLanguages) {
+      return { voicesLanguages, textLanguages };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allowAi = !getManualAiOnlyMode() } = {}) {
   const needPlatform = isMissingField(baseGame?.platform);
   const needDeveloper = isMissingField(baseGame?.developer);
   const needPublisher = isMissingField(baseGame?.publisher);
   const needRelease = isMissingField(baseGame?.release);
+  const needVoices = isMissingField(baseGame?.voices_languages);
+  const needText = isMissingField(baseGame?.text_languages);
 
-  if (!needPlatform && !needDeveloper && !needPublisher && !needRelease) {
+  if (!needPlatform && !needDeveloper && !needPublisher && !needRelease && !needVoices && !needText) {
     return {};
   }
 
@@ -2210,8 +2404,8 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
   const rawTitle = baseGame?.title || "";
   const targetYear = extractYear(rawTitle) || extractYear(baseGame?.release || "");
 
-  // 1) Consultar entidad completa de Wikidata si hay QID (plataformas P400, estudio P178, editora P123, fecha P577)
   let isConfirmedUnreleasedNoDate = false;
+  let pcgwSlugHint = "";
 
   if (wdInfo?.qid) {
     try {
@@ -2222,6 +2416,7 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
       const ent = entRes?.entities?.[wdInfo.qid];
 
       if (ent) {
+        pcgwSlugHint = claimFirstString(ent, "P6337") || "";
         const desc = `${ent?.descriptions?.en?.value || ""} ${ent?.descriptions?.es?.value || ""}`.toLowerCase();
         const wdDateStr = formatWikidataClaimDateEs(ent);
         if (!wdDateStr && /upcoming|unreleased|pr[óo]ximo|futuro|en\s+desarrollo/.test(desc)) {
@@ -2259,27 +2454,33 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
         }
       }
     } catch {
-      // continuar con Steam / Wikipedia
+      // continuar con Steam / PCGamingWiki / Wikipedia
     }
   }
 
-  // 2) Consultar Steam Store verificado si aún falta algún campo
   if (
     (needPlatform && !patch.platform) ||
     (needDeveloper && !patch.developer) ||
     (needPublisher && !patch.publisher) ||
-    (needRelease && !patch.release)
+    (needRelease && !patch.release) ||
+    (needVoices && !patch.voices_languages) ||
+    (needText && !patch.text_languages)
   ) {
     const steam = await findVerifiedSteamGame(rawTitle, targetYear);
     if (steam) {
       if (needPlatform && !patch.platform && steam.platforms) patch.platform = steam.platforms;
       if (needDeveloper && !patch.developer && steam.developers) patch.developer = steam.developers;
       if (needPublisher && !patch.publisher && steam.publishers) patch.publisher = steam.publishers;
+      if (needVoices && !patch.voices_languages && steam.voicesLanguages) {
+        patch.voices_languages = steam.voicesLanguages;
+      }
+      if (needText && !patch.text_languages && steam.textLanguages) {
+        patch.text_languages = steam.textLanguages;
+      }
 
       if (needRelease && !patch.release) {
         const rDate = (steam.releaseDate || "").trim();
         if (steam.comingSoon && (!rDate || UNRELEASED_TBA_RE.test(rDate))) {
-          // Juego aún no lanzado y sin fecha anunciada: no inventar fecha
           isConfirmedUnreleasedNoDate = true;
         } else if (rDate && !UNRELEASED_TBA_RE.test(rDate)) {
           patch.release = rDate;
@@ -2288,7 +2489,31 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
     }
   }
 
-  // 3) Consultar Infobox de Wikipedia ES / EN si todavía falta alguno (ideal para exclusivos de consola)
+  if ((needVoices && !patch.voices_languages) || (needText && !patch.text_languages)) {
+    const engHint = wdInfo?.englishTitle || baseGame?.english_title || "";
+    const pcgwLangs = await fetchPcGamingWikiLanguages(rawTitle, pcgwSlugHint, engHint);
+    if (pcgwLangs) {
+      if (needVoices && !patch.voices_languages && pcgwLangs.voicesLanguages) {
+        patch.voices_languages = pcgwLangs.voicesLanguages;
+      }
+      if (needText && !patch.text_languages && pcgwLangs.textLanguages) {
+        patch.text_languages = pcgwLangs.textLanguages;
+      }
+    }
+
+    if ((needVoices && !patch.voices_languages) || (needText && !patch.text_languages)) {
+      const psLangs = await fetchPlayStationStoreEsLanguages(rawTitle, engHint);
+      if (psLangs) {
+        if (needVoices && !patch.voices_languages && psLangs.voicesLanguages) {
+          patch.voices_languages = psLangs.voicesLanguages;
+        }
+        if (needText && !patch.text_languages && psLangs.textLanguages) {
+          patch.text_languages = psLangs.textLanguages;
+        }
+      }
+    }
+  }
+
   if (
     (needPlatform && !patch.platform) ||
     (needDeveloper && !patch.developer) ||
@@ -2320,7 +2545,9 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
     ((needPlatform && !patch.platform) ||
       (needDeveloper && !patch.developer) ||
       (needPublisher && !patch.publisher) ||
-      (needRelease && !patch.release && !isConfirmedUnreleasedNoDate))
+      (needRelease && !patch.release && !isConfirmedUnreleasedNoDate) ||
+      (needVoices && !patch.voices_languages) ||
+      (needText && !patch.text_languages))
   ) {
     const aiFields = await fetchMissingMetadataViaGeminiAi(rawTitle);
     if (aiFields) {
@@ -2336,6 +2563,14 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
         !UNRELEASED_TBA_RE.test(String(aiFields.release))
       ) {
         patch.release = String(aiFields.release).trim();
+      }
+      if (needVoices && !patch.voices_languages && (aiFields.voices_languages || aiFields.voices)) {
+        const vUnif = unifyLanguagesDisplay(aiFields.voices_languages || aiFields.voices, { isVoices: true });
+        if (vUnif) patch.voices_languages = vUnif;
+      }
+      if (needText && !patch.text_languages && (aiFields.text_languages || aiFields.text)) {
+        const tUnif = unifyLanguagesDisplay(aiFields.text_languages || aiFields.text, { isVoices: false });
+        if (tUnif) patch.text_languages = tUnif;
       }
       if (aiFields.englishTitle && !baseGame?.english_title) {
         patch.english_title = String(aiFields.englishTitle).trim();

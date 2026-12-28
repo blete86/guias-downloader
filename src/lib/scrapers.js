@@ -353,6 +353,8 @@ export function parseGamePage(html, url) {
     developer: labels.desarrollador || null,
     publisher: labels.distribuidor || null,
     release: labels.lanzamiento || null,
+    voices_languages: labels.voces || labels["idioma voces"] || labels.doblaje || null,
+    text_languages: labels.texto || labels.textos || labels["idioma textos"] || labels.subtitulos || labels.idioma || null,
     banner,
     cover: `${base}/img/portada/${slug}.jpg`,
     sections,

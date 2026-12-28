@@ -289,3 +289,139 @@ export function unifyReleaseDateDisplay(rawRelease) {
 
   return orig;
 }
+
+const NO_VOICES_RE =
+  /^(?:sin\s+voces|sin\s+doblaje|sin\s+audio(?:\s+de\s+voz)?|no\s+tiene(?:\s+voces)?|ninguno|none|n\/a|no\s+voice(?:s|\s+acting)?|text\s+only|solo\s+texto)$/i;
+
+function mapSingleLanguageToken(rawToken = "") {
+  const clean = String(rawToken || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\*+/g, "")
+    .replace(/\((?:solo\s+texto|text\s+only|full\s+audio|audio\s+completo|interfaz|subt[ií]tulos)\)/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[,;:|\-–—]+|[,;:|\-–—]+$/g, "")
+    .trim();
+
+  if (!clean || clean === "--" || clean === "—") return null;
+  if (NO_VOICES_RE.test(clean)) return "__NO_VOICES__";
+
+  const low = clean
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+
+  if (
+    /(?:espanol|spanish|es\b).*(?:latino|hispanoam|latam|america\s+latina|latin\s+america|mexico|419)/i.test(low) ||
+    /^(?:es[-_]?(?:419|mx|ar|cl|co)|latam\s+spanish|latin\s+american\s+spanish)$/i.test(low)
+  ) {
+    return "Español (Latinoamérica)";
+  }
+  if (
+    /^(?:espanol(?:\s*(?:de|\-|\()\s*espana\)?)?|castellano|spanish(?:\s*(?:\-|\()\s*spain\)?)?|es[-_]?es|spa|es)$/i.test(
+      low,
+    ) ||
+    /(?:espanol|spanish).*(?:espana|spain|castellano)/i.test(low)
+  ) {
+    return "Español (España)";
+  }
+
+  if (/^(?:ingles|english|en(?:[-_][a-z]{2})?|eng)$/i.test(low)) return "Inglés";
+  if (/^(?:japones|japanese|ja(?:[-_][a-z]{2})?|jpn|jp)$/i.test(low)) return "Japonés";
+  if (/^(?:frances|french|fr(?:[-_][a-z]{2})?|fra|fre)$/i.test(low)) return "Francés";
+  if (/^(?:italiano|italian|it(?:[-_][a-z]{2})?|ita)$/i.test(low)) return "Italiano";
+  if (/^(?:aleman|german|de(?:[-_][a-z]{2})?|deu|ger)$/i.test(low)) return "Alemán";
+
+  if (/(?:portugues|portuguese).*(?:brasil|brazil)|^pt[-_]?br$/i.test(low)) return "Portugués (Brasil)";
+  if (/^(?:portugues(?:\s*(?:de|\-|\()\s*portugal\)?)?|portuguese(?:\s*(?:\-|\()\s*portugal\)?)?|pt(?:[-_]?pt)?|por)$/i.test(low)) {
+    return "Portugués";
+  }
+
+  if (/^(?:ruso|russian|ru(?:[-_][a-z]{2})?|rus)$/i.test(low)) return "Ruso";
+  if (/^(?:coreano|korean|ko(?:[-_][a-z]{2})?|kor|kr)$/i.test(low)) return "Coreano";
+
+  if (/(?:chino|chinese).*(?:simplificado|simplified)|^zh[-_]?(?:cn|hans)$/i.test(low)) return "Chino simplificado";
+  if (/(?:chino|chinese).*(?:tradicional|traditional)|^zh[-_]?(?:tw|hk|hant)$/i.test(low)) return "Chino tradicional";
+  if (/^(?:chino|chinese|zh|zho|chi)$/i.test(low)) return "Chino";
+
+  if (/^(?:polaco|polish|pl(?:[-_][a-z]{2})?|pol)$/i.test(low)) return "Polaco";
+  if (/^(?:arabe|arabic|ar(?:[-_][a-z]{2})?|ara)$/i.test(low)) return "Árabe";
+  if (/^(?:neerlandes|holandes|dutch|nl(?:[-_][a-z]{2})?|nld|dut)$/i.test(low)) return "Neerlandés";
+  if (/^(?:turco|turkish|tr(?:[-_][a-z]{2})?|tur)$/i.test(low)) return "Turco";
+  if (/^(?:checo|czech|cs|ces|cze)$/i.test(low)) return "Checo";
+  if (/^(?:hungaro|hungarian|hu|hun)$/i.test(low)) return "Húngaro";
+  if (/^(?:sueco|swedish|sv|swe)$/i.test(low)) return "Sueco";
+  if (/^(?:noruego|norwegian|no|nb|nn|nor)$/i.test(low)) return "Noruego";
+  if (/^(?:danes|danish|da|dan)$/i.test(low)) return "Danés";
+  if (/^(?:fines|finlandes|finnish|fi|fin)$/i.test(low)) return "Finés";
+  if (/^(?:griego|greek|el|ell|gre)$/i.test(low)) return "Griego";
+  if (/^(?:tailandes|thai|th|tha)$/i.test(low)) return "Tailandés";
+  if (/^(?:vietnamita|vietnamese|vi|vie)$/i.test(low)) return "Vietnamita";
+  if (/^(?:indonesio|indonesian|id|ind)$/i.test(low)) return "Indonesio";
+  if (/^(?:ucraniano|ukrainian|uk|ukr)$/i.test(low)) return "Ucraniano";
+  if (/^(?:catalan|catala|ca|cat)$/i.test(low)) return "Catalán";
+  if (/^(?:euskera|vasco|basque|eu|eus)$/i.test(low)) return "Euskera";
+  if (/^(?:gallego|galician|gl|glg)$/i.test(low)) return "Gallego";
+  if (/^(?:hindi|hi|hin)$/i.test(low)) return "Hindi";
+
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+export function unifyLanguagesDisplay(rawLangs, { isVoices = false } = {}) {
+  if (rawLangs === null || rawLangs === undefined) return null;
+
+  const rawList = Array.isArray(rawLangs)
+    ? rawLangs.map((x) => String(x || ""))
+    : [String(rawLangs)];
+
+  const joined = rawList.join(", ").trim();
+  if (!joined || joined === "--" || joined === "—") return null;
+
+  const withoutLegend = joined
+    .split(/<br\s*\/?>/i)[0]
+    .replace(/\*\s*idiomas\s+con\s+localizaci[oó]n\s+de\s+audio.*$/i, "")
+    .replace(/\*\s*languages\s+with\s+full\s+audio\s+support.*$/i, "")
+    .trim();
+
+  if (NO_VOICES_RE.test(withoutLegend)) {
+    return isVoices ? "Sin voces" : null;
+  }
+
+  const tokens = withoutLegend
+    .split(/,|;|\s+\|\s+|\s+\/\s+|\n+/)
+    .flatMap((chunk) => chunk.split(/\s+y\s+(?=[A-ZÁÉÍÓÚÑa-záéíóúñ]{3,})/i))
+    .map((t) => t.trim())
+    .filter(Boolean);
+
+  const seen = new Set();
+  const unified = [];
+  let sawNoVoices = false;
+
+  for (const tok of tokens) {
+    const mapped = mapSingleLanguageToken(tok);
+    if (!mapped) continue;
+    if (mapped === "__NO_VOICES__") {
+      sawNoVoices = true;
+      continue;
+    }
+    const key = mapped.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unified.push(mapped);
+    }
+  }
+
+  if (unified.length === 0) {
+    return sawNoVoices && isVoices ? "Sin voces" : null;
+  }
+
+  // Si tiene "Español (España)", ponerlo siempre como primera opción escrita
+  const spainIdx = unified.findIndex((l) => l === "Español (España)");
+  if (spainIdx > 0) {
+    const [spainItem] = unified.splice(spainIdx, 1);
+    unified.unshift(spainItem);
+  }
+
+  return unified.join(", ");
+}

@@ -589,6 +589,8 @@ async function buildBundledEliteguiasGame(bundleUrl, fallbackName = "") {
     developer: first.developer || parsedGames[1]?.developer || null,
     publisher: first.publisher || parsedGames[1]?.publisher || null,
     release: first.release || parsedGames[1]?.release || null,
+    voices_languages: first.voices_languages || parsedGames[1]?.voices_languages || null,
+    text_languages: first.text_languages || parsedGames[1]?.text_languages || null,
     banner: first.banner || parsedGames[1]?.banner || null,
     cover: null, // Forzar resolución de la carátula oficial del título conjunto ("I & II")
     cover_art: null,
@@ -662,6 +664,8 @@ export async function getGame(url, refresh = false, fallbackName = "") {
       if (jp.developer && previousCached.developer) baseGame.developer = previousCached.developer;
       if (jp.publisher && previousCached.publisher) baseGame.publisher = previousCached.publisher;
       if (jp.release && previousCached.release) baseGame.release = previousCached.release;
+      if (jp.voices_languages && previousCached.voices_languages) baseGame.voices_languages = previousCached.voices_languages;
+      if (jp.text_languages && previousCached.text_languages) baseGame.text_languages = previousCached.text_languages;
       if (jp.cover_art && (previousCached.custom_cover_art || previousCached.cover_art)) {
         baseGame.cover_art = previousCached.custom_cover_art || previousCached.cover_art;
         baseGame.custom_cover_art = previousCached.custom_cover_art || previousCached.cover_art;
@@ -692,6 +696,16 @@ export async function getGame(url, refresh = false, fallbackName = "") {
     }
     if (previousCached.english_title) {
       baseGame.english_title = previousCached.english_title;
+    }
+    if (previousCached.voices_languages && !baseGame.voices_languages) {
+      baseGame.voices_languages = previousCached.voices_languages;
+    }
+    if (previousCached.text_languages && !baseGame.text_languages) {
+      baseGame.text_languages = previousCached.text_languages;
+    }
+    if (previousCached.custom_screenshots && previousCached.screenshots?.length) {
+      baseGame.custom_screenshots = true;
+      baseGame.screenshots = previousCached.screenshots;
     }
     if (previousCached.attempted_sections && !refresh) {
       baseGame.attempted_sections = previousCached.attempted_sections;
@@ -767,7 +781,9 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
       isJsonLockedField("platform", Boolean(current.platform)) &&
       isJsonLockedField("developer", Boolean(current.developer)) &&
       isJsonLockedField("publisher", Boolean(current.publisher)) &&
-      isJsonLockedField("release", Boolean(current.release))
+      isJsonLockedField("release", Boolean(current.release)) &&
+      isJsonLockedField("voices_languages", Boolean(current.voices_languages)) &&
+      isJsonLockedField("text_languages", Boolean(current.text_languages))
     ) {
       return false;
     }
@@ -789,7 +805,14 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
   const runVideo = shouldRunSection("video", Boolean(current.youtube_embed));
   const runMetadata = shouldRunSection(
     "metadata",
-    Boolean(current.platform && current.developer && current.publisher && current.release),
+    Boolean(
+      current.platform &&
+        current.developer &&
+        current.publisher &&
+        current.release &&
+        current.voices_languages &&
+        current.text_languages,
+    ),
   );
   const runScreenshots = shouldRunSection("screenshots", (current.screenshots?.length || 0) >= 9);
   const runCover = shouldRunSection("cover", Boolean(current.custom_cover_art || current.cover_art));
@@ -812,6 +835,8 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
     if (isJsonLockedField("developer", Boolean(current.developer))) delete safePatch.developer;
     if (isJsonLockedField("publisher", Boolean(current.publisher))) delete safePatch.publisher;
     if (isJsonLockedField("release", Boolean(current.release))) delete safePatch.release;
+    if (isJsonLockedField("voices_languages", Boolean(current.voices_languages))) delete safePatch.voices_languages;
+    if (isJsonLockedField("text_languages", Boolean(current.text_languages))) delete safePatch.text_languages;
     if (isJsonLockedField("cover_art", Boolean(current.custom_cover_art || current.cover_art))) {
       delete safePatch.cover_art;
       delete safePatch.custom_cover_art;
@@ -859,7 +884,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
             runMetadata
               ? resolveMissingGameMetadata(
                   bypassJsonProtection && isExplicitManual
-                    ? { ...current, platform: "", developer: "", publisher: "", release: "" }
+                    ? { ...current, platform: "", developer: "", publisher: "", release: "", voices_languages: "", text_languages: "" }
                     : current,
                   wdInfo,
                   {
@@ -2239,6 +2264,67 @@ export async function applyCustomCoverArt(game, coverUrl) {
     };
   }
   return persistUpdatedGameEverywhere(updated);
+}
+
+export async function applyCustomScreenshots(game, nextScreenshots) {
+  if (!game?.url) throw new Error("Juego no válido");
+  if (game.ficha_locked) throw new Error("La ficha está bloqueada con el candado.");
+
+  if (nextScreenshots === null) {
+    // Restaurar capturas automáticas
+    const wdInfo = await resolveWikidataGameIds(game.title, game.release || "");
+    const autoShots = await resolveGameplayScreenshots(game, wdInfo, 9);
+    const nextProtected = { ...(game.json_protected_fields || {}) };
+    delete nextProtected.screenshots;
+    const updated = {
+      ...game,
+      screenshots: Array.isArray(autoShots) ? autoShots.slice(0, 9) : [],
+      custom_screenshots: false,
+      json_protected_fields: nextProtected,
+      cached_at: new Date().toISOString(),
+      updated_ts: Date.now(),
+    };
+    return persistUpdatedGameEverywhere(updated);
+  }
+
+  const cleaned = [];
+  const seen = new Set();
+  for (const item of Array.isArray(nextScreenshots) ? nextScreenshots : []) {
+    const s = String(item || "").trim();
+    if (!s || (!/^https?:\/\//i.test(s) && !s.startsWith("data:image/"))) continue;
+    if (seen.has(s)) continue;
+    seen.add(s);
+    cleaned.push(s);
+    if (cleaned.length >= 9) break;
+  }
+
+  const updated = {
+    ...game,
+    screenshots: cleaned,
+    custom_screenshots: true,
+    json_protected_fields: {
+      ...(game.json_protected_fields || {}),
+      screenshots: cleaned.length > 0,
+    },
+    cached_at: new Date().toISOString(),
+    updated_ts: Date.now(),
+  };
+  return persistUpdatedGameEverywhere(updated);
+}
+
+export async function fetchGameplayScreenshotCandidates(game, maxCount = 18) {
+  if (!game?.title) return [];
+  const wdInfo = await resolveWikidataGameIds(game.title, game.release || "").catch(() => null);
+  const found = await resolveGameplayScreenshots(game, wdInfo, maxCount).catch(() => []);
+  const combined = [];
+  const seen = new Set();
+  for (const u of [...(game.screenshots || []), ...(found || [])]) {
+    const s = String(u || "").trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    combined.push(s);
+  }
+  return combined.slice(0, maxCount);
 }
 
 

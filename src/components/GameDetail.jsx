@@ -14,6 +14,7 @@ import {
   Globe,
   Heart,
   ImagePlus,
+  Languages,
   Loader2,
   Lock,
   LockOpen,
@@ -30,6 +31,8 @@ import {
   applyCustomGameTitle,
   applyCustomHltb,
   applyCustomMetacritic,
+  applyCustomScreenshots,
+  fetchGameplayScreenshotCandidates,
   detectPlayStationPlatform,
   enrichGameExtras,
   getFavorite,
@@ -534,12 +537,32 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     const jp = game.json_protected_fields || {};
     const isLegacyFull = Boolean(game.manual_json_override && Object.keys(jp).length === 0);
     const sectionLabels = {
+      metadata: "Ficha Técnica e Idiomas",
       screenshots: "Imágenes Gameplay",
       video: "Vídeo Gameplay de YouTube",
       scores: "Metacritic y Duración HowLongToBeat",
     };
+    const allSixMetaJsonLocked =
+      Boolean(
+        jp.platform &&
+          jp.developer &&
+          jp.publisher &&
+          jp.release &&
+          jp.voices_languages &&
+          jp.text_languages,
+      ) ||
+      (isLegacyFull &&
+        Boolean(
+          game.platform &&
+            game.developer &&
+            game.publisher &&
+            game.release &&
+            game.voices_languages &&
+            game.text_languages,
+        ));
     const isSectionJsonProtected =
-      (sectionKey === "screenshots" && Boolean(jp.screenshots || (isLegacyFull && game.screenshots?.length))) ||
+      (sectionKey === "metadata" && allSixMetaJsonLocked) ||
+      (sectionKey === "screenshots" && Boolean(jp.screenshots || game.custom_screenshots || (isLegacyFull && game.screenshots?.length))) ||
       (sectionKey === "video" && Boolean(jp.youtube_embed || (isLegacyFull && game.youtube_embed))) ||
       (sectionKey === "scores" && Boolean((jp.metacritic_score || jp.hltb) || (isLegacyFull && (game.metacritic_score != null || game.hltb))));
 
@@ -668,8 +691,21 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const jpFields = game.json_protected_fields || {};
   const isLegacyFullJson = Boolean(game.manual_json_override && Object.keys(jpFields).length === 0);
   const isMetaJsonLocked =
-    (jpFields.platform && jpFields.developer && jpFields.publisher && jpFields.release) ||
-    (isLegacyFullJson && Boolean(game.platform && game.developer && game.publisher && game.release));
+    (jpFields.platform &&
+      jpFields.developer &&
+      jpFields.publisher &&
+      jpFields.release &&
+      jpFields.voices_languages &&
+      jpFields.text_languages) ||
+    (isLegacyFullJson &&
+      Boolean(
+        game.platform &&
+          game.developer &&
+          game.publisher &&
+          game.release &&
+          game.voices_languages &&
+          game.text_languages,
+      ));
   const isVideoJsonLocked = Boolean(jpFields.youtube_embed || (isLegacyFullJson && game.youtube_embed));
   const isShotsJsonLocked = Boolean(jpFields.screenshots || (isLegacyFullJson && game.screenshots?.length));
 
@@ -869,6 +905,18 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                         <p className="px-2.5 py-1.5 text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
                           Reintento manual por apartado
                         </p>
+                        <button
+                          type="button"
+                          data-testid="refresh-menu-metadata-0ai-btn"
+                          onClick={() => handleSelectiveSectionRefresh("metadata", { manualAi: false })}
+                          className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-200 transition-colors"
+                        >
+                          <span className="flex items-center gap-2">
+                            <Languages className="h-3.5 w-3.5 text-cyan-400" />
+                            Solo Ficha Técnica e Idiomas
+                          </span>
+                          <span className="text-[10px] font-mono2 text-emerald-400">0 IA</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleSelectiveSectionRefresh("screenshots")}
@@ -1152,6 +1200,18 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           loading={extrasBusy}
           refreshingSection={sectionBusy === "screenshots"}
           onManualRefresh={isFichaLocked ? null : () => handleSelectiveSectionRefresh("screenshots")}
+          onUpdateScreenshots={
+            isFichaLocked
+              ? null
+              : async (nextShots) => {
+                  const updated = await applyCustomScreenshots(game, nextShots);
+                  qc.setQueryData(["game", picked.url], updated);
+                  return updated;
+                }
+          }
+          onFetchCandidateScreenshots={
+            isFichaLocked ? null : () => fetchGameplayScreenshotCandidates(game, 18)
+          }
         />
       </div>
 

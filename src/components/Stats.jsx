@@ -6,15 +6,17 @@ import {
   Edit3,
   ExternalLink,
   Hash,
+  Languages,
   Loader2,
   Monitor,
   RotateCcw,
   Search,
   Star,
   Type,
+  Volume2,
   X,
 } from "lucide-react";
-import { cn, unifyPlatformDisplay, unifyReleaseDateDisplay } from "../lib/utils";
+import { cn, unifyLanguagesDisplay, unifyPlatformDisplay, unifyReleaseDateDisplay } from "../lib/utils";
 
 const HLTB_URL_PREFIX = "https://howlongtobeat.com/game/";
 
@@ -51,7 +53,13 @@ export function GeminiStarGlyph({ className = "h-3.5 w-3.5" }) {
 }
 
 export function InfoPanel({ game, loading = false, refreshingMetadata = false, onManualCompleteAi = null }) {
-  const hasMissingField = !game.platform || !game.developer || !game.publisher || !game.release;
+  const hasMissingField =
+    !game.platform ||
+    !game.developer ||
+    !game.publisher ||
+    !game.release ||
+    !game.voices_languages ||
+    !game.text_languages;
   const busy = loading || refreshingMetadata;
 
   return (
@@ -61,6 +69,18 @@ export function InfoPanel({ game, loading = false, refreshingMetadata = false, o
         <InfoItem icon={Code2} label="Desarrollador" value={game.developer} loading={busy} />
         <InfoItem icon={Building2} label="Distribuidor" value={game.publisher} loading={busy} />
         <InfoItem icon={Calendar} label="Lanzamiento" value={unifyReleaseDateDisplay(game.release)} loading={refreshingMetadata} />
+        <InfoItem
+          icon={Volume2}
+          label="Voces"
+          value={unifyLanguagesDisplay(game.voices_languages, { isVoices: true })}
+          loading={busy}
+        />
+        <InfoItem
+          icon={Languages}
+          label="Texto"
+          value={unifyLanguagesDisplay(game.text_languages, { isVoices: false })}
+          loading={busy}
+        />
       </div>
 
       {hasMissingField && onManualCompleteAi && !loading && (

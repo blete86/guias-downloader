@@ -1,4 +1,4 @@
-import { unifyPlatformDisplay, unifyReleaseDateDisplay } from "./utils";
+import { unifyLanguagesDisplay, unifyPlatformDisplay, unifyReleaseDateDisplay } from "./utils";
 const SYNC_TOMBSTONES_KEY = "guias_sync_tombstones_v2";
 const LEGACY_TOMBSTONES_KEY = "guias_sync_tombstones_v1";
 
@@ -300,12 +300,20 @@ export async function saveCachedGame(game) {
   clearTombstone("games", game.url);
   const unifiedPlatform = game.platform ? unifyPlatformDisplay(game.platform) : game.platform;
   const unifiedRelease = game.release ? unifyReleaseDateDisplay(game.release) : game.release;
+  const unifiedVoices = game.voices_languages
+    ? unifyLanguagesDisplay(game.voices_languages, { isVoices: true })
+    : game.voices_languages;
+  const unifiedText = game.text_languages
+    ? unifyLanguagesDisplay(game.text_languages, { isVoices: false })
+    : game.text_languages;
   const db = await openDb();
   const tx = db.transaction("games", "readwrite");
   tx.objectStore("games").put({
     ...game,
     ...(unifiedPlatform !== undefined ? { platform: unifiedPlatform } : {}),
     ...(unifiedRelease !== undefined ? { release: unifiedRelease } : {}),
+    ...(unifiedVoices !== undefined ? { voices_languages: unifiedVoices } : {}),
+    ...(unifiedText !== undefined ? { text_languages: unifiedText } : {}),
     updated_ts: game.updated_ts || Date.now(),
   });
   await txDone(tx);
@@ -1158,6 +1166,8 @@ export async function clearCacheStores({
           developer: g.developer || null,
           publisher: g.publisher || null,
           release: g.release || null,
+          voices_languages: g.voices_languages || null,
+          text_languages: g.text_languages || null,
           is_catalog_only: Boolean(g.is_catalog_only),
           sections: g.sections || [],
           hltb_id: g.hltb_id || g.hltb?.hltbId || null,

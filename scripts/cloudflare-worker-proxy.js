@@ -1,5 +1,5 @@
 /**
- * Guías Downloader — Cloudflare Worker Unificado v8:
+ * Guías Downloader — Cloudflare Worker Unificado v9:
  *   1. Proxy CORS de alta velocidad con Referer inteligente y soporte es-ES.
  *   2. Agregador Rápido de Trofeos en Español (?trophies_fast=1&q=...):
  *      sondea en paralelo directo LaPS4 (/trofeos/<slug>-ps5|-ps4/), GamerBase (/guias/...),
@@ -71,6 +71,46 @@ async function fetchWithEdgeTimeout(url, options = {}, timeoutMs = 6000) {
   }
 }
 
+async function copyVaultChunksToBackup(kv, existingRaw) {
+  if (!existingRaw) return;
+  await kv.put(VAULT_BACKUP_KEY, existingRaw);
+  try {
+    const prevObj = JSON.parse(existingRaw);
+    const prevChunks = Number(prevObj?.ctChunkCount) || 0;
+    const prevUploadId = prevObj?.chunkUploadId || "legacy";
+    if (prevChunks > 0 && prevChunks <= 32) {
+      await Promise.all(
+        Array.from({ length: prevChunks }, async (_, idx) => {
+          const partVal = await kv.get(`${VAULT_PRIMARY_KEY}_chunk_${prevUploadId}_${idx}`);
+          if (partVal) {
+            await kv.put(`${VAULT_BACKUP_KEY}_chunk_${idx}`, partVal);
+          }
+        }),
+      );
+    }
+  } catch {
+    // ignore backup chunk error
+  }
+}
+
+async function cleanupOldPrimaryChunks(kv, oldRaw, keepUploadId = "") {
+  if (!oldRaw) return;
+  try {
+    const oldObj = JSON.parse(oldRaw);
+    const oldChunks = Number(oldObj?.ctChunkCount) || 0;
+    const oldUploadId = oldObj?.chunkUploadId || "";
+    if (oldChunks > 0 && oldUploadId && oldUploadId !== keepUploadId && oldChunks <= 32) {
+      await Promise.all(
+        Array.from({ length: oldChunks }, (_, idx) =>
+          kv.delete(`${VAULT_PRIMARY_KEY}_chunk_${oldUploadId}_${idx}`),
+        ),
+      );
+    }
+  } catch {
+    // ignore cleanup error
+  }
+}
+
 async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
   const kv = getVaultKv(env);
   if (!kv) {
@@ -118,16 +158,59 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
   }
 
   const usePrevBackup = reqUrl.searchParams.get("backup") === "1";
+  const partParam = reqUrl.searchParams.get("part");
+  const uploadIdParam = (reqUrl.searchParams.get("uid") || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40);
   const targetKey = usePrevBackup ? VAULT_BACKUP_KEY : VAULT_PRIMARY_KEY;
+
+  // Lectura / escritura de fragmentos individuales (Chunking multi-bloque > 25 MB en Cloudflare KV)
+  if (partParam !== null && /^\d{1,2}$/.test(partParam)) {
+    const partIdx = Number(partParam);
+    if (partIdx < 0 || partIdx >= 32) {
+      return jsonResponse({ ok: false, error: "Índice de fragmento fuera de rango (máx. 32 bloques)." }, 400, corsHeaders);
+    }
+
+    if (request.method === "GET") {
+      const chunkKey = usePrevBackup
+        ? `${VAULT_BACKUP_KEY}_chunk_${partIdx}`
+        : `${VAULT_PRIMARY_KEY}_chunk_${uploadIdParam || "default"}_${partIdx}`;
+      const chunkStr = await kv.get(chunkKey);
+      if (!chunkStr) {
+        return jsonResponse({ ok: false, error: `Fragmento #${partIdx} no encontrado en KV.` }, 404, corsHeaders);
+      }
+      return jsonResponse({ ok: true, part: partIdx, chunk: chunkStr }, 200, corsHeaders);
+    }
+
+    if (request.method === "PUT" || request.method === "POST") {
+      if (!uploadIdParam) {
+        return jsonResponse({ ok: false, error: "Falta identificador uid para el fragmento cifrado." }, 400, corsHeaders);
+      }
+      const rawBody = await request.text();
+      if (!rawBody || rawBody.length > 22 * 1024 * 1024) {
+        return jsonResponse({ ok: false, error: "Tamaño de fragmento inválido (máx. 22 MB por bloque)." }, 413, corsHeaders);
+      }
+      let chunkPayload;
+      try {
+        chunkPayload = JSON.parse(rawBody);
+      } catch {
+        return jsonResponse({ ok: false, error: "JSON de fragmento inválido." }, 400, corsHeaders);
+      }
+      if (!chunkPayload || typeof chunkPayload.chunk !== "string" || !chunkPayload.chunk.length) {
+        return jsonResponse({ ok: false, error: "Fragmento cifrado vacío." }, 400, corsHeaders);
+      }
+      const chunkKey = `${VAULT_PRIMARY_KEY}_chunk_${uploadIdParam}_${partIdx}`;
+      await kv.put(chunkKey, chunkPayload.chunk);
+      return jsonResponse({ ok: true, part: partIdx, uid: uploadIdParam, storedBytes: chunkPayload.chunk.length }, 200, corsHeaders);
+    }
+  }
 
   if (request.method === "GET") {
     const rawEnvelope = await kv.get(targetKey);
     if (!rawEnvelope) {
-      return jsonResponse({ ok: true, empty: true, envelope: null }, 200, corsHeaders);
+      return jsonResponse({ ok: true, empty: true, envelope: null, chunkingSupported: true }, 200, corsHeaders);
     }
     try {
       const parsed = JSON.parse(rawEnvelope);
-      return jsonResponse({ ok: true, empty: false, envelope: parsed }, 200, corsHeaders);
+      return jsonResponse({ ok: true, empty: false, envelope: parsed, chunkingSupported: true }, 200, corsHeaders);
     } catch {
       return jsonResponse({ ok: false, error: "El paquete almacenado en KV está corrupto." }, 500, corsHeaders);
     }
@@ -142,7 +225,7 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
     }
 
     if (!bodyText || bodyText.length > 24 * 1024 * 1024) {
-      return jsonResponse({ ok: false, error: "Tamaño de paquete inválido (máximo 24 MB)." }, 413, corsHeaders);
+      return jsonResponse({ ok: false, error: "Tamaño de paquete directo superado (actualiza o usa subida fragmentada)." }, 413, corsHeaders);
     }
 
     let parsed;
@@ -152,7 +235,16 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
       return jsonResponse({ ok: false, error: "Formato JSON inválido." }, 400, corsHeaders);
     }
 
-    if (!parsed || parsed.alg !== "AES-256-GCM" || !parsed.ct || !parsed.iv || !parsed.salt) {
+    const isChunkedManifest =
+      parsed &&
+      parsed.alg === "AES-256-GCM" &&
+      Number(parsed.ctChunkCount) > 0 &&
+      parsed.chunkUploadId &&
+      parsed.iv &&
+      parsed.salt;
+    const isSingleEnvelope = parsed && parsed.alg === "AES-256-GCM" && parsed.ct && parsed.iv && parsed.salt;
+
+    if (!isChunkedManifest && !isSingleEnvelope) {
       return jsonResponse(
         {
           ok: false,
@@ -165,7 +257,7 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
 
     const existing = await kv.get(VAULT_PRIMARY_KEY);
     if (existing) {
-      await kv.put(VAULT_BACKUP_KEY, existing);
+      await copyVaultChunksToBackup(kv, existing);
     }
 
     const savedAt = new Date().toISOString();
@@ -177,10 +269,15 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
       }),
     );
 
+    if (existing) {
+      await cleanupOldPrimaryChunks(kv, existing, isChunkedManifest ? parsed.chunkUploadId : "");
+    }
+
     return jsonResponse(
       {
         ok: true,
         savedAt,
+        chunked: Boolean(isChunkedManifest),
         hadPreviousBackup: Boolean(existing),
       },
       200,
@@ -189,6 +286,8 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
   }
 
   if (request.method === "DELETE") {
+    const existing = await kv.get(VAULT_PRIMARY_KEY);
+    if (existing) await cleanupOldPrimaryChunks(kv, existing, "");
     await kv.delete(VAULT_PRIMARY_KEY);
     if (reqUrl.searchParams.get("all") === "1") {
       await kv.delete(VAULT_BACKUP_KEY);
@@ -199,7 +298,7 @@ async function handleEncryptedVault(request, reqUrl, env, corsHeaders) {
   return jsonResponse({ ok: false, error: "Método HTTP no soportado." }, 405, corsHeaders);
 }
 
-const HLTB_CLIENT_UA = "GuiasDownloader/1.63 (Mozilla/5.0 compatible; MetadataResolver)";
+const HLTB_CLIENT_UA = "GuiasDownloader/1.64 (Mozilla/5.0 compatible; MetadataResolver)";
 let cachedHltbSession = null;
 
 function hltbSecToHours(sec) {
@@ -760,7 +859,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v8",
+          service: "guias-downloader-worker-vault-v9", chunkingSupported: true,
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           timestamp: new Date().toISOString(),
@@ -798,7 +897,7 @@ export default {
       return jsonResponse(
         {
           ok: true,
-          service: "guias-downloader-worker-vault-v8",
+          service: "guias-downloader-worker-vault-v9", chunkingSupported: true,
           kvBound: Boolean(kv),
           secretConfigured: Boolean(env && env.SYNC_SECRET && String(env.SYNC_SECRET).trim().length >= 6),
           usage: "?url=https://... | ?trophies_fast=1&q=... | ?hltb=... | ?hltb_id=... | ?ping=1 | ?vault=1",

@@ -425,3 +425,42 @@ export function unifyLanguagesDisplay(rawLangs, { isVoices = false } = {}) {
 
   return unified.join(", ");
 }
+
+const NINTENDO_PLATFORM_RE =
+  /\b(?:nintendo|switch(?:\s*2)?|wii(?:\s*u)?|3ds|new\s+3ds|2ds|gamecube|game\s*boy(?:\s+advance|\s+color)?|\bgba\b|\bgbc\b|\bnds\b|\bds\b|\bn64\b|\bsnes\b|super\s+nintendo|\bnes\b|famicom)\b/i;
+
+const NON_NINTENDO_PLATFORM_RE =
+  /\b(?:playstation|\bps[1-5]\b|\bpsp\b|\bps\s*vita\b|\bps\s*vr2?\b|xbox|\bpc\b|windows|steam|macos|\bmac\b|linux|\bios\b|iphone|ipad|android|stadia|dreamcast|mega\s*drive|genesis|saturn)\b/i;
+
+const NINTENDO_EXCLUSIVE_FRANCHISE_FALLBACK_RE =
+  /\b(?:the\s+legend\s+of\s+zelda|\bzelda\s*:|super\s+mario|mario\s+kart|mario\s+party|mario\s+&\s+luigi|paper\s+mario|luigi'?s\s+mansion|princess\s+peach|donkey\s+kong|metroid|xenoblade\s+chronicles|fire\s+emblem|splatoon|pikmin|animal\s+crossing|kirby|bayonetta\s+[23]|astral\s+chain|advance\s+wars|wario\s*ware|warioland|f-zero|star\s+fox|kid\s+icarus|yoshi'?s|ring\s+fit\s+adventure|arms\b|pokemon\s+(?:escarlata|purpura|scarlet|violet|leyendas|legends|espada|escudo|sword|shield|diamante|perla|lets\s+go|arceus|z-a|sol|luna|ultrasol|ultraluna|x\b|y\b|rubi|zafiro|blanco|negro|platino|oro|plata|rojo|azul|amarillo))\b/i;
+
+export function hasNintendoPlatform(rawPlatform = "") {
+  const clean = normalize(String(rawPlatform || ""));
+  if (!clean) return false;
+  return NINTENDO_PLATFORM_RE.test(clean);
+}
+
+/**
+ * Devuelve true cuando un juego pertenece exclusivamente a consolas de Nintendo
+ * (Switch, Switch 2, Wii U, 3DS, etc.) y NO sale en PlayStation, Xbox, PC ni móviles.
+ */
+export function isNintendoExclusiveGame(gameOrItem) {
+  if (!gameOrItem) return false;
+  const rawPlat = String(gameOrItem.platform || "").trim();
+  if (rawPlat && rawPlat !== "--" && rawPlat !== "—") {
+    const cleanPlat = normalize(rawPlat);
+    const hasNint = NINTENDO_PLATFORM_RE.test(cleanPlat);
+    const hasOther = NON_NINTENDO_PLATFORM_RE.test(cleanPlat);
+    if (hasNint && !hasOther) return true;
+    if (hasOther) return false;
+  }
+
+  // Respaldo solo cuando aún no se ha cargado el campo platform: detectar sagas exclusivas de consola Nintendo
+  const rawTitle = normalize(String(gameOrItem.title || gameOrItem.name || ""));
+  if (!rawTitle) return false;
+  if (/\b(?:pokemon\s+go|pokemon\s+unite|pokemon\s+masters|super\s+mario\s+run|mario\s+kart\s+tour|fire\s+emblem\s+heroes|animal\s+crossing\s+pocket\s+camp)\b/i.test(rawTitle)) {
+    return false;
+  }
+  return NINTENDO_EXCLUSIVE_FRANCHISE_FALLBACK_RE.test(rawTitle);
+}

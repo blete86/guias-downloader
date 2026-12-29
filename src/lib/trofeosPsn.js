@@ -20,7 +20,7 @@ import {
   hasGeminiApiKey,
 } from "./geminiAi";
 import { ELITEGUIAS_BASE, parseHtml } from "./scrapers";
-import { extractNumeralTokens, normalize, tokenizeGameTitle } from "./utils";
+import { extractNumeralTokens, isNintendoExclusiveGame, normalize, tokenizeGameTitle } from "./utils";
 
 export function detectPlayStationPlatform(platformText = "") {
   const norm = normalize(platformText);
@@ -32,6 +32,7 @@ export function detectPlayStationPlatform(platformText = "") {
 
 export function shouldCheckTrophiesForGame(game) {
   if (!game) return false;
+  if (isNintendoExclusiveGame(game)) return false;
   if (detectPlayStationPlatform(game.platform || "")) return true;
 
   const hasTrophySectionInGuide = (game.sections || []).some(

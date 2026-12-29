@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  BookOpen,
   CheckCircle2,
   Circle,
   Download,
@@ -9,12 +10,14 @@ import {
   Globe,
   Loader2,
   Play,
+  Search,
   Video,
+  X,
 } from "lucide-react";
 import { Checkbox } from "./ui/checkbox";
 import { apiErrorMessage, fetchPdfBlob, triggerDownload } from "../lib/api";
 import { notifyAppEvent } from "../lib/appLogger";
-import { cn } from "../lib/utils";
+import { cn, normalize } from "../lib/utils";
 
 function SectionRow({
   item,
@@ -22,6 +25,7 @@ function SectionRow({
   gameUrl,
   checked,
   completed,
+  bookmark = null,
   onToggle,
   onToggleCompleted,
   onView,
@@ -121,11 +125,22 @@ function SectionRow({
           <p className={cn("truncate text-sm font-medium", completed ? "line-through text-slate-400" : "text-slate-200")}>
             {item.filename}
           </p>
-          {(completed || isVideo || isExternalWeb) && (
+          {(completed || isVideo || isExternalWeb || (!completed && bookmark && (bookmark.page > 1 || (bookmark.ratio || 0) >= 0.08))) && (
             <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
               {completed && (
                 <span className="shrink-0 rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-cyan-300">
                   Completado
+                </span>
+              )}
+              {!completed && bookmark && (bookmark.page > 1 || (bookmark.ratio || 0) >= 0.08) && (
+                <span
+                  data-testid="section-reading-bookmark-badge"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-mono2 text-emerald-300"
+                >
+                  <BookOpen className="h-2.5 w-2.5" />
+                  {bookmark.page > 1
+                    ? `Continuar en pág. ${bookmark.page}${bookmark.totalPages ? `/${bookmark.totalPages}` : ""}`
+                    : `Lectura al ${Math.max(1, Math.round((bookmark.ratio || 0) * 100))}%`}
                 </span>
               )}
               {isVideo && (
@@ -219,11 +234,14 @@ export default function PdfSections({
   selected,
   setSelected,
   completedSections = [],
+  readingPositions = {},
   onToggleCompleted,
   onView,
   onPlayVideo,
 }) {
   const [hideCompleted, setHideCompleted] = useState(false);
+  const [sectionQuery, setSectionQuery] = useState("");
+  const normSecQuery = normalize(sectionQuery.trim());
 
   const all = sections.flatMap((g) => g.items);
   const completedSet = new Set(completedSections);
@@ -285,10 +303,38 @@ export default function PdfSections({
         </div>
       )}
 
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <h2 className="font-heading text-2xl sm:text-3xl font-black uppercase tracking-tight text-white">
-          Secciones de la guía
-        </h2>
+      <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-end justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
+          <h2 className="font-heading text-2xl sm:text-3xl font-black uppercase tracking-tight text-white">
+            Secciones de la guía
+          </h2>
+
+          {/* Mini buscador instantáneo exclusivo de nombres/grupos de secciones */}
+          {all.length > 3 && (
+            <div className="relative min-w-[210px] max-w-xs flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-cyan-400" />
+              <input
+                type="text"
+                value={sectionQuery}
+                onChange={(e) => setSectionQuery(e.target.value)}
+                data-testid="sections-only-mini-search"
+                placeholder="Filtrar secciones por título…"
+                className="w-full rounded-full border border-cyan-500/30 bg-[#070a10]/90 pl-8 pr-8 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400 transition-colors"
+              />
+              {sectionQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSectionQuery("")}
+                  aria-label="Limpiar filtro de secciones"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
         {togglePool.length > 0 && (
           <div className="flex items-center gap-3 text-sm">
             <span className="font-mono2 text-cyan-400" data-testid="selection-count">
@@ -307,10 +353,26 @@ export default function PdfSections({
       </div>
 
       <div className="space-y-7" data-testid="pdf-sections">
+        {normSecQuery &&
+          sections.every((group) => {
+            const groupMatches = normalize(group.group || "").includes(normSecQuery);
+            return group.items.every((i) => {
+              if (hideCompleted && completedSet.has(i.index)) return true;
+              return !groupMatches && !normalize(`${i.filename || ""} ${i.name || ""}`).includes(normSecQuery);
+            });
+          }) && (
+            <div className="panel p-4 text-center text-xs text-slate-400" data-testid="sections-mini-search-empty">
+              No hay ninguna sección cuyo título coincida con «<strong className="text-cyan-300">{sectionQuery.trim()}</strong>».
+            </div>
+          )}
+
         {sections.map((group) => {
-          const visibleItems = hideCompleted
-            ? group.items.filter((i) => !completedSet.has(i.index))
-            : group.items;
+          const groupMatches = normSecQuery ? normalize(group.group || "").includes(normSecQuery) : true;
+          const visibleItems = group.items.filter((i) => {
+            if (hideCompleted && completedSet.has(i.index)) return false;
+            if (!normSecQuery) return true;
+            return groupMatches || normalize(`${i.filename || ""} ${i.name || ""}`).includes(normSecQuery);
+          });
           if (visibleItems.length === 0) return null;
 
           const groupToggleable = group.items.filter((i) => i.kind !== "video" && i.kind !== "external_web");
@@ -345,6 +407,7 @@ export default function PdfSections({
                     gameUrl={gameUrl}
                     checked={selected.has(item.index)}
                     completed={completedSet.has(item.index)}
+                    bookmark={readingPositions?.[item.url] || null}
                     onToggle={toggle}
                     onToggleCompleted={onToggleCompleted}
                     onView={onView}

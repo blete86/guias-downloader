@@ -65,7 +65,7 @@ import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { scheduleAutoCloudSync } from "../lib/cloudSync";
 import { APP_VERSION, notifyAppEvent } from "../lib/appLogger";
-import { cn } from "../lib/utils";
+import { cn, isNintendoExclusiveGame } from "../lib/utils";
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
 const sessionEnrichedUrls = new Set();
@@ -109,6 +109,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const [completedSections, setCompletedSections] = useState([]);
   const [completedTrophies, setCompletedTrophies] = useState([]);
   const [prePlatinumTrophies, setPrePlatinumTrophies] = useState(null);
+  const [readingPositions, setReadingPositions] = useState({});
 
   const enrichingUrlRef = useRef(null);
 
@@ -148,11 +149,13 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
         setCompletedSections(prog.completedSections || []);
         setCompletedTrophies(prog.completedTrophies || []);
         setPrePlatinumTrophies(Array.isArray(prog.prePlatinumTrophies) ? prog.prePlatinumTrophies : null);
+        setReadingPositions(prog.readingPositions || {});
       })
       .catch(() => {
         setCompletedSections([]);
         setCompletedTrophies([]);
         setPrePlatinumTrophies(null);
+        setReadingPositions({});
       });
   }, [picked.url, syncRev]);
 
@@ -685,7 +688,8 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const chosen = allItems.filter((i) => selected.has(i.index) && i.kind !== "video");
   const hasAnyTextSection = allItems.some((i) => i.kind !== "video" && i.kind !== "external_web");
   const explicitPsConsole = detectPlayStationPlatform(game.platform || "");
-  const checkTrophies = shouldCheckTrophiesForGame(game) || Boolean(game.custom_trophies_query);
+  const isNintendoExclusive = isNintendoExclusiveGame(game);
+  const checkTrophies = !isNintendoExclusive && (shouldCheckTrophiesForGame(game) || Boolean(game.custom_trophies_query));
   const extrasBusy = loadingExtras || refreshing;
   const isFichaLocked = Boolean(game.ficha_locked);
   const jpFields = game.json_protected_fields || {};
@@ -1255,7 +1259,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-300">
                   {game.is_catalog_only
-                    ? "Este título no figura todavía con guía escrita en Eliteguías, pero puedes consultar aquí su carátula, datos técnicos, Metacritic, duración HowLongToBeat, 9 imágenes gameplay y trofeos PlayStation."
+                    ? (isNintendoExclusive ? "Este título exclusivo de Nintendo no figura todavía con guía escrita en Eliteguías, pero puedes consultar aquí su carátula, datos técnicos e idiomas, Metacritic, duración HowLongToBeat y 9 imágenes gameplay." : "Este título no figura todavía con guía escrita en Eliteguías, pero puedes consultar aquí su carátula, datos técnicos, Metacritic, duración HowLongToBeat, 9 imágenes gameplay y trofeos PlayStation.")
                     : allItems.length > 0
                       ? "Esta entrada no dispone de capítulos propios redactados en texto, sino enlaces directos a una web externa o videoguía."
                       : "Esta ficha todavía no tiene secciones de guía redactadas."}
@@ -1290,6 +1294,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           selected={selected}
           setSelected={setSelected}
           completedSections={completedSections}
+          readingPositions={readingPositions}
           onToggleCompleted={handleToggleSectionCompleted}
           onView={setViewing}
           onPlayVideo={setViewingVideo}
@@ -1298,7 +1303,21 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
 
       {viewing && (
         <Suspense fallback={null}>
-          <PdfViewer item={viewing} gameTitle={game.title} gameUrl={game.url} onClose={() => setViewing(null)} />
+          <PdfViewer
+            item={viewing}
+            gameTitle={game.title}
+            gameUrl={game.url}
+            initialBookmark={readingPositions?.[viewing.url] || null}
+            onReadingPositionSaved={(secUrl, pos) => {
+              setReadingPositions((prev) => {
+                const next = { ...(prev || {}) };
+                if (pos.page <= 1 && (pos.ratio || 0) < 0.04) delete next[secUrl];
+                else next[secUrl] = { ...pos, ts: Date.now() };
+                return next;
+              });
+            }}
+            onClose={() => setViewing(null)}
+          />
         </Suspense>
       )}
 

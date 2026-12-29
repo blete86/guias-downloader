@@ -709,10 +709,21 @@ export async function getGameProgress(gameUrl) {
   const db = await openDb();
   const tx = db.transaction("progress", "readonly");
   const rec = await reqPromise(tx.objectStore("progress").get(gameUrl));
-  return rec || { url: gameUrl, completedSections: [], completedTrophies: [], prePlatinumTrophies: null };
+  return (
+    rec || {
+      url: gameUrl,
+      completedSections: [],
+      completedTrophies: [],
+      prePlatinumTrophies: null,
+      readingPositions: {},
+    }
+  );
 }
 
-export async function saveGameProgress(gameUrl, { completedSections, completedTrophies, prePlatinumTrophies }) {
+export async function saveGameProgress(
+  gameUrl,
+  { completedSections, completedTrophies, prePlatinumTrophies, readingPositionPatch },
+) {
   if (gameUrl) clearTombstone("progress", gameUrl);
   const db = await openDb();
   const tx = db.transaction("progress", "readwrite");
@@ -749,6 +760,21 @@ export async function saveGameProgress(gameUrl, { completedSections, completedTr
   const nextPrePlatinum =
     prePlatinumTrophies !== undefined ? prePlatinumTrophies : (existing.prePlatinumTrophies ?? null);
 
+  const readingPositions = { ...(existing.readingPositions || {}) };
+  if (readingPositionPatch && readingPositionPatch.sectionUrl) {
+    const { sectionUrl, page, totalPages, ratio } = readingPositionPatch;
+    if (page <= 1 && (ratio || 0) < 0.04) {
+      delete readingPositions[sectionUrl];
+    } else {
+      readingPositions[sectionUrl] = {
+        page: Math.max(1, Number(page) || 1),
+        totalPages: Math.max(1, Number(totalPages) || 1),
+        ratio: Math.max(0, Math.min(1, Number(ratio) || 0)),
+        ts: nowTs,
+      };
+    }
+  }
+
   tx.objectStore("progress").put({
     url: gameUrl,
     completedSections: nextSections,
@@ -756,6 +782,7 @@ export async function saveGameProgress(gameUrl, { completedSections, completedTr
     prePlatinumTrophies: nextPrePlatinum,
     sectionMarks,
     trophyMarks,
+    readingPositions,
     updated_at: new Date(nowTs).toISOString(),
     updated_ts: nowTs,
   });

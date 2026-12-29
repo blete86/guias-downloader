@@ -8,10 +8,13 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Filter,
   Gamepad2,
   Heart,
+  Search,
   Trash2,
   Trophy,
+  X,
 } from "lucide-react";
 import SafeCoverImage from "./SafeCoverImage";
 import {
@@ -23,10 +26,11 @@ import {
   removePlaying,
   removeRecentGame,
 } from "../lib/api";
-import { cn } from "../lib/utils";
+import { cn, hasNintendoPlatform, isNintendoExclusiveGame, normalize } from "../lib/utils";
 
 const COLLAPSE_PLAYING_KEY = "guias_collapse_playing_section";
 const COLLAPSE_FAVS_KEY = "guias_collapse_favorites_section";
+const COLLAPSE_NINTENDO_KEY = "guias_collapse_nintendo_section";
 const COLLAPSE_RECENTS_KEY = "guias_collapse_recents_section";
 const LIBRARY_SORT_PREFS_KEY = "guias_home_library_sort_v1";
 
@@ -41,8 +45,31 @@ const SORT_OPTIONS = [
 const DEFAULT_SORT_PREFS = {
   playing: { by: "recent", dir: "desc" },
   favorites: { by: "recent", dir: "desc" },
+  nintendo: { by: "recent", dir: "desc" },
   recents: { by: "recent", dir: "desc" },
 };
+
+const PLATFORM_FILTERS = [
+  { id: "all", label: "Todas las plataformas" },
+  { id: "ps5", label: "PlayStation 5" },
+  { id: "ps4", label: "PlayStation 4" },
+  { id: "nintendo", label: "Nintendo (Switch / Switch 2)" },
+  { id: "pc", label: "PC" },
+  { id: "xbox", label: "Xbox" },
+];
+
+const DURATION_FILTERS = [
+  { id: "all", label: "Cualquier duración" },
+  { id: "short", label: "Cortos (≤ 15h)" },
+  { id: "medium", label: "Medios (15–40h)" },
+  { id: "long", label: "Largos (> 40h)" },
+];
+
+const GUIDE_FILTERS = [
+  { id: "all", label: "Guía y fichas" },
+  { id: "with_guide", label: "Con guía escrita" },
+  { id: "no_guide", label: "Solo ficha" },
+];
 
 const MONTH_INDEX_MAP = {
   ene: 0, enero: 0, jan: 0, january: 0,
@@ -59,6 +86,20 @@ const MONTH_INDEX_MAP = {
   dic: 11, diciembre: 11, dec: 11, december: 11,
 };
 
+function NintendoSwitchGlyph({ className = "h-4 w-4" }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+      <rect x="2.5" y="3" width="8" height="18" rx="3.8" stroke="currentColor" strokeWidth="2" />
+      <circle cx="6.5" cy="8.2" r="1.45" fill="currentColor" />
+      <path
+        d="M13.5 3H17.7C19.8 3 21.5 4.7 21.5 6.8V17.2C21.5 19.3 19.8 21 17.7 21H13.5V3Z"
+        fill="currentColor"
+      />
+      <circle cx="17.3" cy="13.8" r="1.45" fill="#080d17" />
+    </svg>
+  );
+}
+
 function parseReleaseDateToTimestamp(rawRelease) {
   if (!rawRelease || typeof rawRelease !== "string") return null;
   const clean = rawRelease
@@ -70,19 +111,16 @@ function parseReleaseDateToTimestamp(rawRelease) {
     return null;
   }
 
-  // 1) ISO YYYY-MM-DD o YYYY/MM/DD
   const isoM = clean.match(/\b(19\d{2}|20\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])\b/);
   if (isoM) {
     return Date.UTC(Number(isoM[1]), Number(isoM[2]) - 1, Number(isoM[3]));
   }
 
-  // 2) DD/MM/YYYY o DD-MM-YYYY
   const dmyNumM = clean.match(/\b(0?[1-9]|[12]\d|3[01])[-/.](0?[1-9]|1[0-2])[-/.](19\d{2}|20\d{2})\b/);
   if (dmyNumM) {
     return Date.UTC(Number(dmyNumM[3]), Number(dmyNumM[2]) - 1, Number(dmyNumM[1]));
   }
 
-  // 3) Español / Inglés con nombre de mes: "24 febrero 2023", "24 de febrero de 2023", "24 feb 2023"
   const esDayMonthYear = clean.match(
     /\b(\d{1,2})\s*(?:de\s+)?([a-z]{3,12})\.?[,]?\s*(?:de\s+|del\s+)?(19\d{2}|20\d{2})\b/,
   );
@@ -94,7 +132,6 @@ function parseReleaseDateToTimestamp(rawRelease) {
     }
   }
 
-  // 4) Inglés "Feb 24, 2023" / "February 24 2023"
   const enMonthDayYear = clean.match(/\b([a-z]{3,12})\.?\s+(\d{1,2})[,]?\s+(19\d{2}|20\d{2})\b/);
   if (enMonthDayYear) {
     const mKey = enMonthDayYear[1].replace(/\.$/, "");
@@ -104,7 +141,6 @@ function parseReleaseDateToTimestamp(rawRelease) {
     }
   }
 
-  // 5) Mes + Año sin día ("octubre 2026", "oct 2026")
   const monthYearOnly = clean.match(/\b([a-z]{3,12})\.?[,]?\s*(?:de\s+)?(19\d{2}|20\d{2})\b/);
   if (monthYearOnly) {
     const mKey = monthYearOnly[1].replace(/\.$/, "");
@@ -114,14 +150,12 @@ function parseReleaseDateToTimestamp(rawRelease) {
     }
   }
 
-  // 6) Trimestres ("Q1 2026" .. "Q4 2026")
   const quarterM = clean.match(/\bq([1-4])\s*(19\d{2}|20\d{2})\b/);
   if (quarterM) {
     const qMonth = (Number(quarterM[1]) - 1) * 3 + 1;
     return Date.UTC(Number(quarterM[2]), qMonth, 15);
   }
 
-  // 7) Solo Año ("2026")
   const yearOnly = clean.match(/\b(19\d{2}|20\d{2})\b/);
   if (yearOnly) {
     return Date.UTC(Number(yearOnly[1]), 6, 1);
@@ -190,7 +224,6 @@ function sortLibraryItems(items, sortCfg, sectionMode) {
       return compareNameAsc(a, b);
     }
 
-    // by === "recent" (orden en que se añadió / consultó)
     const getRecentTs = (it) => {
       if (sectionMode === "recent") {
         return Number(it?.visited_ts) || (it?.visited_at ? Date.parse(it.visited_at) : 0) || 0;
@@ -207,6 +240,38 @@ function sortLibraryItems(items, sortCfg, sectionMode) {
     if (rA !== rB) return (rA - rB) * dir;
     return compareNameAsc(a, b);
   });
+}
+
+function itemMatchesLibraryFilter(item, { normQuery, platformFilter, durationFilter, guideFilter }) {
+  if (!item) return false;
+  if (normQuery) {
+    const hay = normalize(`${item.name || ""} ${item.platform || ""} ${item.release || ""}`);
+    if (!hay.includes(normQuery)) return false;
+  }
+
+  if (platformFilter !== "all") {
+    const normPlat = normalize(item.platform || "");
+    if (platformFilter === "ps5" && !/\b(?:playstation\s*5|ps5|ps\s*vr2)\b/i.test(normPlat)) return false;
+    if (platformFilter === "ps4" && !/\b(?:playstation\s*4|ps4|ps\s*vr)\b/i.test(normPlat)) return false;
+    if (platformFilter === "nintendo" && !hasNintendoPlatform(item.platform || "") && !isNintendoExclusiveGame(item)) {
+      return false;
+    }
+    if (platformFilter === "pc" && !/\b(?:pc|windows|steam|macos|linux)\b/i.test(normPlat)) return false;
+    if (platformFilter === "xbox" && !/\bxbox\b/i.test(normPlat)) return false;
+  }
+
+  if (durationFilter !== "all") {
+    const h = typeof item.hltb_main === "number" && item.hltb_main > 0 ? item.hltb_main : null;
+    if (h === null) return false;
+    if (durationFilter === "short" && h > 15) return false;
+    if (durationFilter === "medium" && (h <= 15 || h > 40)) return false;
+    if (durationFilter === "long" && h <= 40) return false;
+  }
+
+  if (guideFilter === "with_guide" && item.has_guide === false) return false;
+  if (guideFilter === "no_guide" && item.has_guide !== false) return false;
+
+  return true;
 }
 
 function readCollapsedPref(key) {
@@ -232,14 +297,16 @@ function readLibrarySortPrefs() {
     const parsed = JSON.parse(raw);
     const sanitize = (sec) => {
       const by = SORT_OPTIONS.some((o) => o.id === parsed?.[sec]?.by) ? parsed[sec].by : "recent";
-      const dir = parsed?.[sec]?.dir === "asc" || parsed?.[sec]?.dir === "desc"
-        ? parsed[sec].dir
-        : (SORT_OPTIONS.find((o) => o.id === by)?.defaultDir || "desc");
+      const dir =
+        parsed?.[sec]?.dir === "asc" || parsed?.[sec]?.dir === "desc"
+          ? parsed[sec].dir
+          : SORT_OPTIONS.find((o) => o.id === by)?.defaultDir || "desc";
       return { by, dir };
     };
     return {
       playing: sanitize("playing"),
       favorites: sanitize("favorites"),
+      nintendo: sanitize("nintendo"),
       recents: sanitize("recents"),
     };
   } catch {
@@ -261,14 +328,18 @@ function SectionSortControls({ sectionId, sortCfg, accent = "cyan", onChangeSort
       ? "border-emerald-500/35 focus:border-emerald-400 text-emerald-200"
       : accent === "pink"
         ? "border-pink-500/35 focus:border-pink-400 text-pink-200"
-        : "border-cyan-500/35 focus:border-cyan-400 text-cyan-200";
+        : accent === "red"
+          ? "border-rose-500/40 focus:border-rose-400 text-rose-200"
+          : "border-cyan-500/35 focus:border-cyan-400 text-cyan-200";
 
   const btnCls =
     accent === "emerald"
       ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
       : accent === "pink"
         ? "border-pink-500/35 bg-pink-500/10 text-pink-300 hover:bg-pink-500/20"
-        : "border-cyan-500/35 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20";
+        : accent === "red"
+          ? "border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
+          : "border-cyan-500/35 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20";
 
   const dirHint =
     sortCfg.by === "name"
@@ -336,10 +407,12 @@ function SectionSortControls({ sectionId, sortCfg, accent = "cyan", onChangeSort
 }
 
 function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRemove }) {
-  const isPlaying = mode === "playing";
-  const isFavorite = mode === "favorite";
+  const isPlaying = mode === "playing" || (mode === "nintendo" && Boolean(item._inPlaying));
+  const isFavorite = mode === "favorite" || (mode === "nintendo" && Boolean(item._inFavorites));
+  const isNintendoMode = mode === "nintendo";
+
   const completedCount = progressInfo?.completedSections?.length || 0;
-  const completedTrophiesCount = progressInfo?.completedTrophies?.length || 0;
+  const completedTrophiesCount = isNintendoMode ? 0 : progressInfo?.completedTrophies?.length || 0;
   const totalSec = item.total_sections || 0;
   const pct = totalSec > 0 ? Math.min(100, Math.round((completedCount / totalSec) * 100)) : 0;
   const shortRelease = formatShortReleaseLabel(item.release);
@@ -347,16 +420,32 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
   return (
     <div
       data-testid={
-        isPlaying ? "playing-game-card" : isFavorite ? "favorite-game-card" : "recent-game-card"
+        isNintendoMode
+          ? "nintendo-game-card"
+          : mode === "playing"
+            ? "playing-game-card"
+            : mode === "favorite"
+              ? "favorite-game-card"
+              : "recent-game-card"
       }
-      className="panel group relative flex w-full max-w-full min-w-0 items-center gap-2.5 sm:gap-3.5 overflow-hidden p-2.5 sm:p-3 text-left hover:border-cyan-400/50 transition-all"
+      className={cn(
+        "panel group relative flex w-full max-w-full min-w-0 items-center gap-2.5 sm:gap-3.5 overflow-hidden p-2.5 sm:p-3 text-left transition-all",
+        isNintendoMode ? "hover:border-rose-400/55" : "hover:border-cyan-400/50",
+      )}
     >
       <button
         type="button"
         onClick={() => onOpen({ name: item.name, url: item.url, slug: item.slug })}
         className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3.5 overflow-hidden text-left"
       >
-        <div className="relative h-14 w-10 sm:h-16 sm:w-12 shrink-0 overflow-hidden rounded-lg border border-cyan-400/25 bg-[#070a10]/80 shadow-[0_0_12px_rgba(0,240,255,0.12)] flex items-center justify-center">
+        <div
+          className={cn(
+            "relative h-14 w-10 sm:h-16 sm:w-12 shrink-0 overflow-hidden rounded-lg border bg-[#070a10]/80 flex items-center justify-center",
+            isNintendoMode
+              ? "border-rose-400/30 shadow-[0_0_12px_rgba(244,63,94,0.14)]"
+              : "border-cyan-400/25 shadow-[0_0_12px_rgba(0,240,255,0.12)]",
+          )}
+        >
           {item.cover ? (
             <SafeCoverImage
               src={item.cover}
@@ -373,7 +462,12 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
           <div className="flex min-w-0 items-center gap-1.5">
             {isPlaying && <Gamepad2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
             {isFavorite && <Heart className="h-3.5 w-3.5 shrink-0 fill-pink-500 text-pink-500" />}
-            <p className="block w-full truncate font-heading text-xs sm:text-sm font-bold uppercase tracking-tight text-white group-hover:text-cyan-300 transition-colors">
+            <p
+              className={cn(
+                "block w-full truncate font-heading text-xs sm:text-sm font-bold uppercase tracking-tight text-white transition-colors",
+                isNintendoMode ? "group-hover:text-rose-300" : "group-hover:text-cyan-300",
+              )}
+            >
               {item.name}
             </p>
           </div>
@@ -393,7 +487,7 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
               </span>
             ) : null}
 
-            {isPlaying && item.trophies_cached && (
+            {!isNintendoMode && isPlaying && item.trophies_cached && (
               <span className="inline-flex items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-1.5 py-0.5 text-sky-300">
                 <Trophy className="h-2.5 w-2.5 shrink-0" /> Trofeos local
               </span>
@@ -426,7 +520,7 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
               </span>
             )}
 
-            {shortRelease && (activeSortBy === "release" || !isPlaying) && (
+            {shortRelease && (activeSortBy === "release" || mode !== "playing") && (
               <span
                 title={`Lanzamiento: ${item.release}`}
                 className={cn(
@@ -440,7 +534,7 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
               </span>
             )}
 
-            {completedTrophiesCount > 0 && !isPlaying && (
+            {completedTrophiesCount > 0 && mode !== "playing" && !isNintendoMode && (
               <span className="inline-flex items-center gap-0.5 rounded border border-amber-400/30 px-1.5 py-0.5 text-amber-300">
                 <Trophy className="h-2.5 w-2.5" /> {completedTrophiesCount}
               </span>
@@ -465,13 +559,15 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
 
       <button
         type="button"
-        onClick={() => onRemove(item.url)}
+        onClick={() => onRemove(item)}
         title={
-          isPlaying
-            ? "Quitar de Jugando (sus PDFs se borrarán tras 1 semana sin estar en Jugando)"
-            : isFavorite
-              ? "Quitar de favoritos"
-              : "Quitar de recientes"
+          isNintendoMode
+            ? "Quitar de la sección Nintendo"
+            : mode === "playing"
+              ? "Quitar de Jugando (sus PDFs se borrarán tras 1 semana sin estar en Jugando)"
+              : mode === "favorite"
+                ? "Quitar de favoritos"
+                : "Quitar de recientes"
         }
         className="shrink-0 rounded-lg p-1.5 text-slate-500 hover:bg-rose-500/15 hover:text-rose-400 transition-colors"
       >
@@ -489,8 +585,16 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
 
   const [playingCollapsed, setPlayingCollapsed] = useState(() => readCollapsedPref(COLLAPSE_PLAYING_KEY));
   const [favsCollapsed, setFavsCollapsed] = useState(() => readCollapsedPref(COLLAPSE_FAVS_KEY));
+  const [nintendoCollapsed, setNintendoCollapsed] = useState(() => readCollapsedPref(COLLAPSE_NINTENDO_KEY));
   const [recentsCollapsed, setRecentsCollapsed] = useState(() => readCollapsedPref(COLLAPSE_RECENTS_KEY));
   const [sortPrefs, setSortPrefs] = useState(() => readLibrarySortPrefs());
+
+  // Filtro instantáneo de la biblioteca personal (Idea 4)
+  const [libQuery, setLibQuery] = useState("");
+  const [platformFilter, setPlatformFilter] = useState("all");
+  const [durationFilter, setDurationFilter] = useState("all");
+  const [guideFilter, setGuideFilter] = useState("all");
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const reload = async () => {
     try {
@@ -560,6 +664,14 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
     });
   };
 
+  const toggleNintendoCollapse = () => {
+    setNintendoCollapsed((prev) => {
+      const next = !prev;
+      writeCollapsedPref(COLLAPSE_NINTENDO_KEY, next);
+      return next;
+    });
+  };
+
   const toggleRecentsCollapse = () => {
     setRecentsCollapsed((prev) => {
       const next = !prev;
@@ -568,46 +680,287 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
     });
   };
 
-  const handleRemovePlaying = async (url) => {
-    await removePlaying(url);
+  const handleRemovePlaying = async (item) => {
+    await removePlaying(item.url);
     reload();
   };
 
-  const handleRemoveFav = async (url) => {
-    await removeFavorite(url);
+  const handleRemoveFav = async (item) => {
+    await removeFavorite(item.url);
     reload();
   };
 
-  const handleRemoveRecent = async (url) => {
-    await removeRecentGame(url);
+  const handleRemoveNintendo = async (item) => {
+    await Promise.all([
+      item._inPlaying ? removePlaying(item.url) : Promise.resolve(),
+      item._inFavorites ? removeFavorite(item.url) : Promise.resolve(),
+    ]);
     reload();
   };
+
+  const handleRemoveRecent = async (item) => {
+    await removeRecentGame(item.url);
+    reload();
+  };
+
+  // Separar exclusivos de Nintendo para que aparezcan ÚNICAMENTE en la sección "Nintendo" (y nunca duplicados en Jugando ni Favoritos)
+  const { nonNintendoPlaying, nonNintendoFavorites, nintendoExclusives } = useMemo(() => {
+    const nintMap = new Map();
+    const normalPlaying = [];
+    const normalFavs = [];
+
+    for (const p of playing) {
+      if (isNintendoExclusiveGame(p)) {
+        nintMap.set(p.url, { ...p, _inPlaying: true, _inFavorites: false });
+      } else {
+        normalPlaying.push(p);
+      }
+    }
+
+    for (const f of favorites) {
+      if (isNintendoExclusiveGame(f)) {
+        const existing = nintMap.get(f.url);
+        if (existing) {
+          nintMap.set(f.url, {
+            ...f,
+            ...existing,
+            _inPlaying: true,
+            _inFavorites: true,
+          });
+        } else {
+          nintMap.set(f.url, { ...f, _inPlaying: false, _inFavorites: true });
+        }
+      } else {
+        normalFavs.push(f);
+      }
+    }
+
+    return {
+      nonNintendoPlaying: normalPlaying,
+      nonNintendoFavorites: normalFavs,
+      nintendoExclusives: Array.from(nintMap.values()),
+    };
+  }, [playing, favorites]);
+
+  const filterCriteria = useMemo(
+    () => ({
+      normQuery: normalize(libQuery.trim()),
+      platformFilter,
+      durationFilter,
+      guideFilter,
+    }),
+    [libQuery, platformFilter, durationFilter, guideFilter],
+  );
+
+  const hasActiveFilter = Boolean(
+    filterCriteria.normQuery ||
+      platformFilter !== "all" ||
+      durationFilter !== "all" ||
+      guideFilter !== "all",
+  );
+
+  const clearAllFilters = () => {
+    setLibQuery("");
+    setPlatformFilter("all");
+    setDurationFilter("all");
+    setGuideFilter("all");
+  };
+
+  const filteredPlaying = useMemo(
+    () =>
+      hasActiveFilter
+        ? nonNintendoPlaying.filter((it) => itemMatchesLibraryFilter(it, filterCriteria))
+        : nonNintendoPlaying,
+    [nonNintendoPlaying, hasActiveFilter, filterCriteria],
+  );
+
+  const filteredFavorites = useMemo(
+    () =>
+      hasActiveFilter
+        ? nonNintendoFavorites.filter((it) => itemMatchesLibraryFilter(it, filterCriteria))
+        : nonNintendoFavorites,
+    [nonNintendoFavorites, hasActiveFilter, filterCriteria],
+  );
+
+  const filteredNintendo = useMemo(
+    () =>
+      hasActiveFilter
+        ? nintendoExclusives.filter((it) => itemMatchesLibraryFilter(it, filterCriteria))
+        : nintendoExclusives,
+    [nintendoExclusives, hasActiveFilter, filterCriteria],
+  );
+
+  const filteredRecents = useMemo(
+    () =>
+      hasActiveFilter
+        ? recents.filter((it) => itemMatchesLibraryFilter(it, filterCriteria))
+        : recents,
+    [recents, hasActiveFilter, filterCriteria],
+  );
 
   const sortedPlaying = useMemo(
-    () => sortLibraryItems(playing, sortPrefs.playing, "playing"),
-    [playing, sortPrefs.playing],
+    () => sortLibraryItems(filteredPlaying, sortPrefs.playing, "playing"),
+    [filteredPlaying, sortPrefs.playing],
   );
   const sortedFavorites = useMemo(
-    () => sortLibraryItems(favorites, sortPrefs.favorites, "favorite"),
-    [favorites, sortPrefs.favorites],
+    () => sortLibraryItems(filteredFavorites, sortPrefs.favorites, "favorite"),
+    [filteredFavorites, sortPrefs.favorites],
+  );
+  const sortedNintendo = useMemo(
+    () => sortLibraryItems(filteredNintendo, sortPrefs.nintendo, "nintendo"),
+    [filteredNintendo, sortPrefs.nintendo],
   );
   const sortedRecents = useMemo(
-    () => sortLibraryItems(recents, sortPrefs.recents, "recent"),
-    [recents, sortPrefs.recents],
+    () => sortLibraryItems(filteredRecents, sortPrefs.recents, "recent"),
+    [filteredRecents, sortPrefs.recents],
   );
 
-  if (playing.length === 0 && favorites.length === 0 && recents.length === 0) return null;
+  const totalSavedItems =
+    nonNintendoPlaying.length + nonNintendoFavorites.length + nintendoExclusives.length + recents.length;
+  if (totalSavedItems === 0) return null;
 
-  const visiblePlaying = sortedPlaying.length > 3 && playingCollapsed ? sortedPlaying.slice(0, 3) : sortedPlaying;
-  const visibleFavorites = sortedFavorites.length > 3 && favsCollapsed ? sortedFavorites.slice(0, 3) : sortedFavorites;
-  const visibleRecents = sortedRecents.length > 3 && recentsCollapsed ? sortedRecents.slice(0, 3) : sortedRecents;
+  const totalMatchingItems =
+    sortedPlaying.length + sortedFavorites.length + sortedNintendo.length + sortedRecents.length;
+
+  // Cuando hay un filtro de búsqueda activo, mostrar todas las coincidencias sin recortar a 3
+  const visiblePlaying =
+    !hasActiveFilter && sortedPlaying.length > 3 && playingCollapsed ? sortedPlaying.slice(0, 3) : sortedPlaying;
+  const visibleFavorites =
+    !hasActiveFilter && sortedFavorites.length > 3 && favsCollapsed ? sortedFavorites.slice(0, 3) : sortedFavorites;
+  const visibleNintendo =
+    !hasActiveFilter && sortedNintendo.length > 3 && nintendoCollapsed ? sortedNintendo.slice(0, 3) : sortedNintendo;
+  const visibleRecents =
+    !hasActiveFilter && sortedRecents.length > 3 && recentsCollapsed ? sortedRecents.slice(0, 3) : sortedRecents;
 
   return (
     <div
       className="mt-10 sm:mt-14 w-full max-w-5xl min-w-0 mx-auto overflow-hidden text-left space-y-7 sm:space-y-8"
       data-testid="personal-library"
     >
-      {/* 1. JUGANDO (Debajo del buscador, con guías PDF y trofeos almacenados en local) */}
+      {/* BARRA DE FILTRO RÁPIDO Y BUSCADOR INSTANTÁNEO DENTRO DE TU BIBLIOTECA (Idea 4) */}
+      {totalSavedItems > 2 && (
+        <div
+          data-testid="library-instant-filter-bar"
+          className="rounded-2xl border border-cyan-500/20 bg-[#080d17]/85 p-2.5 sm:p-3 space-y-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-cyan-400" />
+              <input
+                type="text"
+                value={libQuery}
+                onChange={(e) => setLibQuery(e.target.value)}
+                data-testid="library-filter-search-input"
+                placeholder="Filtrar tus juegos guardados por nombre, consola o año…"
+                className="w-full rounded-xl border border-cyan-500/25 bg-[#05080f] pl-8 pr-8 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400 transition-colors"
+              />
+              {libQuery && (
+                <button
+                  type="button"
+                  onClick={() => setLibQuery("")}
+                  aria-label="Limpiar búsqueda en biblioteca"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              data-testid="toggle-library-filters-btn"
+              onClick={() => setFiltersOpen((o) => !o)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors",
+                filtersOpen || platformFilter !== "all" || durationFilter !== "all" || guideFilter !== "all"
+                  ? "border-cyan-400/50 bg-cyan-500/15 text-cyan-200"
+                  : "border-slate-700/80 bg-[#05080f] text-slate-300 hover:border-cyan-500/35",
+              )}
+            >
+              <Filter className="h-3.5 w-3.5 text-cyan-400" />
+              <span>Filtros</span>
+              {(platformFilter !== "all" || durationFilter !== "all" || guideFilter !== "all") && (
+                <span className="rounded-full bg-cyan-400 px-1.5 py-0.2 text-[10px] font-bold text-slate-950">
+                  {[platformFilter !== "all", durationFilter !== "all", guideFilter !== "all"].filter(Boolean).length}
+                </span>
+              )}
+            </button>
+
+            {hasActiveFilter && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="inline-flex items-center gap-1 rounded-xl border border-rose-400/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/20 transition-colors"
+              >
+                <X className="h-3 w-3" /> Limpiar ({totalMatchingItems})
+              </button>
+            )}
+          </div>
+
+          {filtersOpen && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5 text-xs">
+              <select
+                aria-label="Filtrar biblioteca por plataforma"
+                data-testid="library-filter-platform"
+                value={platformFilter}
+                onChange={(e) => setPlatformFilter(e.target.value)}
+                className="rounded-xl border border-cyan-500/25 bg-[#05080f] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-cyan-400"
+              >
+                {PLATFORM_FILTERS.map((pf) => (
+                  <option key={pf.id} value={pf.id} className="bg-[#080d17]">
+                    {pf.label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filtrar biblioteca por duración HLTB"
+                data-testid="library-filter-duration"
+                value={durationFilter}
+                onChange={(e) => setDurationFilter(e.target.value)}
+                className="rounded-xl border border-cyan-500/25 bg-[#05080f] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-cyan-400"
+              >
+                {DURATION_FILTERS.map((df) => (
+                  <option key={df.id} value={df.id} className="bg-[#080d17]">
+                    {df.label}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filtrar biblioteca por tipo de guía"
+                data-testid="library-filter-guide"
+                value={guideFilter}
+                onChange={(e) => setGuideFilter(e.target.value)}
+                className="rounded-xl border border-cyan-500/25 bg-[#05080f] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-cyan-400"
+              >
+                {GUIDE_FILTERS.map((gf) => (
+                  <option key={gf.id} value={gf.id} className="bg-[#080d17]">
+                    {gf.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      )}
+
+      {hasActiveFilter && totalMatchingItems === 0 && (
+        <div className="panel p-5 text-center space-y-2" data-testid="library-filter-empty">
+          <p className="text-xs text-slate-300">
+            Ningún juego guardado en tu biblioteca coincide con el filtro actual.
+          </p>
+          <button
+            type="button"
+            onClick={clearAllFilters}
+            className="inline-flex items-center gap-1 rounded-full border border-cyan-400/45 bg-cyan-500/15 px-3 py-1 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+          >
+            Ver toda mi biblioteca
+          </button>
+        </div>
+      )}
+
+      {/* 1. JUGANDO (Excluye exclusivos de Nintendo, que viven en su sección propia) */}
       {sortedPlaying.length > 0 && (
         <section className="w-full min-w-0" data-testid="playing-section">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -628,7 +981,7 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
                 />
               )}
               <span className="text-[11px] font-mono2 text-slate-500">{sortedPlaying.length}</span>
-              {sortedPlaying.length > 3 && (
+              {!hasActiveFilter && sortedPlaying.length > 3 && (
                 <button
                   type="button"
                   data-testid="toggle-playing-collapse"
@@ -665,7 +1018,7 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
         </section>
       )}
 
-      {/* 2. FAVORITOS (Independiente de Jugando, sin descargar guías PDF) */}
+      {/* 2. FAVORITOS (Excluye exclusivos de Nintendo) */}
       {sortedFavorites.length > 0 && (
         <section className="w-full min-w-0" data-testid="favorites-section">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -685,7 +1038,7 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
                 />
               )}
               <span className="text-[11px] font-mono2 text-slate-500">{sortedFavorites.length}</span>
-              {sortedFavorites.length > 3 && (
+              {!hasActiveFilter && sortedFavorites.length > 3 && (
                 <button
                   type="button"
                   data-testid="toggle-favorites-collapse"
@@ -722,7 +1075,64 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
         </section>
       )}
 
-      {/* 3. CONSULTADAS RECIENTEMENTE */}
+      {/* 3. NINTENDO (Exclusivos de Nintendo marcados en Jugando o Favoritos — solo aparecen aquí) */}
+      {sortedNintendo.length > 0 && (
+        <section className="w-full min-w-0" data-testid="nintendo-section">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex min-w-0 items-center gap-2 text-[11px] sm:text-xs font-mono2 uppercase tracking-[0.16em] sm:tracking-[0.26em] text-rose-400">
+              <NintendoSwitchGlyph className="h-4 w-4 shrink-0 text-rose-400" />
+              <span className="truncate">Nintendo</span>
+            </h2>
+
+            <div className="flex flex-wrap shrink-0 items-center gap-2">
+              {sortedNintendo.length > 1 && (
+                <SectionSortControls
+                  sectionId="nintendo"
+                  sortCfg={sortPrefs.nintendo}
+                  accent="red"
+                  onChangeSortBy={handleChangeSortBy}
+                  onToggleSortDir={handleToggleSortDir}
+                />
+              )}
+              <span className="text-[11px] font-mono2 text-slate-500">{sortedNintendo.length}</span>
+              {!hasActiveFilter && sortedNintendo.length > 3 && (
+                <button
+                  type="button"
+                  data-testid="toggle-nintendo-collapse"
+                  onClick={toggleNintendoCollapse}
+                  className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/20 transition-colors"
+                >
+                  {nintendoCollapsed ? (
+                    <>
+                      Expandir ({sortedNintendo.length}) <ChevronDown className="h-3.5 w-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      Contraer <ChevronUp className="h-3.5 w-3.5" />
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:gap-3 sm:grid-cols-2 lg:grid-cols-3 w-full min-w-0">
+            {visibleNintendo.map((nintItem) => (
+              <GameLibraryCard
+                key={nintItem.url}
+                item={nintItem}
+                mode="nintendo"
+                activeSortBy={sortPrefs.nintendo?.by}
+                progressInfo={progressMap.get(nintItem.url)}
+                onOpen={onSelectGame}
+                onRemove={handleRemoveNintendo}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 4. CONSULTADAS RECIENTEMENTE */}
       {sortedRecents.length > 0 && (
         <section className="w-full min-w-0" data-testid="recents-section">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -742,7 +1152,7 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
                 />
               )}
               <span className="text-[11px] font-mono2 text-slate-500">{sortedRecents.length}</span>
-              {sortedRecents.length > 3 && (
+              {!hasActiveFilter && sortedRecents.length > 3 && (
                 <button
                   type="button"
                   data-testid="toggle-recents-collapse"

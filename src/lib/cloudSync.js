@@ -352,6 +352,15 @@ function mergeProgressEntry(loc, rem) {
     false,
   );
 
+  // Fusionar última página exacta de lectura por capítulo (conservando la lectura más reciente entre PC y Móvil)
+  const mergedReadingPositions = { ...(loc.readingPositions || {}) };
+  for (const [secUrl, remPos] of Object.entries(rem.readingPositions || {})) {
+    const locPos = mergedReadingPositions[secUrl];
+    if (!locPos || (Number(remPos?.ts) || 0) > (Number(locPos?.ts) || 0)) {
+      mergedReadingPositions[secUrl] = remPos;
+    }
+  }
+
   const newestTs = Math.max(toTimestamp(loc), toTimestamp(rem)) || 1;
   const newerPrePlat =
     toTimestamp(rem) > toTimestamp(loc)
@@ -365,6 +374,7 @@ function mergeProgressEntry(loc, rem) {
     prePlatinumTrophies: newerPrePlat,
     sectionMarks: secMerged.marks,
     trophyMarks: trMerged.marks,
+    readingPositions: mergedReadingPositions,
     updated_at: new Date(newestTs).toISOString(),
     updated_ts: newestTs,
   };
@@ -833,8 +843,183 @@ async function applyPayloadAndRefreshUi(payload, includeApis, { replaceAll = fal
   }
 }
 
+const KV_SINGLE_PUT_THRESHOLD_CHARS = 14 * 1024 * 1024; // > 14 MB se divide automáticamente en bloques seguros
+const KV_CHUNK_SIZE_CHARS = 10 * 1024 * 1024; // 10 MB por bloque cifrado en Cloudflare KV
+
+function humanizeVaultFetchError(err, fallbackMsg = "Error de conexión con tu Cloudflare Worker.") {
+  const raw = String(err?.message || err || "");
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return "No se pudo conectar con tu Cloudflare Worker (red interrumpida o tamaño superado; si aún tienes un Worker antiguo, actualízalo desde Memoria → Copiar código Worker).";
+  }
+  return raw || fallbackMsg;
+}
+
+async function uploadEncryptedVaultSmart(workerBaseUrl, syncToken, encryptedEnvelope) {
+  const ctStr = String(encryptedEnvelope?.ct || "");
+  // Si cabe holgadamente en una sola clave KV (<= 14 MB), subir en 1 sola petición (compatible con cualquier versión del Worker)
+  if (ctStr.length <= KV_SINGLE_PUT_THRESHOLD_CHARS) {
+    let putResp;
+    try {
+      putResp = await fetch(`${workerBaseUrl}?vault=1`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sync-Token": syncToken,
+        },
+        body: JSON.stringify(encryptedEnvelope),
+      });
+    } catch (err) {
+      throw new Error(humanizeVaultFetchError(err));
+    }
+    const putData = await putResp.json().catch(() => null);
+    if (!putResp.ok || !putData?.ok) {
+      throw new Error(putData?.error || "Error subiendo bóveda cifrada a Cloudflare KV.");
+    }
+    return { chunkCount: 1 };
+  }
+
+  // Si supera 14 MB (muchas imágenes gameplay o iconos locales), fragmentar automáticamente en bloques de 10 MB
+  const chunks = [];
+  for (let offset = 0; offset < ctStr.length; offset += KV_CHUNK_SIZE_CHARS) {
+    chunks.push(ctStr.slice(offset, offset + KV_CHUNK_SIZE_CHARS));
+  }
+  if (chunks.length > 32) {
+    throw new Error("La bóveda supera el máximo permitido de 320 MB incluso fragmentada.");
+  }
+
+  const uploadId = `u${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+  for (let idx = 0; idx < chunks.length; idx += 1) {
+    let partResp;
+    try {
+      partResp = await fetch(`${workerBaseUrl}?vault=1&part=${idx}&uid=${encodeURIComponent(uploadId)}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sync-Token": syncToken,
+        },
+        body: JSON.stringify({ chunk: chunks[idx] }),
+      });
+    } catch (err) {
+      throw new Error(humanizeVaultFetchError(err));
+    }
+    const partData = await partResp.json().catch(() => null);
+    if (!partResp.ok || !partData?.ok || partData?.part !== idx) {
+      throw new Error(
+        partData?.error ||
+          "Tu biblioteca supera 14 MB y requiere el Worker v9 con soporte multi-bloque. Pulsa «Copiar código Worker» en Memoria y actualízalo en Cloudflare.",
+      );
+    }
+  }
+
+  const manifest = {
+    v: 2,
+    alg: encryptedEnvelope.alg,
+    kdf: encryptedEnvelope.kdf,
+    iter: encryptedEnvelope.iter,
+    salt: encryptedEnvelope.salt,
+    iv: encryptedEnvelope.iv,
+    ctChunkCount: chunks.length,
+    chunkUploadId: uploadId,
+    totalCtChars: ctStr.length,
+    clientUpdatedAt: encryptedEnvelope.clientUpdatedAt || new Date().toISOString(),
+  };
+
+  let commitResp;
+  try {
+    commitResp = await fetch(`${workerBaseUrl}?vault=1`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Sync-Token": syncToken,
+      },
+      body: JSON.stringify(manifest),
+    });
+  } catch (err) {
+    throw new Error(humanizeVaultFetchError(err));
+  }
+  const commitData = await commitResp.json().catch(() => null);
+  if (!commitResp.ok || !commitData?.ok) {
+    throw new Error(commitData?.error || "No se pudo confirmar el manifiesto fragmentado en Cloudflare KV.");
+  }
+
+  return { chunkCount: chunks.length };
+}
+
+async function downloadEncryptedVaultSmart(workerBaseUrl, syncToken, { useBackup = false } = {}) {
+  const endpoint = useBackup ? `${workerBaseUrl}?vault=1&backup=1` : `${workerBaseUrl}?vault=1`;
+  let getResp;
+  try {
+    getResp = await fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "X-Sync-Token": syncToken,
+      },
+      cache: "no-store",
+    });
+  } catch (err) {
+    throw new Error(humanizeVaultFetchError(err));
+  }
+
+  let getData;
+  try {
+    getData = await getResp.json();
+  } catch {
+    throw new Error("El Worker no devolvió una respuesta JSON válida. Asegúrate de actualizar el código del Worker.");
+  }
+
+  if (!getResp.ok || !getData.ok) {
+    throw new Error(getData?.error || "No se pudo acceder a la bóveda en Cloudflare KV.");
+  }
+
+  if (getData.empty || !getData.envelope) {
+    return { empty: true, envelope: null };
+  }
+
+  const envObj = getData.envelope;
+  const chunkCount = Number(envObj.ctChunkCount) || 0;
+  if (!envObj.ct && chunkCount > 0) {
+    const uid = envObj.chunkUploadId || "default";
+    const parts = await Promise.all(
+      Array.from({ length: chunkCount }, async (_, idx) => {
+        const partUrl = useBackup
+          ? `${workerBaseUrl}?vault=1&backup=1&part=${idx}`
+          : `${workerBaseUrl}?vault=1&part=${idx}&uid=${encodeURIComponent(uid)}`;
+        let pResp;
+        try {
+          pResp = await fetch(partUrl, {
+            method: "GET",
+            headers: {
+              Accept: "application/json",
+              "X-Sync-Token": syncToken,
+            },
+            cache: "no-store",
+          });
+        } catch (err) {
+          throw new Error(humanizeVaultFetchError(err));
+        }
+        const pData = await pResp.json().catch(() => null);
+        if (!pResp.ok || !pData?.ok || typeof pData.chunk !== "string") {
+          throw new Error(pData?.error || `Falta el fragmento cifrado #${idx + 1}/${chunkCount} en Cloudflare KV.`);
+        }
+        return pData.chunk;
+      }),
+    );
+    return {
+      empty: false,
+      envelope: {
+        ...envObj,
+        ct: parts.join(""),
+      },
+    };
+  }
+
+  return { empty: false, envelope: envObj };
+}
+
 /**
- * Ejecuta la sincronización cifrada Zero-Knowledge PC ↔ Móvil.
+ * Ejecuta la sincronización cifrada Zero-Knowledge PC ↔ Móvil (con fragmentación automática multi-bloque en KV).
  * Modos: 'merge' (fusión inteligente), 'push' (forzar subida), 'pull' (forzar descarga), 'restore-prev' (copia previa KV).
  */
 export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null) {
@@ -866,52 +1051,21 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
   emitSyncState({ syncing: true });
 
   try {
-    const endpoint =
-      mode === "restore-prev" ? `${workerBaseUrl}?vault=1&backup=1` : `${workerBaseUrl}?vault=1`;
-
     if (mode === "push") {
       const localSnap = await buildLocalSnapshot(includeApis);
       const encryptedEnvelope = await encryptVaultPayload(localSnap, masterPass);
-
-      const putResp = await fetch(`${workerBaseUrl}?vault=1`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Sync-Token": syncToken,
-        },
-        body: JSON.stringify(encryptedEnvelope),
-      });
-      const putData = await putResp.json();
-      if (!putResp.ok || !putData.ok) {
-        throw new Error(putData?.error || "Error subiendo bóveda cifrada a Cloudflare KV.");
-      }
+      const upInfo = await uploadEncryptedVaultSmart(workerBaseUrl, syncToken, encryptedEnvelope);
+      const blocksTag = upInfo.chunkCount > 1 ? ` en ${upInfo.chunkCount} bloques KV` : "";
 
       const nowIso = new Date().toISOString();
       localStorage.setItem(SYNC_KEYS.LAST_SYNC, nowIso);
       emitSyncState({ syncing: false });
-      return `⬆️ Subida cifrada completada (${Object.keys(localSnap.playing || {}).length} jugando, ${Object.keys(localSnap.favorites).length} favoritos y ${Object.keys(localSnap.progress).length} progresos guardados en KV).`;
+      return `⬆️ Subida cifrada completada${blocksTag} (${Object.keys(localSnap.playing || {}).length} jugando, ${Object.keys(localSnap.favorites).length} favoritos y ${Object.keys(localSnap.progress).length} progresos guardados en KV).`;
     }
 
-    // Descargar paquete cifrado desde Cloudflare KV
-    const getResp = await fetch(endpoint, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        "X-Sync-Token": syncToken,
-      },
-      cache: "no-store",
+    const getData = await downloadEncryptedVaultSmart(workerBaseUrl, syncToken, {
+      useBackup: mode === "restore-prev",
     });
-
-    let getData;
-    try {
-      getData = await getResp.json();
-    } catch {
-      throw new Error("El Worker no devolvió una respuesta JSON válida. Asegúrate de actualizar el código del Worker.");
-    }
-
-    if (!getResp.ok || !getData.ok) {
-      throw new Error(getData?.error || "No se pudo acceder a la bóveda en Cloudflare KV.");
-    }
 
     if (getData.empty || !getData.envelope) {
       if (mode === "pull" || mode === "restore-prev") {
@@ -920,28 +1074,15 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
           : "ℹ️ La bóveda en la nube aún está vacía. Sincroniza o sube primero desde el dispositivo que tenga tus datos.";
       }
 
-      // Primera sincronización en modo 'merge': crear bóveda cifrada inicial automáticamente
       const localSnap = await buildLocalSnapshot(includeApis);
       const encryptedEnvelope = await encryptVaultPayload(localSnap, masterPass);
-      const initPut = await fetch(`${workerBaseUrl}?vault=1`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Sync-Token": syncToken,
-        },
-        body: JSON.stringify(encryptedEnvelope),
-      });
-      const initData = await initPut.json();
-      if (!initPut.ok || !initData.ok) {
-        throw new Error(initData?.error || "Error creando bóveda inicial en Cloudflare KV.");
-      }
+      await uploadEncryptedVaultSmart(workerBaseUrl, syncToken, encryptedEnvelope);
 
       localStorage.setItem(SYNC_KEYS.LAST_SYNC, new Date().toISOString());
       emitSyncState({ syncing: false });
       return `🔒 Primera bóveda cifrada creada en Cloudflare KV (${Object.keys(localSnap.playing || {}).length} jugando · ${Object.keys(localSnap.favorites).length} favoritos). Ya puedes pulsar Sincronizar en tu otro dispositivo.`;
     }
 
-    // Descifrar localmente con AES-256-GCM
     const remoteSnap = await decryptVaultEnvelope(getData.envelope, masterPass);
 
     if (mode === "pull" || mode === "restore-prev") {
@@ -954,29 +1095,18 @@ export async function runEncryptedCloudSync(mode = "merge", overrideCreds = null
         : `⬇️ Datos descargados y descifrados desde la nube (${totalFavs} favoritos).`;
     }
 
-    // Modo 'merge': Fusión inteligente bidireccional PC ↔ Móvil + subida del estado unificado re-cifrado
     const localSnap = await buildLocalSnapshot(includeApis);
     const { mergedPayload, stats } = smartMergeSnapshots(localSnap, remoteSnap);
 
     await applyPayloadAndRefreshUi(mergedPayload, includeApis, { replaceAll: false });
 
     const reEncrypted = await encryptVaultPayload(mergedPayload, masterPass);
-    const pushMerged = await fetch(`${workerBaseUrl}?vault=1`, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Sync-Token": syncToken,
-      },
-      body: JSON.stringify(reEncrypted),
-    });
-    const pushData = await pushMerged.json();
-    if (!pushMerged.ok || !pushData.ok) {
-      throw new Error(pushData?.error || "Datos fusionados en local, pero falló la subida a KV.");
-    }
+    const upInfo = await uploadEncryptedVaultSmart(workerBaseUrl, syncToken, reEncrypted);
+    const blocksTag = upInfo.chunkCount > 1 ? ` · ${upInfo.chunkCount} bloques KV` : "";
 
     localStorage.setItem(SYNC_KEYS.LAST_SYNC, new Date().toISOString());
     emitSyncState({ syncing: false });
-    return `☁️ Sincronizado PC ↔ Móvil (${stats.totalPlaying} jugando · ${stats.totalFavorites} favoritos · ${stats.totalProgress} con progreso).`;
+    return `☁️ Sincronizado PC ↔ Móvil (${stats.totalPlaying} jugando · ${stats.totalFavorites} favoritos · ${stats.totalProgress} con progreso${blocksTag}).`;
   } finally {
     syncingNow = false;
     emitSyncState({ syncing: false });

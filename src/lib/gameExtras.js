@@ -9,6 +9,8 @@ import {
   EDITION_KEYWORDS,
   extractEditionTokens,
   extractNumeralTokens,
+  hasNintendoPlatform,
+  isNintendoExclusiveGame,
   normalize,
   tokenizeGameTitle,
   unifyLanguagesDisplay,
@@ -1946,6 +1948,137 @@ async function fetchVerifiedBingGameplayScreenshots(searchQuery, validTitleVaria
  * Obtiene hasta 9 imágenes horizontales reales del juego en acción para cualquier título (con o sin guía),
  * verificando siempre la correspondencia exacta con el juego y excluyendo YouTube, portadas y resultados ajenos.
  */
+
+/**
+ * Motor específico de capturas horizontales 16:9 in-game para juegos de Nintendo (Nintendo eShop España/Europa,
+ * Nintendo Store US y galería de prensa Nintendo), evitando preguntar en vano a Steam, GOG o PlayStation Store.
+ */
+async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVariants, targetYear, maxCount = 12) {
+  const results = [];
+  const seen = new Set();
+  const pushShot = (rawUrl) => {
+    if (!rawUrl || results.length >= maxCount) return;
+    const cleanUrl = String(rawUrl).replace(/\\u002F/gi, "/").replace(/&amp;/g, "&").trim();
+    if (!/^https?:\/\//i.test(cleanUrl)) return;
+    if (
+      /packshot|boxart|box[-_]?art|SQ_|_SQ|portrait|vertical|amiibo|icon|logo|pegi|esrb|usk|cero|banner[-_]?mobile|square|1x1|2x3|rating|controller|joy-?con/i.test(
+        cleanUrl,
+      )
+    ) {
+      return;
+    }
+    const key = canonicalImageKey(cleanUrl);
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(cleanUrl);
+  };
+
+  const primaryName = validTitleVariants[0] || baseGame?.title || "";
+  const esName = baseGame?.title || primaryName;
+  if (!primaryName) return results;
+
+  // 1) Localizar ficha oficial en nintendo.com/es-es/Juegos/ y nintendo.com/us/store/products/
+  const candidatePages = [];
+  const slugifyNint = (str) =>
+    String(str || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/['’`:.]/g, "")
+      .replace(/&/g, "and")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+
+  for (const v of validTitleVariants.slice(0, 3)) {
+    const sl = slugifyNint(v);
+    if (sl.length >= 3) {
+      candidatePages.push(`https://www.nintendo.com/us/store/products/${sl}-switch/`);
+      candidatePages.push(`https://www.nintendo.com/us/store/products/${sl}-switch-2/`);
+    }
+  }
+
+  try {
+    const [yEs, yUs] = await Promise.allSettled([
+      fetchExternalResource(
+        `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${esName}" site:nintendo.com/es-es/Juegos`)}`,
+        { timeoutMs: 5500, allowShort: false },
+      ),
+      fetchExternalResource(
+        `https://search.yahoo.com/search?p=${encodeURIComponent(`"${primaryName}" site:nintendo.com/us/store/products`)}`,
+        { timeoutMs: 5500, allowShort: false },
+      ),
+    ]);
+
+    const extractYahooNintendoUrls = (html) => {
+      const urls = [];
+      for (const m of String(html || "").matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+        try {
+          const dec = decodeURIComponent(m[1]).split("?")[0];
+          if (/nintendo\.(?:com|es)\/(?:es-es\/Juegos\/|us\/store\/products\/|en-gb\/Games\/)/i.test(dec)) {
+            urls.push(dec);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return urls;
+    };
+
+    if (yEs.status === "fulfilled") candidatePages.unshift(...extractYahooNintendoUrls(yEs.value));
+    if (yUs.status === "fulfilled") candidatePages.unshift(...extractYahooNintendoUrls(yUs.value));
+  } catch {
+    // continuar con slugs directos
+  }
+
+  const uniquePages = Array.from(new Set(candidatePages)).slice(0, 4);
+  for (const pUrl of uniquePages) {
+    if (results.length >= maxCount) break;
+    try {
+      const html = await fetchExternalResource(pUrl, { timeoutMs: 8000, allowShort: false });
+      if (!html || /error 404|page not found|no se ha encontrado/i.test(html.slice(0, 2500))) continue;
+
+      const pageTitle = (html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "")
+        .replace(/\s*[|\-–]\s*Nintendo.*$/i, "")
+        .trim();
+      if (
+        pageTitle &&
+        !validTitleVariants.some((tv) =>
+          isCompatibleGameEdition(tv, targetYear, pageTitle, [], { allowVerifiedYearOverride: true }),
+        )
+      ) {
+        continue;
+      }
+
+      // A) Capturas CDN Nintendo Europa (16:9 / screenshot / Switch_..._scrn / Gallery)
+      for (const m of html.matchAll(
+        /https?:\/\/(?:fs-prod-cdn\.nintendo-europe\.com|www\.nintendo\.com)\/media\/images\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)/gi,
+      )) {
+        const u = m[0];
+        if (/scrn|screenshot|gallery|16x9|1280|1920|switch|wiiu|3ds/i.test(u) && !/2x1|hero|header|char|bg_/i.test(u)) {
+          pushShot(u);
+        }
+      }
+
+      // B) Capturas CDN Nintendo Store US (`assets.nintendo.com/image/upload/...` dentro de galería / screenshots)
+      for (const m of html.matchAll(
+        /https?:\/\/assets\.nintendo\.com\/image\/upload\/(?:[^"'\s<>)]*?)?(?:v\d+\/)?(ncom\/[^"'\s<>)]+)/gi,
+      )) {
+        const assetPath = m[1].replace(/["',)\s]+$/, "");
+        if (
+          /(?:screenshot|gallery|screen|media)/i.test(assetPath) &&
+          !/(?:hero|packshot|boxart|portrait|square|icon|logo|rating)/i.test(assetPath)
+        ) {
+          pushShot(`https://assets.nintendo.com/image/upload/f_auto,q_auto,w_1280/${assetPath}`);
+        }
+      }
+    } catch {
+      // probar siguiente ficha oficial
+    }
+  }
+
+  return results;
+}
+
 export async function resolveGameplayScreenshots(baseGame, wdInfo = null, targetCount = 9) {
   const rawTitle = baseGame?.title || "";
   const targetYear = extractYear(rawTitle) || extractYear(baseGame?.release || "");
@@ -1982,40 +2115,59 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
     collected.push(url);
   };
 
-  // 1) Capturas in-game oficiales de Steam Store (separadas por Valve de las portadas y artes promocionales)
-  const verifiedSteam = await findVerifiedSteamGame(rawTitle, targetYear);
-  if (verifiedSteam?.screenshots?.length) {
-    for (const s of verifiedSteam.screenshots) {
+  const nintendoExclusive = isNintendoExclusiveGame(baseGame);
+  const onNintendoConsole = nintendoExclusive || hasNintendoPlatform(baseGame?.platform || "");
+
+  // 0) Si es exclusivo de Nintendo, consultar PRIMERO los servidores oficiales de Nintendo y NO perder tiempo en Steam, GOG ni PS Store
+  if (nintendoExclusive) {
+    const nintShots = await fetchNintendoOfficialGameplayScreenshots(
+      baseGame,
+      validTitleVariants,
+      targetYear,
+      Math.max(targetCount, 12),
+    );
+    for (const ns of nintShots) {
+      addCandidate(ns, canonicalImageKey(ns));
+    }
+    if (collected.length >= targetCount) return collected.slice(0, targetCount);
+  }
+
+  // 1) Capturas in-game oficiales de Steam Store (omitido en exclusivos de Nintendo)
+  if (!nintendoExclusive) {
+    const verifiedSteam = await findVerifiedSteamGame(rawTitle, targetYear);
+    if (verifiedSteam?.screenshots?.length) {
+      for (const s of verifiedSteam.screenshots) {
+        addCandidate(s);
+      }
+    } else if (wdInfo?.steamAppId || baseGame?.steamAppId) {
+      const appId = wdInfo?.steamAppId || baseGame?.steamAppId;
+      try {
+        const stRaw = await fetchExternalResource(
+          `https://store.steampowered.com/api/appdetails?appids=${appId}&filters=screenshots`,
+          { timeoutMs: 7500, allowShort: true },
+        );
+        const stJson = JSON.parse(stRaw);
+        for (const s of stJson?.[appId]?.data?.screenshots || []) {
+          addCandidate(s.path_full || s.path_thumbnail);
+        }
+      } catch {
+        // continuar
+      }
+    }
+
+    if (collected.length >= targetCount) return collected.slice(0, targetCount);
+
+    // 2) Capturas in-game del catálogo de GOG
+    const gogShots = await fetchGogGameplayScreenshots(preferredEn, targetYear);
+    for (const s of gogShots) {
       addCandidate(s);
     }
-  } else if (wdInfo?.steamAppId || baseGame?.steamAppId) {
-    const appId = wdInfo?.steamAppId || baseGame?.steamAppId;
-    try {
-      const stRaw = await fetchExternalResource(
-        `https://store.steampowered.com/api/appdetails?appids=${appId}&filters=screenshots`,
-        { timeoutMs: 7500, allowShort: true },
-      );
-      const stJson = JSON.parse(stRaw);
-      for (const s of stJson?.[appId]?.data?.screenshots || []) {
-        addCandidate(s.path_full || s.path_thumbnail);
-      }
-    } catch {
-      // continuar
-    }
+
+    if (collected.length >= targetCount) return collected.slice(0, targetCount);
   }
 
-  if (collected.length >= targetCount) return collected.slice(0, targetCount);
-
-  // 2) Capturas in-game del catálogo de GOG
-  const gogShots = await fetchGogGameplayScreenshots(preferredEn, targetYear);
-  for (const s of gogShots) {
-    addCandidate(s);
-  }
-
-  if (collected.length >= targetCount) return collected.slice(0, targetCount);
-
-  // 3) Galería oficial de PlayStation (Directo vía Concept ID P12332 de Wikidata + Ficha oficial playstation.com/es-es/games/<slug>/)
-  try {
+  // 3) Galería oficial de PlayStation (omitido en exclusivos de Nintendo)
+  if (!nintendoExclusive) try {
     const psSlugs = Array.from(
       new Set(
         validTitleVariants
@@ -2113,18 +2265,43 @@ export async function resolveGameplayScreenshots(baseGame, wdInfo = null, target
 
   if (collected.length >= targetCount) return collected.slice(0, targetCount);
 
-  // 5) Búsqueda limpia en prensa de videojuegos usando tanto el título internacional (ej. Marvel's Wolverine) como el español
+  if (!nintendoExclusive && onNintendoConsole && collected.length < targetCount) {
+    const nintExtra = await fetchNintendoOfficialGameplayScreenshots(
+      baseGame,
+      validTitleVariants,
+      targetYear,
+      targetCount,
+    );
+    for (const ns of nintExtra) {
+      addCandidate(ns, canonicalImageKey(ns));
+    }
+    if (collected.length >= targetCount) return collected.slice(0, targetCount);
+  }
+
+  // 5) Búsqueda limpia en prensa de videojuegos adaptada a la consola del juego (Nintendo Switch vs general/PS5)
   const yearTag = targetYear ? ` ${targetYear}` : "";
   const primarySearchName = wdInfo?.englishTitle || baseGame?.english_title || preferredEn;
   const cleanBingQueries = Array.from(
-    new Set([
-      `"${primarySearchName}"${yearTag} video game gameplay screenshot`,
-      `"${primarySearchName}" review screenshots ign eurogamer vandal gamespot`,
-      `"${primarySearchName}" ps5 gameplay screenshot`,
-      rawTitle && normalize(rawTitle) !== normalize(primarySearchName)
-        ? `"${variants[0] || rawTitle}" gameplay captura pantalla`
-        : "",
-    ].filter(Boolean)),
+    new Set(
+      (nintendoExclusive
+        ? [
+            `"${primarySearchName}" nintendo switch gameplay screenshot`,
+            `"${primarySearchName}" review screenshots nintendolife ign eurogamer vandal`,
+            `"${primarySearchName}"${yearTag} gameplay screenshot`,
+            rawTitle && normalize(rawTitle) !== normalize(primarySearchName)
+              ? `"${variants[0] || rawTitle}" nintendo switch gameplay captura`
+              : "",
+          ]
+        : [
+            `"${primarySearchName}"${yearTag} video game gameplay screenshot`,
+            `"${primarySearchName}" review screenshots ign eurogamer vandal gamespot`,
+            `"${primarySearchName}" ps5 gameplay screenshot`,
+            rawTitle && normalize(rawTitle) !== normalize(primarySearchName)
+              ? `"${variants[0] || rawTitle}" gameplay captura pantalla`
+              : "",
+          ]
+      ).filter(Boolean),
+    ),
   );
 
   for (const q of cleanBingQueries) {

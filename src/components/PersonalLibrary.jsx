@@ -11,6 +11,7 @@ import {
   Filter,
   Gamepad2,
   Heart,
+  Lock,
   Search,
   Trash2,
   Trophy,
@@ -460,6 +461,14 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
 
         <div className="min-w-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 items-center gap-1.5">
+            {Boolean(item.ficha_locked) && (
+              <Lock
+                data-testid="home-card-lock-icon"
+                aria-label="Ficha bloqueada"
+                title="Ficha bloqueada"
+                className="h-3.5 w-3.5 shrink-0 text-amber-400"
+              />
+            )}
             {isPlaying && <Gamepad2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
             {isFavorite && <Heart className="h-3.5 w-3.5 shrink-0 fill-pink-500 text-pink-500" />}
             <p
@@ -475,7 +484,7 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-mono2 text-slate-400">
             {item.has_guide === false ? (
               <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-amber-300">
-                Ficha / Sin guía
+                Sin guía
               </span>
             ) : isPlaying && item.offline_ready ? (
               <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300">
@@ -486,12 +495,6 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
                 {item.cached_pdfs || 0}/{totalSec} PDF
               </span>
             ) : null}
-
-            {!isNintendoMode && isPlaying && item.trophies_cached && (
-              <span className="inline-flex items-center gap-1 rounded border border-sky-400/30 bg-sky-500/10 px-1.5 py-0.5 text-sky-300">
-                <Trophy className="h-2.5 w-2.5 shrink-0" /> Trofeos local
-              </span>
-            )}
 
             {typeof item.metacritic_score === "number" && (
               <span
@@ -520,7 +523,7 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
               </span>
             )}
 
-            {shortRelease && (activeSortBy === "release" || mode !== "playing") && (
+            {shortRelease && (
               <span
                 title={`Lanzamiento: ${item.release}`}
                 className={cn(
@@ -726,6 +729,7 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
             ...existing,
             _inPlaying: true,
             _inFavorites: true,
+            ficha_locked: Boolean(existing.ficha_locked || f.ficha_locked),
           });
         } else {
           nintMap.set(f.url, { ...f, _inPlaying: false, _inFavorites: true });

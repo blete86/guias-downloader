@@ -28,6 +28,7 @@ import {
 import {
   apiErrorMessage,
   applyCustomCoverArt,
+  applyCustomGameFichaFields,
   applyCustomGameTitle,
   applyCustomHltb,
   applyCustomMetacritic,
@@ -65,7 +66,7 @@ import SafeCoverImage from "./SafeCoverImage";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { scheduleAutoCloudSync } from "../lib/cloudSync";
 import { APP_VERSION, notifyAppEvent } from "../lib/appLogger";
-import { cn, isNintendoExclusiveGame } from "../lib/utils";
+import { cn, isNintendoExclusiveGame, unifyLanguagesDisplay, unifyPlatformDisplay, unifyReleaseDateDisplay } from "../lib/utils";
 
 const PdfViewer = lazy(() => import("./PdfViewer"));
 const sessionEnrichedUrls = new Set();
@@ -97,11 +98,20 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const [selected, setSelected] = useState(new Set());
   const [coverFailedUrls, setCoverFailedUrls] = useState(new Set());
 
-  // Editor de nombre del juego (manual o sincronizado con Metacritic)
+  // Editor manual unificado de Nombre y Ficha Técnica (Plataforma, Desarrollador, Distribuidor, Lanzamiento, Voces y Texto)
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState("");
+  const [metaForm, setMetaForm] = useState({
+    platform: "",
+    developer: "",
+    publisher: "",
+    release: "",
+    voices_languages: "",
+    text_languages: "",
+  });
   const [savingTitle, setSavingTitle] = useState(false);
   const [titleFeedback, setTitleFeedback] = useState(null);
+  const fichaEditorRef = useRef(null);
 
   const [favoriteRecord, setFavoriteRecord] = useState(null);
   const [playingRecord, setPlayingRecord] = useState(null);
@@ -222,8 +232,19 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
   const handleOpenTitleEditor = () => {
     if (!game || game.ficha_locked) return;
     setTitleInput(game.title || "");
+    setMetaForm({
+      platform: unifyPlatformDisplay(game.platform) || "",
+      developer: game.developer || "",
+      publisher: game.publisher || "",
+      release: unifyReleaseDateDisplay(game.release) || "",
+      voices_languages: unifyLanguagesDisplay(game.voices_languages, { isVoices: true }) || "",
+      text_languages: unifyLanguagesDisplay(game.text_languages, { isVoices: false }) || "",
+    });
     setTitleFeedback(null);
-    setEditingTitle(true);
+    setEditingTitle((wasOpen) => !wasOpen);
+    setTimeout(() => {
+      fichaEditorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
   };
 
   const handleSaveManualTitle = async (e) => {
@@ -232,10 +253,24 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     setSavingTitle(true);
     setTitleFeedback(null);
     try {
-      const updated = await applyCustomGameTitle(game, titleInput.trim(), { useMetacritic: false });
+      const updated = await applyCustomGameFichaFields(game, {
+        title: titleInput.trim(),
+        platform: metaForm.platform,
+        developer: metaForm.developer,
+        publisher: metaForm.publisher,
+        release: metaForm.release,
+        voices_languages: metaForm.voices_languages,
+        text_languages: metaForm.text_languages,
+      });
       qc.setQueryData(["game", picked.url], updated);
+      getFavorite(picked.url)
+        .then((fav) => setFavoriteRecord(fav || null))
+        .catch(() => {});
+      getPlaying(picked.url)
+        .then((play) => setPlayingRecord(play || null))
+        .catch(() => {});
       setEditingTitle(false);
-      notifyAppEvent(`Título actualizado a «${updated.title}»`, "ok");
+      notifyAppEvent(`Datos de «${updated.title}» guardados correctamente.`, "ok");
     } catch (err) {
       setTitleFeedback(apiErrorMessage(err));
     } finally {
@@ -786,11 +821,11 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                       type="button"
                       data-testid="edit-game-title-trigger"
                       onClick={handleOpenTitleEditor}
-                      title="Actualizar nombre del juego manualmente o usar el de Metacritic"
+                      title="Editar manualmente nombre, plataforma, desarrollador, distribuidor, lanzamiento e idiomas"
                       className="inline-flex shrink-0 items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
                     >
                       <Edit3 className="h-2.5 w-2.5" />
-                      <span>Editar nombre</span>
+                      <span>Editar datos</span>
                     </button>
                   )}
                 </div>
@@ -1039,63 +1074,168 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 {game.title}
               </h1>
 
-              {/* Panel desplegable para actualizar el nombre manualmente o usar el nombre de Metacritic */}
+              {/* Panel desplegable unificado para editar Nombre + Plataforma, Desarrollador, Distribuidor, Lanzamiento, Voces y Texto */}
               {editingTitle && (
                 <form
+                  ref={fichaEditorRef}
                   onSubmit={handleSaveManualTitle}
-                  className="panel mt-2 p-3.5 space-y-2.5"
+                  className="panel mt-2 p-3.5 sm:p-4 space-y-3 border-cyan-400/35"
                   data-testid="edit-game-title-form"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs text-slate-300 font-semibold">
-                      Actualizar nombre del juego:
-                    </label>
-                    <button
-                      type="button"
-                      disabled={savingTitle}
-                      onClick={handleUseMetacriticTitle}
-                      data-testid="use-metacritic-title-button"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors"
-                    >
-                      {savingTitle ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
-                      Usar nombre de Metacritic{game.metacritic_title ? ` (${game.metacritic_title})` : ""}
-                    </button>
+                    <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
+                      <Edit3 className="h-3.5 w-3.5" />
+                      Edición manual de la ficha
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={savingTitle}
+                        onClick={handleUseMetacriticTitle}
+                        data-testid="use-metacritic-title-button"
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors"
+                      >
+                        {savingTitle ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                        Usar nombre Metacritic{game.metacritic_title ? ` (${game.metacritic_title})` : ""}
+                      </button>
+                      {game.custom_title && (
+                        <button
+                          type="button"
+                          disabled={savingTitle}
+                          onClick={handleResetOriginalTitle}
+                          title="Restaurar título original"
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 px-2 py-1 text-[11px] text-amber-300 hover:bg-amber-500/15"
+                        >
+                          <RotateCcw className="h-3 w-3" /> Título original
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setEditingTitle(false)}
+                        className="rounded-lg border border-slate-700 p-1 text-slate-400 hover:text-white"
+                        aria-label="Cerrar edición de ficha"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap gap-2">
+                  <div className="space-y-1">
+                    <label className="block text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                      Nombre del juego
+                    </label>
                     <input
                       type="text"
                       data-testid="manual-game-title-input"
                       value={titleInput}
                       onChange={(e) => setTitleInput(e.target.value)}
-                      placeholder="Escribe el nombre que quieras mostrar…"
-                      className="min-w-0 flex-1 rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                      placeholder="Nombre del juego…"
+                      className="w-full rounded-xl border border-cyan-500/30 bg-[#070a10] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
                     />
-                    <button
-                      type="submit"
-                      disabled={!titleInput.trim() || savingTitle}
-                      className="inline-flex items-center gap-1 rounded-xl bg-cyan-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
-                    >
-                      <Check className="h-3.5 w-3.5" /> Guardar
-                    </button>
-                    {game.custom_title && (
-                      <button
-                        type="button"
-                        disabled={savingTitle}
-                        onClick={handleResetOriginalTitle}
-                        title="Restaurar título original"
-                        className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 px-2.5 py-2 text-xs text-amber-300 hover:bg-amber-500/15"
-                      >
-                        <RotateCcw className="h-3.5 w-3.5" /> Original
-                      </button>
-                    )}
+                  </div>
+
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                        Plataforma
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="manual-game-platform-input"
+                        value={metaForm.platform}
+                        onChange={(e) => setMetaForm((f) => ({ ...f, platform: e.target.value }))}
+                        placeholder="Ej. PlayStation 5, Nintendo Switch 2, PC"
+                        className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                        Lanzamiento (Día Mes Año)
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="manual-game-release-input"
+                        value={metaForm.release}
+                        onChange={(e) => setMetaForm((f) => ({ ...f, release: e.target.value }))}
+                        placeholder="Ej. 20 Noviembre 2025"
+                        className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                        Desarrollador
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="manual-game-developer-input"
+                        value={metaForm.developer}
+                        onChange={(e) => setMetaForm((f) => ({ ...f, developer: e.target.value }))}
+                        placeholder="Estudio desarrollador…"
+                        className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                        Distribuidor
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="manual-game-publisher-input"
+                        value={metaForm.publisher}
+                        onChange={(e) => setMetaForm((f) => ({ ...f, publisher: e.target.value }))}
+                        placeholder="Editora / Distribuidora…"
+                        className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                        Voces (idiomas)
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="manual-game-voices-input"
+                        value={metaForm.voices_languages}
+                        onChange={(e) => setMetaForm((f) => ({ ...f, voices_languages: e.target.value }))}
+                        placeholder="Ej. Español (España), Inglés  o  Sin voces"
+                        className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-mono2 uppercase tracking-wider text-slate-400">
+                        Texto (idiomas)
+                      </label>
+                      <input
+                        type="text"
+                        data-testid="manual-game-text-input"
+                        value={metaForm.text_languages}
+                        onChange={(e) => setMetaForm((f) => ({ ...f, text_languages: e.target.value }))}
+                        placeholder="Ej. Español (España), Inglés, Francés…"
+                        className="w-full rounded-xl border border-cyan-500/25 bg-[#070a10] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-400"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => setEditingTitle(false)}
-                      className="rounded-xl border border-slate-700 px-2.5 py-2 text-xs text-slate-400 hover:text-white"
-                      aria-label="Cerrar edición de nombre"
+                      className="rounded-xl border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:text-white"
                     >
-                      <X className="h-3.5 w-3.5" />
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      data-testid="save-manual-ficha-fields-btn"
+                      disabled={!titleInput.trim() || savingTitle}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+                    >
+                      {savingTitle ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                      Guardar cambios
                     </button>
                   </div>
 
@@ -1130,6 +1270,7 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
                 game={game}
                 loading={extrasBusy}
                 refreshingMetadata={sectionBusy === "metadata"}
+                onOpenManualEdit={!isFichaLocked ? handleOpenTitleEditor : null}
                 onManualCompleteAi={
                   !isFichaLocked
                     ? () => openAiCompletionSelector("metadata")

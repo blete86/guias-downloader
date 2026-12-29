@@ -432,6 +432,7 @@ function mergeLibraryCardWithCachedGame(item, gameMap) {
     hltb_main: g.hltb?.main ?? item.hltb_main ?? null,
     hltb_extra: g.hltb?.main_extra ?? item.hltb_extra ?? null,
     hltb_completionist: g.hltb?.completionist ?? item.hltb_completionist ?? null,
+    ficha_locked: Boolean(g.ficha_locked ?? item.ficha_locked),
   };
 }
 
@@ -682,6 +683,7 @@ export async function recordRecentGame(game) {
     metacritic_score: game.metacritic_score ?? null,
     hltb_main: game.hltb?.main ?? game.hltb_main ?? null,
     has_guide: game.is_catalog_only ? false : game.has_text_guide !== false,
+    ficha_locked: Boolean(game.ficha_locked),
     visited_at: new Date().toISOString(),
     visited_ts: Date.now(),
   });

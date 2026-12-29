@@ -52,7 +52,13 @@ export function GeminiStarGlyph({ className = "h-3.5 w-3.5" }) {
   );
 }
 
-export function InfoPanel({ game, loading = false, refreshingMetadata = false, onManualCompleteAi = null }) {
+export function InfoPanel({
+  game,
+  loading = false,
+  refreshingMetadata = false,
+  onManualCompleteAi = null,
+  onOpenManualEdit = null,
+}) {
   const hasMissingField =
     !game.platform ||
     !game.developer ||
@@ -63,8 +69,21 @@ export function InfoPanel({ game, loading = false, refreshingMetadata = false, o
   const busy = loading || refreshingMetadata;
 
   return (
-    <div className="panel p-4 space-y-3 min-w-0" data-testid="game-info">
-      <div className="grid gap-x-5 gap-y-4 sm:grid-cols-2 min-w-0">
+    <div className="panel relative p-4 space-y-3 min-w-0" data-testid="game-info">
+      {onOpenManualEdit && (
+        <button
+          type="button"
+          onClick={onOpenManualEdit}
+          data-testid="edit-info-panel-pencil-btn"
+          aria-label="Editar manualmente datos técnicos del juego"
+          title="Editar manualmente nombre, plataforma, desarrollador, distribuidor, lanzamiento e idiomas"
+          className="absolute right-3 top-3 inline-flex items-center justify-center rounded-lg border border-cyan-500/25 bg-cyan-500/10 p-1.5 text-cyan-300 hover:border-cyan-400/60 hover:bg-cyan-500/20 transition-colors"
+        >
+          <Edit3 className="h-3.5 w-3.5" />
+        </button>
+      )}
+
+      <div className={cn("grid gap-x-5 gap-y-4 sm:grid-cols-2 min-w-0", onOpenManualEdit && "pr-7")}>
         <InfoItem icon={Monitor} label="Plataforma" value={unifyPlatformDisplay(game.platform)} loading={busy} />
         <InfoItem icon={Code2} label="Desarrollador" value={game.developer} loading={busy} />
         <InfoItem icon={Building2} label="Distribuidor" value={game.publisher} loading={busy} />

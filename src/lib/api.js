@@ -67,6 +67,7 @@ import {
   resolveHltbData,
   resolveMetacriticByCustomInput,
   resolveMetacriticData,
+  isYearOnlyReleaseDate,
   resolveMissingGameMetadata,
   resolveOfficialMetacriticTitle,
   resolveWikidataGameIds,
@@ -109,6 +110,9 @@ import {
   normalize,
   safeFilename,
   tokenizeGameTitle,
+  unifyLanguagesDisplay,
+  unifyPlatformDisplay,
+  unifyReleaseDateDisplay,
 } from "./utils";
 
 const INDEX_TTL_MS = 168 * 3600 * 1000;
@@ -810,6 +814,7 @@ export async function enrichGameExtras(baseGame, onPartialUpdate, { sections = n
         current.developer &&
         current.publisher &&
         current.release &&
+        !isYearOnlyReleaseDate(current.release) &&
         current.voices_languages &&
         current.text_languages,
     ),
@@ -2359,6 +2364,75 @@ export async function applyCustomGameTitle(game, manualTitle = "", { useMetacrit
     custom_title: isReset ? null : finalTitle,
     title: finalTitle,
     metacritic_title: resolvedMcTitle,
+    updated_ts: Date.now(),
+  };
+
+  return persistUpdatedGameEverywhere(updated);
+}
+
+/**
+ * Permite editar manualmente desde un único panel unificado tanto el nombre del juego
+ * como cualquiera de los 6 campos del recuadro técnico (Plataforma, Desarrollador,
+ * Distribuidor, Lanzamiento, Voces y Texto), blindando los campos editados frente a recargas automáticas.
+ */
+export async function applyCustomGameFichaFields(game, fields = {}) {
+  if (!game?.url) throw new Error("Juego no válido");
+  if (game.ficha_locked) throw new Error("La ficha está bloqueada con el candado.");
+
+  const originalTitle = game.original_title || game.title;
+  const nextTitleRaw = fields.title !== undefined ? String(fields.title || "").trim() : game.title;
+  const finalTitle = nextTitleRaw || originalTitle;
+  const isCustomTitle = finalTitle !== originalTitle;
+
+  const cleanOrNull = (v) => {
+    const s = String(v ?? "").trim();
+    return !s || s === "—" || s === "--" ? null : s;
+  };
+
+  const nextPlatform =
+    fields.platform !== undefined ? unifyPlatformDisplay(cleanOrNull(fields.platform)) : game.platform;
+  const nextDeveloper = fields.developer !== undefined ? cleanOrNull(fields.developer) : game.developer;
+  const nextPublisher = fields.publisher !== undefined ? cleanOrNull(fields.publisher) : game.publisher;
+  const nextRelease =
+    fields.release !== undefined ? unifyReleaseDateDisplay(cleanOrNull(fields.release)) : game.release;
+  const nextVoices =
+    fields.voices_languages !== undefined
+      ? unifyLanguagesDisplay(cleanOrNull(fields.voices_languages), { isVoices: true })
+      : game.voices_languages;
+  const nextText =
+    fields.text_languages !== undefined
+      ? unifyLanguagesDisplay(cleanOrNull(fields.text_languages), { isVoices: false })
+      : game.text_languages;
+
+  const nextProtected = { ...(game.json_protected_fields || {}) };
+  const markIfChanged = (key, prevVal, nextVal) => {
+    if (String(prevVal || "") !== String(nextVal || "")) {
+      if (nextVal) nextProtected[key] = true;
+      else delete nextProtected[key];
+    }
+  };
+
+  markIfChanged("title", game.title, finalTitle);
+  markIfChanged("platform", game.platform, nextPlatform);
+  markIfChanged("developer", game.developer, nextDeveloper);
+  markIfChanged("publisher", game.publisher, nextPublisher);
+  markIfChanged("release", game.release, nextRelease);
+  markIfChanged("voices_languages", game.voices_languages, nextVoices);
+  markIfChanged("text_languages", game.text_languages, nextText);
+
+  const updated = {
+    ...game,
+    original_title: originalTitle,
+    custom_title: isCustomTitle ? finalTitle : null,
+    title: finalTitle,
+    platform: nextPlatform || null,
+    developer: nextDeveloper || null,
+    publisher: nextPublisher || null,
+    release: nextRelease || null,
+    voices_languages: nextVoices || null,
+    text_languages: nextText || null,
+    json_protected_fields: nextProtected,
+    cached_at: new Date().toISOString(),
     updated_ts: Date.now(),
   };
 

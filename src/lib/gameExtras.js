@@ -14,6 +14,7 @@ import {
   normalize,
   tokenizeGameTitle,
   unifyLanguagesDisplay,
+  unifyReleaseDateDisplay,
 } from "./utils";
 
 
@@ -1588,8 +1589,9 @@ export async function buildCatalogOnlyGame(catalogUrl, fallbackName = "") {
   const platforms = claimAllLabelsFromIds(linkedEntities, platformIds);
   const developers = claimAllLabelsFromIds(linkedEntities, devIds);
   const publishers = claimAllLabelsFromIds(linkedEntities, pubIds);
+  const fullWdDate = formatWikidataClaimDateEs(ent);
   const years = claimPublicationYears(ent);
-  const releaseYear = years.length ? String(Math.max(...years)) : null;
+  const releaseYear = fullWdDate || (years.length ? String(Math.max(...years)) : null);
 
   let screenshots = [];
   const steamAppId = claimFirstString(ent, "P1733");
@@ -1941,6 +1943,39 @@ async function fetchVerifiedBingGameplayScreenshots(searchQuery, validTitleVaria
     // ignore
   }
 
+  // Respaldo con Yahoo Images SSR (`li.ld` con atributo JSON `data` que contiene `iurl` original y `rurl` de la página)
+  if (trusted.length + general.length < 4) {
+    try {
+      const yImgUrl = `https://images.search.yahoo.com/search/images?p=${encodeURIComponent(
+        searchQuery,
+      )}&imgsz=large`;
+      const yHtml = await fetchExternalResource(yImgUrl, { timeoutMs: 7500, allowShort: false });
+      const yDoc = new DOMParser().parseFromString(yHtml, "text/html");
+      for (const li of yDoc.querySelectorAll("li.ld[data], a[data]")) {
+        try {
+          const meta = JSON.parse(li.getAttribute("data") || "{}");
+          const murl = meta.iurl || meta.ou || "";
+          const purl = meta.rurl || meta.ru || "";
+          const w = Number(meta.w) || 0;
+          const h = Number(meta.h) || 0;
+          if (w > 0 && h > 0 && w < h * 1.2) continue; // exigir formato horizontal
+          const titleHint = `${meta.alt || ""} ${meta.tit || ""} ${li.textContent || ""}`;
+          if (!isCleanGameplayUrl(murl, `${titleHint} ${purl}`)) continue;
+          if (!imageContextMatchesTargetGame(validTitleVariants, `${titleHint} ${purl} ${murl}`)) continue;
+          const safeFull = `https://wsrv.nl/?url=${encodeURIComponent(murl)}&w=1280&output=webp&q=86`;
+          const entry = { key: canonicalImageKey(murl), url: safeFull };
+          if (TRUSTED_GAMING_MEDIA_RE.test(`${murl} ${purl}`)) trusted.push(entry);
+          else general.push(entry);
+        } catch {
+          // ignore
+        }
+        if (trusted.length >= 12) break;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   return [...trusted, ...general];
 }
 
@@ -1953,6 +1988,112 @@ async function fetchVerifiedBingGameplayScreenshots(searchQuery, validTitleVaria
  * Motor específico de capturas horizontales 16:9 in-game para juegos de Nintendo (Nintendo eShop España/Europa,
  * Nintendo Store US y galería de prensa Nintendo), evitando preguntar en vano a Steam, GOG o PlayStation Store.
  */
+async function fetchNintendoLifeGameMetaAndScreenshots(validTitleVariants, targetYear, maxCount = 14) {
+  const screenshots = [];
+  let releaseDate = null;
+  const seen = new Set();
+
+  const slugifyNl = (str) =>
+    String(str || "")
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/['’`:.]/g, "")
+      .replace(/&/g, "and")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+
+  const nlUrls = [];
+  const platText = normalize(validTitleVariants.join(" "));
+  for (const v of validTitleVariants.slice(0, 3)) {
+    const sl = slugifyNl(v);
+    if (sl.length < 2) continue;
+    nlUrls.push(
+      `https://www.nintendolife.com/games/nintendo-switch-2/${sl}`,
+      `https://www.nintendolife.com/games/nintendo-switch/${sl}`,
+      `https://www.nintendolife.com/games/switch-eshop/${sl}`,
+    );
+    if (/wii|3ds|ds|gamecube|64/i.test(platText)) {
+      nlUrls.push(
+        `https://www.nintendolife.com/games/wiiu/${sl}`,
+        `https://www.nintendolife.com/games/3ds/${sl}`,
+      );
+    }
+  }
+
+  // También buscar en Yahoo el enlace exacto de nintendolife.com/games/ por si el slug oficial difiere
+  try {
+    const primary = validTitleVariants[0] || "";
+    if (primary) {
+      const yHtml = await fetchExternalResource(
+        `https://search.yahoo.com/search?p=${encodeURIComponent(`"${primary}" site:nintendolife.com/games`)}`,
+        { timeoutMs: 5000, allowShort: false },
+      );
+      for (const m of String(yHtml || "").matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
+        try {
+          const dec = decodeURIComponent(m[1]).split("?")[0].replace(/\/+$/, "");
+          if (/nintendolife\.com\/games\/[^/]+\/[^/]+$/i.test(dec)) {
+            nlUrls.unshift(dec);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // continuar con rutas directas
+  }
+
+  const uniqueNl = Array.from(new Set(nlUrls)).slice(0, 5);
+  for (const pageUrl of uniqueNl) {
+    if (screenshots.length >= maxCount && releaseDate) break;
+    try {
+      const html = await fetchExternalResource(pageUrl, { timeoutMs: 7500, allowShort: false });
+      if (!html || /error 404|page not found/i.test(html.slice(0, 2000))) continue;
+
+      const rawTitle = (html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || "")
+        .replace(/\s*\([^)]*\)\s*-\s*News.*$/i, "")
+        .replace(/\s*[|-]\s*Nintendo\s*Life.*$/i, "")
+        .trim();
+      if (
+        rawTitle &&
+        !validTitleVariants.some((tv) =>
+          isCompatibleGameEdition(tv, targetYear, rawTitle, [], { allowVerifiedYearOverride: true }),
+        )
+      ) {
+        continue;
+      }
+
+      // Extraer fecha exacta EU / US ("EU 20th Nov 2025" o "US 20th Nov 2025")
+      if (!releaseDate) {
+        const plain = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+        const dm =
+          plain.match(/\bEU\s+(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,10}\s+(?:19|20)\d{2})\b/i) ||
+          plain.match(/\bUS\s+(\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]{3,10}\s+(?:19|20)\d{2})\b/i);
+        if (dm && dm[1]) {
+          const unified = unifyReleaseDateDisplay(dm[1]);
+          if (unified && !/^\d{4}$/.test(unified)) releaseDate = unified;
+        }
+      }
+
+      // Extraer todas las capturas oficiales 16:9 de la galería `images.nintendolife.com/screenshots/<id>/...`
+      for (const m of html.matchAll(
+        /https?:\/\/images\.nintendolife\.com\/screenshots\/(\d+)\/[A-Za-z0-9_.-]+\.(?:jpg|jpeg|png|webp)/gi,
+      )) {
+        const shotId = m[1];
+        if (seen.has(shotId)) continue;
+        seen.add(shotId);
+        screenshots.push(`https://images.nintendolife.com/screenshots/${shotId}/large.jpg`);
+        if (screenshots.length >= maxCount) break;
+      }
+    } catch {
+      // probar siguiente variante
+    }
+  }
+
+  return { screenshots, releaseDate };
+}
+
 async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVariants, targetYear, maxCount = 12) {
   const results = [];
   const seen = new Set();
@@ -1961,7 +2102,7 @@ async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVari
     const cleanUrl = String(rawUrl).replace(/\\u002F/gi, "/").replace(/&amp;/g, "&").trim();
     if (!/^https?:\/\//i.test(cleanUrl)) return;
     if (
-      /packshot|boxart|box[-_]?art|SQ_|_SQ|portrait|vertical|amiibo|icon|logo|pegi|esrb|usk|cero|banner[-_]?mobile|square|1x1|2x3|rating|controller|joy-?con/i.test(
+      /packshot|boxart|box[-_]?art|SQ_|_SQ|portrait|vertical|amiibo|icon|logo|pegi|esrb|usk|cero|banner[-_]?mobile|square|1x1|2x3|rating|controller|joy-?con|2x1|hero|header/i.test(
         cleanUrl,
       )
     ) {
@@ -1977,8 +2118,37 @@ async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVari
   const esName = baseGame?.title || primaryName;
   if (!primaryName) return results;
 
-  // 1) Localizar ficha oficial en nintendo.com/es-es/Juegos/ y nintendo.com/us/store/products/
+  // 1) Galería verificada de capturas en Nintendo Life (`/games/nintendo-switch-2/...` y `/games/nintendo-switch/...`)
+  const nlData = await fetchNintendoLifeGameMetaAndScreenshots(validTitleVariants, targetYear, maxCount);
+  for (const s of nlData.screenshots) {
+    pushShot(s);
+  }
+  if (results.length >= maxCount) return results;
+
+  // 2) API oficial pública de Nintendo Europa (`searching.nintendo-europe.com/es/select`) + Nintendo Store US / ES
   const candidatePages = [];
+  try {
+    const solrUrl = `https://searching.nintendo-europe.com/es/select?q=${encodeURIComponent(
+      esName,
+    )}&fq=type:GAME&rows=5&wt=json`;
+    const solrRaw = await fetchExternalResource(solrUrl, { timeoutMs: 5500, allowShort: true });
+    const solrJson = JSON.parse(solrRaw);
+    for (const doc of solrJson?.response?.docs || []) {
+      const docTitle = doc.title || "";
+      if (
+        docTitle &&
+        validTitleVariants.some((tv) =>
+          isCompatibleGameEdition(tv, targetYear, docTitle, [], { allowVerifiedYearOverride: true }),
+        ) &&
+        doc.url
+      ) {
+        candidatePages.push(`https://www.nintendo.com${doc.url.startsWith("/") ? doc.url : `/${doc.url}`}`);
+      }
+    }
+  } catch {
+    // opcional
+  }
+
   const slugifyNint = (str) =>
     String(str || "")
       .normalize("NFKD")
@@ -1992,20 +2162,20 @@ async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVari
   for (const v of validTitleVariants.slice(0, 3)) {
     const sl = slugifyNint(v);
     if (sl.length >= 3) {
-      candidatePages.push(`https://www.nintendo.com/us/store/products/${sl}-switch/`);
       candidatePages.push(`https://www.nintendo.com/us/store/products/${sl}-switch-2/`);
+      candidatePages.push(`https://www.nintendo.com/us/store/products/${sl}-switch/`);
     }
   }
 
   try {
     const [yEs, yUs] = await Promise.allSettled([
       fetchExternalResource(
-        `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${esName}" site:nintendo.com/es-es/Juegos`)}`,
-        { timeoutMs: 5500, allowShort: false },
+        `https://es.search.yahoo.com/search?p=${encodeURIComponent(`"${esName}" site:nintendo.com`)}`,
+        { timeoutMs: 5000, allowShort: false },
       ),
       fetchExternalResource(
-        `https://search.yahoo.com/search?p=${encodeURIComponent(`"${primaryName}" site:nintendo.com/us/store/products`)}`,
-        { timeoutMs: 5500, allowShort: false },
+        `https://search.yahoo.com/search?p=${encodeURIComponent(`"${primaryName}" site:nintendo.com`)}`,
+        { timeoutMs: 5000, allowShort: false },
       ),
     ]);
 
@@ -2014,7 +2184,10 @@ async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVari
       for (const m of String(html || "").matchAll(/RU=(https?%3A%2F%2F[^/&"']+)/gi)) {
         try {
           const dec = decodeURIComponent(m[1]).split("?")[0];
-          if (/nintendo\.(?:com|es)\/(?:es-es\/Juegos\/|us\/store\/products\/|en-gb\/Games\/)/i.test(dec)) {
+          if (
+            /nintendo\.(?:com|es)\/(?:es-es\/Juegos\/|us\/store\/products\/|en-gb\/Games\/)/i.test(dec) &&
+            !/(?:music\.nintendo|amiibo)/i.test(dec)
+          ) {
             urls.push(dec);
           }
         } catch {
@@ -2030,7 +2203,7 @@ async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVari
     // continuar con slugs directos
   }
 
-  const uniquePages = Array.from(new Set(candidatePages)).slice(0, 4);
+  const uniquePages = Array.from(new Set(candidatePages)).slice(0, 5);
   for (const pUrl of uniquePages) {
     if (results.length >= maxCount) break;
     try {
@@ -2049,19 +2222,34 @@ async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVari
         continue;
       }
 
-      // A) Capturas CDN Nintendo Europa (16:9 / screenshot / Switch_..._scrn / Gallery)
+      // A) Capturas CDN Nintendo Europa (tanto `/eu/media/images/` actual como `/media/images/` clásico)
       for (const m of html.matchAll(
-        /https?:\/\/(?:fs-prod-cdn\.nintendo-europe\.com|www\.nintendo\.com)\/media\/images\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)/gi,
+        /https?:\/\/(?:fs-prod-cdn\.nintendo-europe\.com|www\.nintendo\.com)\/(?:eu\/)?media\/images\/[A-Za-z0-9/_.-]+\.(?:jpg|jpeg|png|webp)/gi,
       )) {
         const u = m[0];
-        if (/scrn|screenshot|gallery|16x9|1280|1920|switch|wiiu|3ds/i.test(u) && !/2x1|hero|header|char|bg_/i.test(u)) {
+        if (/06_screenshots|scrn|screenshot|gallery|16x9|1280|1920|switch|wiiu|3ds/i.test(u)) {
           pushShot(u);
         }
       }
 
-      // B) Capturas CDN Nintendo Store US (`assets.nintendo.com/image/upload/...` dentro de galería / screenshots)
+      // B) Capturas Cloudinary en `__NEXT_DATA__` de Nintendo Store US (`"publicId":"ncom/..."` incluso con espacios)
+      for (const m of html.matchAll(/"publicId"\s*:\s*"(ncom\/[^"]+)"/gi)) {
+        const pubId = m[1].replace(/\\u002F/gi, "/").trim();
+        if (
+          /(?:screenshot|gallery|screen|media)/i.test(pubId) &&
+          !/(?:hero|packshot|boxart|portrait|square|icon|logo|rating|tile)/i.test(pubId)
+        ) {
+          const encodedPath = pubId
+            .split("/")
+            .map((seg) => encodeURIComponent(decodeURIComponent(seg)))
+            .join("/");
+          pushShot(`https://assets.nintendo.com/image/upload/f_auto,q_auto,w_1280/${encodedPath}`);
+        }
+      }
+
+      // C) URLs completas directas de `assets.nintendo.com/image/upload/...`
       for (const m of html.matchAll(
-        /https?:\/\/assets\.nintendo\.com\/image\/upload\/(?:[^"'\s<>)]*?)?(?:v\d+\/)?(ncom\/[^"'\s<>)]+)/gi,
+        /https?:\/\/assets\.nintendo\.com\/image\/upload\/(?:[^"'\s<>)]*?)?(?:v\d+\/)?(ncom\/[^"'<>)]+)/gi,
       )) {
         const assetPath = m[1].replace(/["',)\s]+$/, "");
         if (
@@ -2073,6 +2261,32 @@ async function fetchNintendoOfficialGameplayScreenshots(baseGame, validTitleVari
       }
     } catch {
       // probar siguiente ficha oficial
+    }
+  }
+
+  // 3) Si el juego tiene guía propia en Eliteguías y aún faltan capturas hasta 9, extraer capturas horizontales in-game de sus primeros capítulos
+  if (results.length < maxCount && !baseGame?.is_catalog_only && Array.isArray(baseGame?.sections)) {
+    const guideChapters = baseGame.sections
+      .flatMap((g) => g.items || [])
+      .filter((it) => it.kind === "guide" && /^https?:\/\/(?:www\.)?eliteguias\.com\//i.test(it.url || ""))
+      .slice(0, 3);
+
+    for (const ch of guideChapters) {
+      if (results.length >= maxCount) break;
+      try {
+        const chHtml = await fetchExternalResource(ch.url, { timeoutMs: 6500, allowShort: false });
+        for (const im of String(chHtml || "").matchAll(
+          /(?:https?:\/\/www\.eliteguias\.com)?(\/img\/juegos\/[^"'\s<>)]+\.(?:jpg|jpeg|png|webp))/gi,
+        )) {
+          const fullEliteImg = `https://www.eliteguias.com${im[1]}`;
+          if (!/portada|caratula|logo|icono|trofeo|logro|medalla/i.test(fullEliteImg)) {
+            pushShot(fullEliteImg);
+            if (results.length >= maxCount) break;
+          }
+        }
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -2330,7 +2544,6 @@ function formatWikidataClaimDateEs(entity) {
   const list = entity?.claims?.P577;
   if (!Array.isArray(list) || !list.length) return null;
 
-  // Ordenar por fecha más temprana válida de lanzamiento oficial
   const parsedDates = [];
   for (const c of list) {
     const val = c?.mainsnak?.datavalue?.value;
@@ -2342,17 +2555,26 @@ function formatWikidataClaimDateEs(entity) {
     const month = parseInt(m[2], 10);
     const day = parseInt(m[3], 10);
     if (year < 1970 || year > 2035) continue;
-    parsedDates.push({ year, month, day, precision });
+    const hasFullDay = precision >= 11 && month >= 1 && month <= 12 && day >= 1;
+    const hasMonth = precision >= 10 && month >= 1 && month <= 12;
+    parsedDates.push({ year, month, day, precision, hasFullDay, hasMonth });
   }
 
   if (!parsedDates.length) return null;
-  parsedDates.sort((a, b) => a.year - b.year || b.precision - a.precision);
+  // Priorizar SIEMPRE fechas completas (Día + Mes + Año) frente a entradas provisionales que solo tenían el año
+  parsedDates.sort(
+    (a, b) =>
+      Number(b.hasFullDay) - Number(a.hasFullDay) ||
+      Number(b.hasMonth) - Number(a.hasMonth) ||
+      a.year - b.year ||
+      b.precision - a.precision,
+  );
   const best = parsedDates[0];
 
-  if (best.precision >= 11 && best.month >= 1 && best.month <= 12 && best.day >= 1) {
+  if (best.hasFullDay) {
     return `${best.day} ${MONTHS_ES[best.month - 1]} ${best.year}`;
   }
-  if (best.precision === 10 && best.month >= 1 && best.month <= 12) {
+  if (best.hasMonth) {
     return `${MONTHS_ES[best.month - 1]} ${best.year}`;
   }
   return String(best.year);
@@ -2365,7 +2587,9 @@ function cleanWikiMarkupValue(raw) {
     .replace(/<ref[^/]*\/>/gi, "")
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/\{\{(?:ubl|plainlist|flatlist|hlist|unbulleted list|lista|collapsible list)\s*\|/gi, "")
-    .replace(/\{\{(?:vgrelease|video game release)\s*\|([^}]*)\}\}/gi, "$1")
+    .replace(/\{\{(?:start\s+date|release\s+date|launch\s+date)(?:\s+and\s+age)?\s*\|\s*(?:df=yes\|\s*|mf=yes\|\s*)?(\d{4})\s*\|\s*(\d{1,2})\s*\|\s*(\d{1,2})[^}]*\}\}/gi, "$3/$2/$1")
+    .replace(/\{\{(?:fecha(?:\s+de\s+inicio|\s+de\s+lanzamiento)?)\s*\|\s*(\d{1,2})\s*\|\s*([^|}]+)\s*\|\s*(\d{4})[^}]*\}\}/gi, "$1 $2 $3")
+    .replace(/\{\{(?:vgrelease|video game release)(?:\s+new)?\s*\|([^}]*)\}\}/gi, "$1")
     .replace(/\[\[(?:[^|\]]*\|)?([^\]]+)\]\]/g, "$1")
     .replace(/\{\{[^{}]*\}\}/g, " ")
     .replace(/<br\s*\/?>/gi, ", ")
@@ -2421,6 +2645,20 @@ function isMissingField(val) {
   if (!val) return true;
   const t = String(val).trim();
   return !t || t === "—" || t === "--";
+}
+
+export function isYearOnlyReleaseDate(val) {
+  if (!val) return false;
+  return /^\s*(?:19|20)\d{2}\s*$/.test(String(val));
+}
+
+function isFullerReleaseDate(candidate, existing) {
+  if (!candidate) return false;
+  const unified = unifyReleaseDateDisplay(candidate);
+  if (!unified || UNRELEASED_TBA_RE.test(unified)) return false;
+  if (isMissingField(existing)) return true;
+  if (isYearOnlyReleaseDate(existing) && !isYearOnlyReleaseDate(unified)) return true;
+  return false;
 }
 
 /**
@@ -2569,7 +2807,8 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
   const needPlatform = isMissingField(baseGame?.platform);
   const needDeveloper = isMissingField(baseGame?.developer);
   const needPublisher = isMissingField(baseGame?.publisher);
-  const needRelease = isMissingField(baseGame?.release);
+  const existingRelease = baseGame?.release || "";
+  const needRelease = isMissingField(existingRelease) || isYearOnlyReleaseDate(existingRelease);
   const needVoices = isMissingField(baseGame?.voices_languages);
   const needText = isMissingField(baseGame?.text_languages);
 
@@ -2626,8 +2865,8 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
           }
         }
 
-        if (needRelease && wdDateStr) {
-          patch.release = wdDateStr;
+        if (needRelease && wdDateStr && isFullerReleaseDate(wdDateStr, existingRelease)) {
+          patch.release = unifyReleaseDateDisplay(wdDateStr);
         }
       }
     } catch {
@@ -2659,8 +2898,8 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
         const rDate = (steam.releaseDate || "").trim();
         if (steam.comingSoon && (!rDate || UNRELEASED_TBA_RE.test(rDate))) {
           isConfirmedUnreleasedNoDate = true;
-        } else if (rDate && !UNRELEASED_TBA_RE.test(rDate)) {
-          patch.release = rDate;
+        } else if (rDate && !UNRELEASED_TBA_RE.test(rDate) && isFullerReleaseDate(rDate, existingRelease)) {
+          patch.release = unifyReleaseDateDisplay(rDate);
         }
       }
     }
@@ -2709,10 +2948,50 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
       if (needDeveloper && !patch.developer && info.developer) patch.developer = info.developer;
       if (needPublisher && !patch.publisher && info.publisher) patch.publisher = info.publisher;
       if (needRelease && !patch.release && !isConfirmedUnreleasedNoDate && info.release) {
-        if (!UNRELEASED_TBA_RE.test(info.release) && !/\b(?:tba|tbd|unreleased|por anunciar)\b/i.test(info.release)) {
-          patch.release = info.release;
+        if (
+          !UNRELEASED_TBA_RE.test(info.release) &&
+          !/\b(?:tba|tbd|unreleased|por anunciar)\b/i.test(info.release) &&
+          isFullerReleaseDate(info.release, existingRelease)
+        ) {
+          patch.release = unifyReleaseDateDisplay(info.release);
         }
       }
+    }
+  }
+
+  // 3.B) Si sigue faltando el día y mes exacto de lanzamiento en un juego de Nintendo (ej. Wikidata solo tenía "2025"), consultar Nintendo Europa / Nintendo Life (0 IA)
+  if (needRelease && !patch.release && !isConfirmedUnreleasedNoDate && (isNintendoExclusiveGame(baseGame) || hasNintendoPlatform(baseGame?.platform || patch.platform || ""))) {
+    try {
+      const variants = Array.from(
+        new Set([wdInfo?.englishTitle, baseGame?.english_title, ...cleanGameTitleVariants(rawTitle)].filter(Boolean)),
+      );
+      const nlInfo = await fetchNintendoLifeGameMetaAndScreenshots(variants, targetYear, 1);
+      if (nlInfo?.releaseDate && isFullerReleaseDate(nlInfo.releaseDate, existingRelease)) {
+        patch.release = nlInfo.releaseDate;
+      }
+      if (!patch.release) {
+        const solrUrl = `https://searching.nintendo-europe.com/es/select?q=${encodeURIComponent(
+          rawTitle,
+        )}&fq=type:GAME&rows=4&wt=json`;
+        const solrRaw = await fetchExternalResource(solrUrl, { timeoutMs: 5000, allowShort: true });
+        const solrJson = JSON.parse(solrRaw);
+        for (const doc of solrJson?.response?.docs || []) {
+          if (
+            doc?.title &&
+            variants.some((tv) =>
+              isCompatibleGameEdition(tv, targetYear, doc.title, [], { allowVerifiedYearOverride: true }),
+            )
+          ) {
+            const isoRel = Array.isArray(doc.dates_released_dts) ? doc.dates_released_dts[0] : doc.date_from;
+            if (isoRel && isFullerReleaseDate(String(isoRel).slice(0, 10), existingRelease)) {
+              patch.release = unifyReleaseDateDisplay(String(isoRel).slice(0, 10));
+              break;
+            }
+          }
+        }
+      }
+    } catch {
+      // continuar
     }
   }
 
@@ -2737,9 +3016,10 @@ export async function resolveMissingGameMetadata(baseGame, wdInfo = null, { allo
         !isConfirmedUnreleasedNoDate &&
         aiFields.release &&
         String(aiFields.release).toLowerCase() !== "null" &&
-        !UNRELEASED_TBA_RE.test(String(aiFields.release))
+        !UNRELEASED_TBA_RE.test(String(aiFields.release)) &&
+        isFullerReleaseDate(String(aiFields.release).trim(), existingRelease)
       ) {
-        patch.release = String(aiFields.release).trim();
+        patch.release = unifyReleaseDateDisplay(String(aiFields.release).trim());
       }
       if (needVoices && !patch.voices_languages && (aiFields.voices_languages || aiFields.voices)) {
         const vUnif = unifyLanguagesDisplay(aiFields.voices_languages || aiFields.voices, { isVoices: true });

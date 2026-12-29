@@ -569,9 +569,26 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
       playingAddedFromCloud += 1;
     } else {
       const remWins = toTimestamp(rem) > toTimestamp(loc);
+      const locAddTs = Number(loc.added_ts) || (loc.added_at ? Date.parse(loc.added_at) : 0) || 0;
+      const remAddTs = Number(rem.added_ts) || (rem.added_at ? Date.parse(rem.added_at) : 0) || 0;
+      const origAddTs = locAddTs && remAddTs ? Math.min(locAddTs, remAddTs) : (locAddTs || remAddTs || 0);
+      const origAddIso =
+        origAddTs > 0
+          ? (origAddTs === locAddTs && loc.added_at ? loc.added_at : rem.added_at || new Date(origAddTs).toISOString())
+          : (loc.added_at || rem.added_at || undefined);
       mergedPlaying[url] = remWins
-        ? { ...loc, ...rem, cover: rem.cover || loc.cover || null }
-        : { ...rem, ...loc, cover: loc.cover || rem.cover || null };
+        ? {
+            ...loc,
+            ...rem,
+            cover: rem.cover || loc.cover || null,
+            ...(origAddIso ? { added_at: origAddIso, added_ts: origAddTs } : {}),
+          }
+        : {
+            ...rem,
+            ...loc,
+            cover: loc.cover || rem.cover || null,
+            ...(origAddIso ? { added_at: origAddIso, added_ts: origAddTs } : {}),
+          };
     }
   }
 
@@ -598,9 +615,26 @@ export function smartMergeSnapshots(localSnap, remoteSnap) {
       favsAddedFromCloud += 1;
     } else {
       const remWins = toTimestamp(rem) > toTimestamp(loc);
+      const locAddTs = Number(loc.added_ts) || (loc.added_at ? Date.parse(loc.added_at) : 0) || 0;
+      const remAddTs = Number(rem.added_ts) || (rem.added_at ? Date.parse(rem.added_at) : 0) || 0;
+      const origAddTs = locAddTs && remAddTs ? Math.min(locAddTs, remAddTs) : (locAddTs || remAddTs || 0);
+      const origAddIso =
+        origAddTs > 0
+          ? (origAddTs === locAddTs && loc.added_at ? loc.added_at : rem.added_at || new Date(origAddTs).toISOString())
+          : (loc.added_at || rem.added_at || undefined);
       mergedFavorites[url] = remWins
-        ? { ...loc, ...rem, cover: rem.cover || loc.cover || null }
-        : { ...rem, ...loc, cover: loc.cover || rem.cover || null };
+        ? {
+            ...loc,
+            ...rem,
+            cover: rem.cover || loc.cover || null,
+            ...(origAddIso ? { added_at: origAddIso, added_ts: origAddTs } : {}),
+          }
+        : {
+            ...rem,
+            ...loc,
+            cover: loc.cover || rem.cover || null,
+            ...(origAddIso ? { added_at: origAddIso, added_ts: origAddTs } : {}),
+          };
       if (remWins) favsUpdatedFromCloud += 1;
     }
   }

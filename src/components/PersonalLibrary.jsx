@@ -36,7 +36,7 @@ const COLLAPSE_RECENTS_KEY = "guias_collapse_recents_section";
 const LIBRARY_SORT_PREFS_KEY = "guias_home_library_sort_v1";
 
 const SORT_OPTIONS = [
-  { id: "recent", label: "Orden reciente", defaultDir: "desc" },
+  { id: "recent", label: "Fecha marcado (Añadido)", recentSectionLabel: "Última consulta", defaultDir: "desc" },
   { id: "name", label: "Nombre", defaultDir: "asc" },
   { id: "release", label: "Lanzamiento", defaultDir: "desc" },
   { id: "score", label: "Puntuación (MC)", defaultDir: "desc" },
@@ -230,6 +230,7 @@ function sortLibraryItems(items, sortCfg, sectionMode) {
         return Number(it?.visited_ts) || (it?.visited_at ? Date.parse(it.visited_at) : 0) || 0;
       }
       return (
+        Number(it?.added_ts) ||
         (it?.added_at ? Date.parse(it.added_at) : 0) ||
         Number(it?.updated_ts) ||
         (it?.updated_at ? Date.parse(it.updated_at) : 0) ||
@@ -379,7 +380,7 @@ function SectionSortControls({ sectionId, sortCfg, accent = "cyan", onChangeSort
         >
           {SORT_OPTIONS.map((opt) => (
             <option key={opt.id} value={opt.id} className="bg-[#080d17] text-slate-100">
-              {opt.label}
+              {sectionId === "recents" && opt.recentSectionLabel ? opt.recentSectionLabel : opt.label}
             </option>
           ))}
         </select>
@@ -461,14 +462,6 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
 
         <div className="min-w-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 items-center gap-1.5">
-            {Boolean(item.ficha_locked) && (
-              <Lock
-                data-testid="home-card-lock-icon"
-                aria-label="Ficha bloqueada"
-                title="Ficha bloqueada"
-                className="h-3.5 w-3.5 shrink-0 text-amber-400"
-              />
-            )}
             {isPlaying && <Gamepad2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
             {isFavorite && <Heart className="h-3.5 w-3.5 shrink-0 fill-pink-500 text-pink-500" />}
             <p
@@ -482,6 +475,17 @@ function GameLibraryCard({ item, mode, progressInfo, activeSortBy, onOpen, onRem
           </div>
 
           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] font-mono2 text-slate-400">
+            {Boolean(item.ficha_locked) && (
+              <span
+                data-testid="home-card-lock-icon"
+                aria-label="Ficha bloqueada"
+                title="Ficha bloqueada"
+                className="inline-flex items-center justify-center rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-amber-300"
+              >
+                <Lock className="h-2.5 w-2.5 shrink-0" />
+              </span>
+            )}
+
             {item.has_guide === false ? (
               <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-amber-300">
                 Sin guía
@@ -724,9 +728,14 @@ export default function PersonalLibrary({ onSelectGame, refreshRev = 0 }) {
       if (isNintendoExclusiveGame(f)) {
         const existing = nintMap.get(f.url);
         if (existing) {
+          const pAdd = Number(existing.added_ts) || (existing.added_at ? Date.parse(existing.added_at) : 0) || 0;
+          const fAdd = Number(f.added_ts) || (f.added_at ? Date.parse(f.added_at) : 0) || 0;
+          const bestAddTs = Math.max(pAdd, fAdd);
           nintMap.set(f.url, {
             ...f,
             ...existing,
+            added_ts: bestAddTs || existing.added_ts || f.added_ts,
+            added_at: pAdd >= fAdd ? (existing.added_at || f.added_at) : (f.added_at || existing.added_at),
             _inPlaying: true,
             _inFavorites: true,
             ficha_locked: Boolean(existing.ficha_locked || f.ficha_locked),

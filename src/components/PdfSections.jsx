@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  Bookmark,
   BookOpen,
   CheckCircle2,
   Circle,
@@ -19,6 +20,12 @@ import { apiErrorMessage, fetchPdfBlob, triggerDownload } from "../lib/api";
 import { notifyAppEvent } from "../lib/appLogger";
 import { cn, normalize } from "../lib/utils";
 
+function isVisibleSectionBookmark(bookmark) {
+  if (!bookmark || bookmark.cleared) return false;
+  if (bookmark.manual) return true;
+  return (Number(bookmark.page) || 1) > 1 || (Number(bookmark.ratio) || 0) >= 0.08;
+}
+
 function SectionRow({
   item,
   gameTitle,
@@ -26,6 +33,7 @@ function SectionRow({
   checked,
   completed,
   bookmark = null,
+  onClearBookmark = null,
   onToggle,
   onToggleCompleted,
   onView,
@@ -125,22 +133,58 @@ function SectionRow({
           <p className={cn("truncate text-sm font-medium", completed ? "line-through text-slate-400" : "text-slate-200")}>
             {item.filename}
           </p>
-          {(completed || isVideo || isExternalWeb || (!completed && bookmark && (bookmark.page > 1 || (bookmark.ratio || 0) >= 0.08))) && (
+          {(completed || isVideo || isExternalWeb || (!completed && isVisibleSectionBookmark(bookmark))) && (
             <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
               {completed && (
                 <span className="shrink-0 rounded-md border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-mono2 uppercase tracking-wider text-cyan-300">
                   Completado
                 </span>
               )}
-              {!completed && bookmark && (bookmark.page > 1 || (bookmark.ratio || 0) >= 0.08) && (
+              {!completed && isVisibleSectionBookmark(bookmark) && (
                 <span
                   data-testid="section-reading-bookmark-badge"
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-400/35 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-mono2 text-emerald-300"
+                  title={bookmark.linePreview ? `«${bookmark.linePreview}»` : undefined}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-mono2",
+                    bookmark.manual
+                      ? "border-amber-400/45 bg-amber-500/12 text-amber-200"
+                      : "border-emerald-400/35 bg-emerald-500/12 text-emerald-300",
+                  )}
                 >
-                  <BookOpen className="h-2.5 w-2.5" />
-                  {bookmark.page > 1
-                    ? `Continuar en pág. ${bookmark.page}${bookmark.totalPages ? `/${bookmark.totalPages}` : ""}`
-                    : `Lectura al ${Math.max(1, Math.round((bookmark.ratio || 0) * 100))}%`}
+                  {bookmark.manual ? (
+                    <Bookmark className="h-2.5 w-2.5 shrink-0 text-amber-300" />
+                  ) : (
+                    <BookOpen className="h-2.5 w-2.5 shrink-0" />
+                  )}
+                  <span>
+                    {bookmark.manual
+                      ? `Continuar en pág. ${bookmark.page}${bookmark.totalPages ? `/${bookmark.totalPages}` : ""}${
+                          bookmark.lineNumber ? ` · línea ${bookmark.lineNumber}` : " · punto exacto"
+                        }`
+                      : bookmark.page > 1
+                        ? `Continuar en pág. ${bookmark.page}${bookmark.totalPages ? `/${bookmark.totalPages}` : ""}`
+                        : `Lectura al ${Math.max(1, Math.round((bookmark.ratio || 0) * 100))}%`}
+                  </span>
+                  {onClearBookmark && (
+                    <button
+                      type="button"
+                      data-testid="clear-section-bookmark-outside-btn"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onClearBookmark(item.url);
+                      }}
+                      title={
+                        bookmark.manual
+                          ? "Quitar punto manual y continuación sin abrir el PDF"
+                          : "Borrar continuación de lectura sin abrir el PDF"
+                      }
+                      aria-label="Quitar continuación de lectura"
+                      className="ml-0.5 inline-flex items-center justify-center rounded px-0.5 text-slate-400 hover:bg-rose-500/25 hover:text-rose-200 transition-colors"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  )}
                 </span>
               )}
               {isVideo && (
@@ -235,6 +279,8 @@ export default function PdfSections({
   setSelected,
   completedSections = [],
   readingPositions = {},
+  onClearBookmark = null,
+  onClearAllBookmarks = null,
   onToggleCompleted,
   onView,
   onPlayVideo,
@@ -284,15 +330,30 @@ export default function PdfSections({
                 <strong>{all.length}</strong> capítulos ({progressPct}%)
               </p>
             </div>
-            {completedCount > 0 && (
-              <button
-                type="button"
-                onClick={() => setHideCompleted((h) => !h)}
-                className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
-              >
-                {hideCompleted ? "Mostrar completados" : "Ocultar completados"}
-              </button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {onClearAllBookmarks &&
+                all.some((i) => !completedSet.has(i.index) && isVisibleSectionBookmark(readingPositions?.[i.url])) && (
+                  <button
+                    type="button"
+                    data-testid="clear-all-reading-bookmarks-btn"
+                    onClick={onClearAllBookmarks}
+                    title="Quitar todos los puntos manuales y continuaciones de lectura de esta guía"
+                    className="inline-flex items-center gap-1 rounded-full border border-rose-400/40 bg-rose-500/10 px-3 py-1 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 transition-colors"
+                  >
+                    <X className="h-3 w-3" />
+                    <span>Quitar continuaciones</span>
+                  </button>
+                )}
+              {completedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setHideCompleted((h) => !h)}
+                  className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3 py-1 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+                >
+                  {hideCompleted ? "Mostrar completados" : "Ocultar completados"}
+                </button>
+              )}
+            </div>
           </div>
           <div className="mt-2.5 h-2 rounded-full bg-slate-800 overflow-hidden">
             <div
@@ -408,6 +469,7 @@ export default function PdfSections({
                     checked={selected.has(item.index)}
                     completed={completedSet.has(item.index)}
                     bookmark={readingPositions?.[item.url] || null}
+                    onClearBookmark={onClearBookmark}
                     onToggle={toggle}
                     onToggleCompleted={onToggleCompleted}
                     onView={onView}

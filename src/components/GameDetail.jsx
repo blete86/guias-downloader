@@ -376,6 +376,62 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
     await saveGameProgress(picked.url, { completedSections: next });
   };
 
+  const handleClearSectionBookmark = async (sectionUrl) => {
+    if (!sectionUrl || !picked?.url) return;
+    const prevEntry = readingPositions?.[sectionUrl];
+    const clearedEntry = {
+      cleared: true,
+      manual: false,
+      page: 1,
+      totalPages: Math.max(1, Number(prevEntry?.totalPages) || 1),
+      ratio: 0,
+      pageYRatio: null,
+      lineNumber: null,
+      totalPageLines: null,
+      linePreview: "",
+      ts: Date.now(),
+    };
+    setReadingPositions((prev) => ({
+      ...(prev || {}),
+      [sectionUrl]: clearedEntry,
+    }));
+    await saveGameProgress(picked.url, {
+      readingPositionPatch: {
+        sectionUrl,
+        ...clearedEntry,
+        forceOverwriteManual: true,
+      },
+    });
+    scheduleAutoCloudSync();
+    notifyAppEvent("Continuación y marca de lectura eliminadas del capítulo.", "info");
+  };
+
+  const handleClearAllSectionBookmarks = async () => {
+    if (!picked?.url) return;
+    const nowTs = Date.now();
+    setReadingPositions((prev) => {
+      const next = {};
+      for (const [secUrl, old] of Object.entries(prev || {})) {
+        next[secUrl] = {
+          cleared: true,
+          manual: false,
+          page: 1,
+          totalPages: Math.max(1, Number(old?.totalPages) || 1),
+          ratio: 0,
+          pageYRatio: null,
+          lineNumber: null,
+          totalPageLines: null,
+          linePreview: "",
+          ts: nowTs,
+        };
+      }
+      return next;
+    });
+    await saveGameProgress(picked.url, { clearAllReadingPositions: true });
+    scheduleAutoCloudSync();
+    notifyAppEvent("Todas las marcas y continuaciones de lectura de esta guía se han eliminado.", "info");
+  };
+
   const handleToggleTrophyItem = async (trophy, allTrophiesList = []) => {
     const currentSet = new Set(completedTrophies);
     const allIds = allTrophiesList.map((t) => t.id);
@@ -1436,6 +1492,8 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
           setSelected={setSelected}
           completedSections={completedSections}
           readingPositions={readingPositions}
+          onClearBookmark={handleClearSectionBookmark}
+          onClearAllBookmarks={handleClearAllSectionBookmarks}
           onToggleCompleted={handleToggleSectionCompleted}
           onView={setViewing}
           onPlayVideo={setViewingVideo}
@@ -1450,12 +1508,13 @@ export default function GameDetail({ game: picked, syncRev = 0, onBack, onOpenSe
             gameUrl={game.url}
             initialBookmark={readingPositions?.[viewing.url] || null}
             onReadingPositionSaved={(secUrl, pos) => {
-              setReadingPositions((prev) => {
-                const next = { ...(prev || {}) };
-                if (pos.page <= 1 && (pos.ratio || 0) < 0.04) delete next[secUrl];
-                else next[secUrl] = { ...pos, ts: Date.now() };
-                return next;
-              });
+              setReadingPositions((prev) => ({
+                ...(prev || {}),
+                [secUrl]: {
+                  ...pos,
+                  ts: pos.ts || Date.now(),
+                },
+              }));
             }}
             onClose={() => setViewing(null)}
           />

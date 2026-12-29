@@ -458,14 +458,24 @@ export async function getPlaying(url) {
 export async function savePlaying(playRecord) {
   if (!playRecord?.url) return;
   clearTombstone("playing", playRecord.url);
-  const nowIso = new Date().toISOString();
+  const nowTs = Date.now();
+  const nowIso = new Date(nowTs).toISOString();
   const db = await openDb();
   const tx = db.transaction(["playing", "meta"], "readwrite");
-  tx.objectStore("playing").put({
+  const pStore = tx.objectStore("playing");
+  const existing = await reqPromise(pStore.get(playRecord.url));
+  const preservedAddedAt = playRecord.added_at || existing?.added_at || nowIso;
+  const preservedAddedTs =
+    Number(playRecord.added_ts) ||
+    Number(existing?.added_ts) ||
+    (preservedAddedAt ? Date.parse(preservedAddedAt) : 0) ||
+    nowTs;
+  pStore.put({
     ...playRecord,
-    added_at: playRecord.added_at || nowIso,
+    added_at: preservedAddedAt,
+    added_ts: preservedAddedTs,
     updated_at: nowIso,
-    updated_ts: Date.now(),
+    updated_ts: nowTs,
   });
 
   const expMeta = (await reqPromise(tx.objectStore("meta").get("playing_expiry_map"))) || { id: "playing_expiry_map", map: {} };
@@ -631,14 +641,24 @@ export async function getFavorite(url) {
 export async function saveFavorite(favRecord) {
   if (!favRecord?.url) return;
   clearTombstone("favorites", favRecord.url);
-  const nowIso = new Date().toISOString();
+  const nowTs = Date.now();
+  const nowIso = new Date(nowTs).toISOString();
   const db = await openDb();
   const tx = db.transaction("favorites", "readwrite");
-  tx.objectStore("favorites").put({
+  const fStore = tx.objectStore("favorites");
+  const existing = await reqPromise(fStore.get(favRecord.url));
+  const preservedAddedAt = favRecord.added_at || existing?.added_at || nowIso;
+  const preservedAddedTs =
+    Number(favRecord.added_ts) ||
+    Number(existing?.added_ts) ||
+    (preservedAddedAt ? Date.parse(preservedAddedAt) : 0) ||
+    nowTs;
+  fStore.put({
     ...favRecord,
-    added_at: favRecord.added_at || nowIso,
+    added_at: preservedAddedAt,
+    added_ts: preservedAddedTs,
     updated_at: nowIso,
-    updated_ts: Date.now(),
+    updated_ts: nowTs,
   });
   await txDone(tx);
 }
@@ -724,7 +744,7 @@ export async function getGameProgress(gameUrl) {
 
 export async function saveGameProgress(
   gameUrl,
-  { completedSections, completedTrophies, prePlatinumTrophies, readingPositionPatch },
+  { completedSections, completedTrophies, prePlatinumTrophies, readingPositionPatch, clearAllReadingPositions = false },
 ) {
   if (gameUrl) clearTombstone("progress", gameUrl);
   const db = await openDb();
@@ -763,17 +783,82 @@ export async function saveGameProgress(
     prePlatinumTrophies !== undefined ? prePlatinumTrophies : (existing.prePlatinumTrophies ?? null);
 
   const readingPositions = { ...(existing.readingPositions || {}) };
-  if (readingPositionPatch && readingPositionPatch.sectionUrl) {
-    const { sectionUrl, page, totalPages, ratio } = readingPositionPatch;
-    if (page <= 1 && (ratio || 0) < 0.04) {
-      delete readingPositions[sectionUrl];
-    } else {
-      readingPositions[sectionUrl] = {
-        page: Math.max(1, Number(page) || 1),
-        totalPages: Math.max(1, Number(totalPages) || 1),
-        ratio: Math.max(0, Math.min(1, Number(ratio) || 0)),
+  if (clearAllReadingPositions) {
+    for (const secUrl of Object.keys(readingPositions)) {
+      const prevEntry = readingPositions[secUrl];
+      readingPositions[secUrl] = {
+        cleared: true,
+        manual: false,
+        page: 1,
+        totalPages: Math.max(1, Number(prevEntry?.totalPages) || 1),
+        ratio: 0,
+        pageYRatio: null,
+        lineNumber: null,
+        totalPageLines: null,
+        linePreview: "",
         ts: nowTs,
       };
+    }
+  }
+
+  if (readingPositionPatch && readingPositionPatch.sectionUrl) {
+    const {
+      sectionUrl,
+      page,
+      totalPages,
+      ratio,
+      cleared = false,
+      manual = false,
+      pageYRatio = null,
+      lineNumber = null,
+      totalPageLines = null,
+      linePreview = "",
+      forceOverwriteManual = false,
+    } = readingPositionPatch;
+
+    const prevPos = readingPositions[sectionUrl];
+    const hasActiveManual = Boolean(prevPos && !prevPos.cleared && prevPos.manual);
+
+    // Si existe un punto exacto marcado manualmente, el scroll automático normal NO lo sobrescribe a menos que se mueva o se borre expresamente
+    if (hasActiveManual && !manual && !cleared && !forceOverwriteManual) {
+      // mantener intacto prevPos
+    } else {
+      const safeTotal = Math.max(1, Number(totalPages) || Number(prevPos?.totalPages) || 1);
+      const safePage = Math.max(1, Math.min(safeTotal, Number(page) || 1));
+      const safeRatio = Math.max(0, Math.min(1, Number(ratio) || 0));
+      const shouldClear = Boolean(cleared) || (!manual && safePage <= 1 && safeRatio < 0.04);
+
+      if (shouldClear) {
+        // Guardar registro explícito con `cleared: true` y `ts: nowTs` para que la sincronización en la nube respete el retroceso o borrado
+        readingPositions[sectionUrl] = {
+          cleared: true,
+          manual: false,
+          page: 1,
+          totalPages: safeTotal,
+          ratio: 0,
+          pageYRatio: null,
+          lineNumber: null,
+          totalPageLines: null,
+          linePreview: "",
+          ts: nowTs,
+        };
+      } else {
+        readingPositions[sectionUrl] = {
+          cleared: false,
+          manual: Boolean(manual),
+          page: safePage,
+          totalPages: safeTotal,
+          ratio: safeRatio,
+          pageYRatio:
+            manual && pageYRatio !== null && pageYRatio !== undefined
+              ? Math.max(0, Math.min(1, Number(pageYRatio) || 0))
+              : null,
+          lineNumber: manual && Number(lineNumber) > 0 ? Math.round(Number(lineNumber)) : null,
+          totalPageLines: manual && Number(totalPageLines) > 0 ? Math.round(Number(totalPageLines)) : null,
+          linePreview: manual && linePreview ? String(linePreview).slice(0, 70) : "",
+          ts: nowTs,
+        };
+      }
     }
   }
 
